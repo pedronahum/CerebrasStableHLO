@@ -478,8 +478,18 @@ struct StablehloToFabricPass
     //   %11 = broadcast_in_dim(%10)
     //   %12 = broadcast_in_dim(%11)
     //   %13 = divide(%8, %12)                    ← root
-    auto tryMatchSoftmax =
-        [&body](mlir::Operation *root) -> std::optional<PatternMatch> {
+    //
+    // Helper: structurally recognize a stable-softmax chain rooted at
+    // `softmaxRoot` (the final divide) and walk back to its input
+    // (which need NOT be a block arg). Returns the input value + the
+    // set of absorbed ops, or false on no match. Used by both
+    // tryMatchSoftmax (for standalone softmax, where the input must be
+    // a block arg) and tryMatchAttention (where the softmax sits
+    // between the QK^T scale and the SV multiply).
+    auto recognizeSoftmaxChain =
+        [&](mlir::Operation *softmaxRoot,
+            mlir::Value &inputOut,
+            llvm::DenseSet<mlir::Operation *> &absorbedOut) -> bool {
       auto isOp = [](mlir::Operation *op, llvm::StringRef name) {
         return op && op->getName().getStringRef() == name;
       };
@@ -497,83 +507,194 @@ struct StablehloToFabricPass
         if (!isOp(bd0, "stablehlo.broadcast_in_dim")) return nullptr;
         return bd0->getOperand(0).getDefiningOp();
       };
-      if (!isOp(root, "stablehlo.divide")) return std::nullopt;
-      if (root->getNumOperands() != 2) return std::nullopt;
-      mlir::Operation *expOp = root->getOperand(0).getDefiningOp();
-      if (!isOp(expOp, "stablehlo.exponential")) return std::nullopt;
-      // Right operand: broadcast(broadcast(reduce_sum(exp, 0)))
-      mlir::Operation *sumReduce = unwrapTwoBd(root->getOperand(1));
-      if (!isOp(sumReduce, "stablehlo.reduce")) return std::nullopt;
-      if (sumReduce->getNumOperands() != 2) return std::nullopt;
-      if (sumReduce->getOperand(0).getDefiningOp() != expOp) return std::nullopt;
-      // The reduce-init is a constant 0.0 (only used here).
-      mlir::Operation *zeroConst = sumReduce->getOperand(1).getDefiningOp();
-      if (!isOp(zeroConst, "stablehlo.constant")) return std::nullopt;
-      auto sumDims = sumReduce->getAttrOfType<mlir::DenseI64ArrayAttr>(
-          "dimensions");
-      if (!sumDims || sumDims.size() != 1 || sumDims[0] != 1) return std::nullopt;
-      // expOp = exponential(subtract(x_arg, broadcast(broadcast(...))))
+      if (!isOp(softmaxRoot, "stablehlo.divide")) return false;
+      if (softmaxRoot->getNumOperands() != 2) return false;
+      mlir::Operation *expOp = softmaxRoot->getOperand(0).getDefiningOp();
+      if (!isOp(expOp, "stablehlo.exponential")) return false;
+      mlir::Operation *sumReduce =
+          unwrapTwoBd(softmaxRoot->getOperand(1));
+      if (!isOp(sumReduce, "stablehlo.reduce")) return false;
+      if (sumReduce->getNumOperands() != 2) return false;
+      if (sumReduce->getOperand(0).getDefiningOp() != expOp) return false;
+      mlir::Operation *zeroConst =
+          sumReduce->getOperand(1).getDefiningOp();
+      if (!isOp(zeroConst, "stablehlo.constant")) return false;
+      auto sumDims =
+          sumReduce->getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
+      if (!sumDims || sumDims.size() != 1 || sumDims[0] != 1) return false;
       mlir::Operation *subOp = expOp->getOperand(0).getDefiningOp();
-      if (!isOp(subOp, "stablehlo.subtract")) return std::nullopt;
-      auto xArg = mlir::dyn_cast<mlir::BlockArgument>(subOp->getOperand(0));
-      if (!xArg || xArg.getOwner() != &body) return std::nullopt;
+      if (!isOp(subOp, "stablehlo.subtract")) return false;
+      mlir::Value xV = subOp->getOperand(0);
       mlir::Operation *maxFold = unwrapTwoBd(subOp->getOperand(1));
-      if (!isOp(maxFold, "stablehlo.maximum")) return std::nullopt;
-      // maxFold = max(broadcast(-inf), reduce_max(x_arg, -inf))
+      if (!isOp(maxFold, "stablehlo.maximum")) return false;
       mlir::Operation *infBd = nullptr;
       mlir::Operation *maxReduce = nullptr;
       for (int s = 0; s < 2; ++s) {
-        mlir::Operation *bd =
-            unwrapBdConst(maxFold->getOperand(s));
+        mlir::Operation *bd = unwrapBdConst(maxFold->getOperand(s));
         if (bd) {
           infBd = bd;
           maxReduce = maxFold->getOperand(1 - s).getDefiningOp();
           break;
         }
       }
-      if (!infBd || !isOp(maxReduce, "stablehlo.reduce")) return std::nullopt;
-      if (maxReduce->getNumOperands() != 2) return std::nullopt;
-      auto xArg2 =
-          mlir::dyn_cast<mlir::BlockArgument>(maxReduce->getOperand(0));
-      if (!xArg2 || xArg2 != xArg) return std::nullopt;
+      if (!infBd || !isOp(maxReduce, "stablehlo.reduce")) return false;
+      if (maxReduce->getNumOperands() != 2) return false;
+      if (maxReduce->getOperand(0) != xV) return false;
       mlir::Operation *infInit = maxReduce->getOperand(1).getDefiningOp();
-      if (!isOp(infInit, "stablehlo.constant")) return std::nullopt;
-      auto maxDims = maxReduce->getAttrOfType<mlir::DenseI64ArrayAttr>(
-          "dimensions");
-      if (!maxDims || maxDims.size() != 1 || maxDims[0] != 1) return std::nullopt;
+      if (!isOp(infInit, "stablehlo.constant")) return false;
+      auto maxDims =
+          maxReduce->getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
+      if (!maxDims || maxDims.size() != 1 || maxDims[0] != 1) return false;
+      inputOut = xV;
+      auto absorb2bd = [&](mlir::Value v) {
+        if (mlir::Operation *bd1 = v.getDefiningOp()) {
+          absorbedOut.insert(bd1);
+          if (mlir::Operation *bd0 = bd1->getOperand(0).getDefiningOp())
+            absorbedOut.insert(bd0);
+        }
+      };
+      absorb2bd(softmaxRoot->getOperand(1));
+      absorb2bd(subOp->getOperand(1));
+      absorbedOut.insert(softmaxRoot);
+      absorbedOut.insert(expOp);
+      absorbedOut.insert(subOp);
+      absorbedOut.insert(sumReduce);
+      absorbedOut.insert(zeroConst);
+      absorbedOut.insert(maxFold);
+      absorbedOut.insert(maxReduce);
+      absorbedOut.insert(infInit);
+      absorbedOut.insert(infBd);
+      for (mlir::Operation *u : infBd->getUsers())
+        absorbedOut.insert(u);
+      return true;
+    };
 
+    auto tryMatchSoftmax =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      mlir::Value xV;
+      llvm::DenseSet<mlir::Operation *> ab;
+      if (!recognizeSoftmaxChain(root, xV, ab)) return std::nullopt;
+      // Standalone softmax: the input must be a function block arg —
+      // otherwise the kernel can't be wired to a host dist.
+      auto xArg = mlir::dyn_cast<mlir::BlockArgument>(xV);
+      if (!xArg || xArg.getOwner() != &body) return std::nullopt;
       auto xType = mlir::dyn_cast<mlir::RankedTensorType>(xArg.getType());
       if (!xType || xType.getShape().size() != 2) return std::nullopt;
-
       PatternMatch m;
       m.kernelName = "softmax";
       m.operands = {xArg};
       m.resultDims.assign(xType.getShape().begin(), xType.getShape().end());
       m.rootOp = root;
-      // Absorb the chain. Also absorb the broadcasts that feed broadcasts
-      // (chains of two) — find them via the divide's right operand and
-      // the subtract's right operand and the maxFold's input.
-      auto absorbTwoBdChain = [&](mlir::Value v) {
-        mlir::Operation *bd1 = v.getDefiningOp();
-        if (bd1) m.absorbed.insert(bd1);
-        if (bd1) {
-          mlir::Operation *bd0 = bd1->getOperand(0).getDefiningOp();
-          if (bd0) m.absorbed.insert(bd0);
-        }
+      m.absorbed = std::move(ab);
+      return m;
+    };
+
+    // JAX attention (the `softmax(Q @ K^T / sqrt(D)) @ V` shape) — root
+    // is the final dot_general. CerebrasHLO's @attention kernel takes
+    // (Q [Tq, D], K [Tk, D], V [Tk, D]) -> O [Tq, D] with a default
+    // scale of 1/sqrt(D), so we don't carry a custom scale attribute as
+    // long as the JAX constant matches Q's last dim.
+    auto tryMatchAttention =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      auto isOp = [](mlir::Operation *op, llvm::StringRef name) {
+        return op && op->getName().getStringRef() == name;
       };
-      absorbTwoBdChain(root->getOperand(1));   // sum broadcasts
-      absorbTwoBdChain(subOp->getOperand(1));  // max broadcasts
+      // Helper: a stablehlo.dot_general's dot_dimension_numbers is the
+      // standard matmul shape (no batching, lhs_contracting=[1],
+      // rhs_contracting=[0]).
+      auto isStandardMatmul = [&](mlir::Operation *dot) -> bool {
+        auto dn = dot->getAttrOfType<mlir::DictionaryAttr>(
+            "dot_dimension_numbers");
+        std::vector<int64_t> lhs_b, rhs_b, lhs_c, rhs_c;
+        if (!readDdnList(dot, dn, "lhs_batching_dimensions", lhs_b) ||
+            !readDdnList(dot, dn, "rhs_batching_dimensions", rhs_b) ||
+            !readDdnList(dot, dn, "lhs_contracting_dimensions", lhs_c) ||
+            !readDdnList(dot, dn, "rhs_contracting_dimensions", rhs_c))
+          return false;
+        return lhs_b.empty() && rhs_b.empty() &&
+               lhs_c == std::vector<int64_t>{1} &&
+               rhs_c == std::vector<int64_t>{0};
+      };
+
+      if (!isOp(root, "stablehlo.dot_general")) return std::nullopt;
+      if (root->getNumOperands() != 2) return std::nullopt;
+      if (!isStandardMatmul(root)) return std::nullopt;
+      // operand 0 = softmax output, operand 1 = V (block arg).
+      mlir::Operation *smRoot = root->getOperand(0).getDefiningOp();
+      mlir::Value vV = root->getOperand(1);
+      auto vArg = mlir::dyn_cast<mlir::BlockArgument>(vV);
+      if (!vArg || vArg.getOwner() != &body) return std::nullopt;
+      mlir::Value softmaxInput;
+      llvm::DenseSet<mlir::Operation *> sm_absorbed;
+      if (!recognizeSoftmaxChain(smRoot, softmaxInput, sm_absorbed))
+        return std::nullopt;
+      // softmaxInput should be the SCALED scores: divide(qk, broadcast(sqrt(D))).
+      mlir::Operation *scaleDiv = softmaxInput.getDefiningOp();
+      if (!isOp(scaleDiv, "stablehlo.divide")) return std::nullopt;
+      mlir::Operation *qkDot = scaleDiv->getOperand(0).getDefiningOp();
+      mlir::Operation *sqrtBd = scaleDiv->getOperand(1).getDefiningOp();
+      if (!isOp(qkDot, "stablehlo.dot_general")) return std::nullopt;
+      if (!isOp(sqrtBd, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      mlir::Operation *sqrtOp = sqrtBd->getOperand(0).getDefiningOp();
+      if (!isOp(sqrtOp, "stablehlo.sqrt")) return std::nullopt;
+      mlir::Operation *dConst = sqrtOp->getOperand(0).getDefiningOp();
+      if (!isOp(dConst, "stablehlo.constant")) return std::nullopt;
+      if (!isStandardMatmul(qkDot)) return std::nullopt;
+      auto qArg =
+          mlir::dyn_cast<mlir::BlockArgument>(qkDot->getOperand(0));
+      if (!qArg || qArg.getOwner() != &body) return std::nullopt;
+      // K is transpose([1, 0]) of the K block arg.
+      mlir::Operation *kTrans = qkDot->getOperand(1).getDefiningOp();
+      if (!isOp(kTrans, "stablehlo.transpose")) return std::nullopt;
+      auto permAttr =
+          kTrans->getAttrOfType<mlir::DenseI64ArrayAttr>("permutation");
+      if (!permAttr || permAttr.size() != 2 ||
+          permAttr[0] != 1 || permAttr[1] != 0)
+        return std::nullopt;
+      auto kArg = mlir::dyn_cast<mlir::BlockArgument>(kTrans->getOperand(0));
+      if (!kArg || kArg.getOwner() != &body) return std::nullopt;
+
+      // Shape and scale validation. @attention defaults to 1/sqrt(D), so
+      // the constant must equal D (the last dim of Q).
+      auto qType = mlir::dyn_cast<mlir::RankedTensorType>(qArg.getType());
+      auto kType = mlir::dyn_cast<mlir::RankedTensorType>(kArg.getType());
+      auto vType = mlir::dyn_cast<mlir::RankedTensorType>(vArg.getType());
+      if (!qType || qType.getShape().size() != 2) return std::nullopt;
+      if (!kType || kType.getShape().size() != 2) return std::nullopt;
+      if (!vType || vType.getShape().size() != 2) return std::nullopt;
+      int64_t Tq = qType.getShape()[0], D = qType.getShape()[1];
+      int64_t Tk = kType.getShape()[0];
+      if (kType.getShape()[1] != D) return std::nullopt;
+      if (vType.getShape()[0] != Tk || vType.getShape()[1] != D)
+        return std::nullopt;
+      // Check the scale const equals D (so the default 1/sqrt(D) is right).
+      {
+        auto valAttr =
+            dConst->getAttrOfType<mlir::DenseElementsAttr>("value");
+        if (!valAttr) return std::nullopt;
+        if (!mlir::isa<mlir::FloatType>(valAttr.getElementType()))
+          return std::nullopt;
+        auto v = *valAttr.getValues<llvm::APFloat>().begin();
+        if (std::fabs(v.convertToFloat() - (float)D) > 1e-4f)
+          return std::nullopt;
+      }
+
+      PatternMatch m;
+      m.kernelName = "attention";
+      m.operands = {qArg, kArg, vArg};
+      m.resultDims = {Tq, D};
+      m.rootOp = root;
+      // Absorb everything: the softmax chain, the scale divide and its
+      // const/sqrt/broadcast, the QK^T dot_general + transpose, and the
+      // final dot_general.
+      for (mlir::Operation *a : sm_absorbed) m.absorbed.insert(a);
       m.absorbed.insert(root);
-      m.absorbed.insert(expOp);
-      m.absorbed.insert(subOp);
-      m.absorbed.insert(sumReduce);
-      m.absorbed.insert(zeroConst);
-      m.absorbed.insert(maxFold);
-      m.absorbed.insert(maxReduce);
-      m.absorbed.insert(infInit);
-      // The infBd const + its broadcast (single layer).
-      m.absorbed.insert(infBd);
-      for (mlir::Operation *u : infBd->getUsers()) m.absorbed.insert(u);
+      m.absorbed.insert(scaleDiv);
+      m.absorbed.insert(qkDot);
+      m.absorbed.insert(sqrtBd);
+      m.absorbed.insert(sqrtOp);
+      m.absorbed.insert(dConst);
+      m.absorbed.insert(kTrans);
       return m;
     };
 
@@ -581,15 +702,18 @@ struct StablehloToFabricPass
     // gets recorded; every intermediate op is added to `absorbed` so the
     // S1 walk skips them. Patterns are tried in order of specificity —
     // most-specific (longest chain) first so a more general match
-    // doesn't preempt a fused one.
+    // doesn't preempt a fused one. Attention comes before softmax: an
+    // attention block contains a softmax, so the softmax matcher must
+    // not absorb the inner softmax independently.
     llvm::DenseMap<mlir::Operation *, PatternMatch> matchByRoot;
     llvm::DenseSet<mlir::Operation *> absorbed;
     auto tryMatch = [&](mlir::Operation *opPtr) {
       if (absorbed.contains(opPtr)) return;
       std::optional<PatternMatch> m;
-      if (!(m = tryMatchRmsNorm(opPtr)))
-       if (!(m = tryMatchGeluTanh(opPtr)))
-        m = tryMatchSoftmax(opPtr);
+      if (!(m = tryMatchAttention(opPtr)))
+       if (!(m = tryMatchRmsNorm(opPtr)))
+        if (!(m = tryMatchGeluTanh(opPtr)))
+         m = tryMatchSoftmax(opPtr);
       if (!m) return;
       // Reject overlapping matches — if any absorbed op is already
       // owned by another match's set we drop this one.

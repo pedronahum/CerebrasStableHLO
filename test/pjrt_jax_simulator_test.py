@@ -123,6 +123,31 @@ def main() -> int:
         return 1
     print(f"  OK  softmax: max|diff|={diff:.2e}")
 
+    # S2 attention pattern: scaled-dot-product attention as
+    # `softmax(Q @ K^T / sqrt(D)) @ V` arrives as ~21 stablehlo ops and
+    # collapses to a single fabric.kernel @attention(Q, K, V).
+    print("\n--- attention through fused @attention on simulator ---")
+    @jax.jit
+    def attn_fn(Q, K, V):
+        D = Q.shape[-1]
+        scores = (Q @ K.T) / jnp.sqrt(jnp.float32(D))
+        p = jax.nn.softmax(scores, axis=-1)
+        return p @ V
+    Q = jnp.array(rng.standard_normal((4, 8)).astype(np.float32))
+    K = jnp.array(rng.standard_normal((6, 8)).astype(np.float32))
+    V = jnp.array(rng.standard_normal((6, 8)).astype(np.float32))
+    got = attn_fn(Q, K, V)
+    qn, kn, vn = np.asarray(Q), np.asarray(K), np.asarray(V)
+    scores = (qn @ kn.T) / np.sqrt(np.float32(qn.shape[-1]))
+    e = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    p = e / e.sum(axis=-1, keepdims=True)
+    want = p @ vn
+    diff = np.abs(np.asarray(got) - want).max()
+    if not np.allclose(np.asarray(got), want, atol=1e-5):
+        print(f"  BAD: max|diff|={diff}")
+        return 1
+    print(f"  OK  attention: max|diff|={diff:.2e}")
+
     print("\nALL OK — JAX → simulator end-to-end")
     return 0
 
