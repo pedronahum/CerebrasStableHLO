@@ -1,0 +1,14 @@
+build/
+.venv/
+*.so
+*.dylib
+*.o
+*.a
+.cache/
+.DS_Store
+compile_commands.json
+python/*.egg-info/
+python/build/
+python/dist/
+__pycache__/
+*.pyc

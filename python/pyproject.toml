@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jax-cerebrasstablehlo"
+version = "0.0.1"
+description = "CerebrasStableHLO PJRT plugin for JAX — StableHLO execution on the Cerebras Wafer-Scale Engine"
+requires-python = ">=3.10"
+dependencies = ["jax>=0.4.0"]
+
+[project.entry-points.'jax_plugins']
+cerebrasstablehlo = "jax_plugins.cerebrasstablehlo"
+
+[tool.setuptools.packages.find]
+include = ["jax_plugins*"]

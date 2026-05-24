@@ -1,0 +1,30 @@
+# The PJRT plugin shared library. JAX dlopens this and resolves the
+# GetPjrtApi symbol via xb.register_plugin(...).
+#
+# S1: links against MLIR + our StablehloImport dialect so Compile can parse
+# stablehlo MLIR text. CerebrasHLO Fabric/Emit are still NOT linked here —
+# the runtime path is identity-memcpy until S1d wires it up.
+
+add_library(PJRTCerebrasStableHLO SHARED Plugin.cpp)
+
+set_target_properties(PJRTCerebrasStableHLO PROPERTIES
+  CXX_STANDARD 17
+  CXX_STANDARD_REQUIRED ON
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON
+  POSITION_INDEPENDENT_CODE ON
+  PREFIX "lib"
+  OUTPUT_NAME "PJRTCerebrasStableHLO"
+)
+
+target_include_directories(PJRTCerebrasStableHLO PRIVATE
+  ${PROJECT_SOURCE_DIR}/third_party
+)
+
+target_link_libraries(PJRTCerebrasStableHLO PRIVATE
+  CerebrasStableHLOStablehloImport
+  MLIRIR
+  MLIRParser
+  MLIRSupport
+  MLIRFuncDialect
+)

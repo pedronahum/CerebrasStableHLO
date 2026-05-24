@@ -1,0 +1,217 @@
+# CerebrasStableHLO — Design Document
+
+**Status:** Draft v0.1 — scaffolding only, no implementation yet
+**Last updated:** 2026-05-22
+**Repository:** `/Users/pedro/programming/CerebrasStableHLO` (standalone, sibling to `CerebrasHLO/` and `MetalHLO/`)
+
+CerebrasStableHLO is the **StableHLO + PJRT front door** to the Cerebras Wafer-Scale Engine. It registers as a JAX plugin (`jax_plugins.cerebrasstablehlo`), receives StableHLO bytecode from `jax.jit`, lowers it to the existing CerebrasHLO Fabric dialect, and runs it on the WSE via CerebrasHLO's CSL emitter + cslc driver + SdkRuntime wrapper.
+
+It is **the work that CerebrasHLO Decision D4 deferred** out of v1 (CerebrasHLO/DESIGN.md §0). With CerebrasHLO at P0–P4 + composer green on the simulator, that deferral is satisfied and the work begins here as a sibling repo rather than folded back in-tree.
+
+See `SCOPING.md` for the initial investigation that informed these decisions.
+
+---
+
+## 0. Decision log
+
+| # | Decision | Choice | Status |
+|---|----------|--------|--------|
+| C1 | Repo layout | **Sibling repo** consuming CerebrasHLO via `add_subdirectory(../CerebrasHLO EXCLUDE_FROM_ALL)`; not a second importer in-tree | Ratified 2026-05-22 |
+| C2 | v1 target workload | **Small transformer block on the WSE simulator**, end-to-end from `jax.jit` (forward only — autodiff is JAX's problem, matching MetalHLO) | Ratified 2026-05-22 |
+| C3 | Coverage philosophy | **Loud-fail** on unsupported StableHLO patterns at compile time, with source-mapped diagnostics. No silent fallthrough to a generic per-PE path beyond the explicit elementwise allow-list | Ratified 2026-05-22 |
+| C4 | Implementation language | **C++/MLIR** for the importer + PJRT plugin (matches CerebrasHLO); Python for the JAX entry point and the bytecode→text helper (matches MetalHLO) | Implied by C1 |
+| C5 | StableHLO ingestion | **VHLO portable artifact in → MLIR text** via a Python subprocess that calls JAX's own `_stablehlo.deserialize_portable_artifact()` (matches MetalHLO `bytecode_to_text.py`) | From MetalHLO precedent |
+| C6 | Sharding | **Single device for v1.** The wafer presents as one PJRT device; CerebrasHLO already handles within-wafer spatial distribution. `pjit`/`shard_map` are not supported in v1 (matches MetalHLO posture) | Matches MetalHLO |
+| C7 | Build | Out-of-tree MLIR (Homebrew LLVM 22) — same toolchain as CerebrasHLO so `add_subdirectory` is ABI-clean | Inherited from CerebrasHLO |
+
+---
+
+## 1. Architecture
+
+```
+   JAX program
+       │  jax.jit(...) → VHLO bytecode (StableHLO portable artifact)
+       ▼
+  ┌─────────────────────────────────────────────────────────────────┐
+  │  PJRT plugin  (libPJRTCerebrasStableHLO.so)                       │
+  │  Client / Device / Buffer / Executable / Compile / Execute         │
+  └─────────────────────────┬───────────────────────────────────────┘
+                            ▼
+       bytecode → MLIR text  (Python subprocess, JAX's own deserializer; C5)
+                            ▼
+  ┌─────────────────────────────────────────────────────────────────┐
+  │  CerebrasStableHLO compiler                                       │
+  │  ├─ StablehloImport dialect    (mirrors XernImport — allowUnknown) │
+  │  └─ --stablehlo-to-fabric pass (pattern matchers — §3)             │
+  └─────────────────────────┬───────────────────────────────────────┘
+                            ▼
+  ┌─────────────────────────────────────────────────────────────────┐
+  │  CerebrasHLO (consumed as a sibling library; C1)                  │
+  │  Fabric IR → placement → routes → colors → schedule → CSL emit     │
+  │  cslc driver (Lima VM) → WSE artifact → SdkRuntime                 │
+  └─────────────────────────┬───────────────────────────────────────┘
+                            ▼
+                 host outputs back to JAX
+```
+
+**What CerebrasStableHLO owns:**
+
+- The PJRT plugin (`lib/PJRT/`, exposes `GetPjrtApi`).
+- The StablehloImport dialect (`include/cerebrasstablehlo/Dialect/StablehloImport/IR/`, `lib/Dialect/StablehloImport/IR/`). A minimal MLIR dialect that exists only to *parse* StableHLO text — `allowUnknownOperations()`, plus any types we need to round-trip. We do **not** link OpenXLA's stablehlo C++ libraries.
+- The `--stablehlo-to-fabric` pass (`lib/Dialect/StablehloImport/Transforms/`). Walks the imported StableHLO module by op name and synthesizes Fabric IR. Pattern matchers for attention, norms, etc. (§3).
+- The `cerebrasstablehlo-opt` tool — registers Fabric + StablehloImport, calls into CerebrasHLO's Fabric passes (mirrors CerebrasHLO's `cerebras-hlo-opt`).
+- The JAX plugin entry (`python/jax_plugins/cerebrasstablehlo/`) and pyproject entry_point.
+- A loud-fail diagnostic surface: any unsupported StableHLO op or unrecognized pattern fails compilation with a source-mapped error (C3).
+
+**What CerebrasStableHLO consumes from CerebrasHLO (verbatim):**
+
+- `CerebrasHLOFabric` — the Fabric dialect (types, ops, attrs, verifier).
+- `CerebrasHLOFabricTransforms` — placement, route insertion, color allocation, scheduling.
+- `CerebrasHLOEmit` — the CSL emitter and the composer (linear / fan-out / fan-in / residual / generic graph).
+- The kernel library under `CerebrasHLO/kernels/` (referenced by `fabric.kernel_decl` symbols).
+- `runtime/cerebrashlo/` — the `cslc` driver (with Lima VM detection and P&R cache) and the SdkRuntime wrapper. Imported as a Python package by the PJRT plugin's execute path, or invoked as a subprocess.
+
+---
+
+## 2. The StablehloImport dialect
+
+Mirrors `CerebrasHLO/include/cerebrashlo/Dialect/XernImport/IR/`. The pattern there:
+
+```
+XernImport.td   ←  dialect decl + types + attrs (tablegen)
+XernImport.h    ←  generated includes
+XernImportDialect.cpp  ←  initialize() with addTypes/addAttributes/allowUnknownOperations()
+```
+
+For StablehloImport, the dialect is simpler than XernImport because StableHLO's text form uses the `builtin.tensor` type — we do not need to re-define a tensor type. We do need a dialect handle so `stablehlo.add`, `stablehlo.dot_general`, etc. parse generically. The dialect's `initialize()` calls `allowUnknownOperations()` and that is essentially it.
+
+The `bytecode_to_text.py` helper (mirrored from MetalHLO) strips JAX-specific annotations (`jax.public`, `sdy.sharding`, `precision_config`, …) and rewrites a handful of pretty-form / generic-form mismatches before handing the text to our parser. Most of those rewrites carry over wholesale; we will rev them as we hit new JAX outputs.
+
+---
+
+## 3. The `--stablehlo-to-fabric` pass (the hard part)
+
+The Xern importer in CerebrasHLO works because Xern MLIR carries semantic structure (named indices, attention as a single op, sharding intent, kernel composition metadata). StableHLO carries none of that — it is a *decomposed* IR. So `--stablehlo-to-fabric` is fundamentally a **pattern matcher** that re-recognizes structure JAX threw away.
+
+### 3.1 Op-by-op direct mapping (the easy part)
+
+| StableHLO | Fabric | Notes |
+|---|---|---|
+| `stablehlo.dot_general` (2D × 2D, contracting dim 1×0) | `fabric.kernel @gemm` | The bread-and-butter case |
+| Elementwise `add`, `multiply`, `subtract`, `negate`, `exp`, `log`, `sqrt`, `tanh`, `rsqrt`, `compare`, `select` | per-PE generic kernel | The only path that *isn't* a hand-tuned kernel |
+| `stablehlo.broadcast_in_dim`, `stablehlo.reshape`, `stablehlo.transpose`, `stablehlo.slice` | encoded into the consuming kernel's layout, or a `fabric.redist` | Layout-only when possible |
+| `stablehlo.reduce` with sum/max/min over an axis | `fabric.kernel @reduce` (new template if not present) | |
+| `stablehlo.convert` (dtype cast) | layout note + bridge in §5.4 precision policy | f32/f16/bf16 only for v1 |
+
+### 3.2 Pattern matchers (the load-bearing part)
+
+| Pattern (in StableHLO) | Maps to | Detection |
+|---|---|---|
+| `dot_general → softmax → dot_general` (with optional scale + mask) | `fabric.kernel @attention` or `@flash_attention` | Match Q·Kᵀ, then a `reduce`+`exp`+normalize chain (the StableHLO lowering of softmax), then a final dot_general |
+| `mul·rsqrt(reduce(square) + ε)` chain | `fabric.kernel @rmsnorm` | StableHLO doesn't have an rmsnorm op — the JAX lowering is the canonical decomposition |
+| Standard layernorm decomposition (mean, var, normalize, scale-shift) | `fabric.kernel @layernorm` | |
+| Exact GELU expansion (erf-based or tanh approximation) | `fabric.kernel @gelu` | Two variants — match both |
+| SwiGLU (`silu(x · W_gate) · (x · W_up)`) | `fabric.kernel @swiglu` | Pattern over two `dot_general`s + a `silu` |
+
+These patterns are brittle to JAX-side rewrites (e.g. fp16 promotions that change the cast placement). The matcher should be tolerant — e.g. ignore `stablehlo.convert` nodes when matching the structural shape — but always **loud-fail** (C3) when it sees a *close-but-not-matching* attention shape rather than silently dropping back to per-PE softmax (which would compile but run for hours).
+
+### 3.3 Sharding (deferred per C6)
+
+For v1, any `sdy.mesh` / `#sdy.sharding` attribute in the input is stripped at `bytecode_to_text.py` (the MetalHLO helper already does this). `pjit` programs lower the same as `jit` programs. Multi-device sharding is a follow-up phase, and the semantic mapping to Cerebras's weight-streaming + pure-data-parallelism model is non-trivial (see CerebrasHLO/DESIGN.md §17.2).
+
+---
+
+## 4. The PJRT plugin
+
+Mirrors MetalHLO's `Sources/PJRTMetalHLO/` — ported to C++ (matches CerebrasHLO's language; the PJRT C ABI is language-agnostic so this is a matter of taste, not a constraint). One translation unit per concern:
+
+```
+lib/PJRT/
+├── Api.cpp           — builds PJRT_Api vtable, exports GetPjrtApi
+├── Client.cpp        — PJRT_Client (single device for v1)
+├── Device.cpp        — PJRT_Device — one CPU-like device exposing the wafer
+├── Buffer.cpp        — PJRT_Buffer — host buffer for now (no on-fabric residency)
+├── Executable.cpp    — PJRT_Executable / PJRT_LoadedExecutable
+│                       compile: VHLO bytecode → text (subprocess) → parse →
+│                                --stablehlo-to-fabric → CerebrasHLO passes →
+│                                CSL emit → cslc → cached artifact
+│                       execute: load artifact → SdkRuntime → run → collect
+├── Event.cpp         — synchronous for v1 (PJRT_Event_IsReady = true)
+├── Error.cpp / Memory.cpp / Topology.cpp — stubs
+```
+
+Required PJRT API entry points (~50 of ~150 — the rest return UNIMPLEMENTED, matching MetalHLO). Uses OpenXLA's `pjrt_c_api.h` vendored at `third_party/pjrt_c_api.h` (no other OpenXLA dependency).
+
+---
+
+## 5. The JAX plugin entry
+
+Direct port of MetalHLO's `python/`:
+
+```
+python/
+├── pyproject.toml           — entry_points.'jax_plugins'.cerebrasstablehlo = "jax_plugins.cerebrasstablehlo"
+└── jax_plugins/cerebrasstablehlo/
+    ├── __init__.py          — xb.register_plugin("cerebrasstablehlo", priority=500, library_path=...)
+    └── bytecode_to_text.py  — VHLO bytecode → MLIR text (JAX's own deserializer)
+```
+
+`pip install -e python/` from the repo root puts the entry point on the JAX plugin path; `import jax` then auto-discovers it. The plugin's `library_path` resolves the built `libPJRTCerebrasStableHLO.so` from `build/lib/` (cmake build dir) or `$CEREBRASSTABLEHLO_PLUGIN_PATH`.
+
+---
+
+## 6. Phased roadmap
+
+| Phase | Goal | Exit |
+|---|---|---|
+| **S0** | Plumbing only — PJRT plugin loads, enumerates one device, identity function round-trips | `jax.jit(lambda x: x)` runs on `jax.devices("cerebrasstablehlo")[0]` and returns the right answer. No `--stablehlo-to-fabric` pattern matching needed (identity is a trivial parameter return); but the full compile→Fabric→CSL→cslc→SdkRuntime→collect path executes on the simulator. **This is the runtime-first gate, mirroring CerebrasHLO P0.** |
+| **S1** | Elementwise allow-list via per-PE generic kernels — `add`, `multiply`, `select`, `broadcast`, `reshape`, small `dot_general` | A handful of small jitted JAX functions return numerically correct results vs. JAX CPU |
+| **S2** | First real pattern — `dot_general → @gemm` (CerebrasHLO already has `@gemm`); shape/layout inference end-to-end | An MLP `Dense → relu → Dense` runs on the simulator with parity |
+| **S3** | The attention + norm + activation pattern matchers (§3.2). RMSNorm, LayerNorm, GELU, SwiGLU, attention | A small transformer block (1 layer, tiny dims) runs end-to-end — **the v1 target (C2)** |
+| **S4** | Coverage push — fill in StableHLO primitives that the small transformer needed but we hand-rolled; add a JAX test suite (subset of MetalHLO's) | A documented coverage matrix; gaps are explicit loud-fail errors |
+
+S0 is the gate. As with CerebrasHLO's P0, doing the plumbing end-to-end before any compiler work proves the runtime independently. Everything after S0 is pattern matching against StableHLO and adding kernels (or relying on CerebrasHLO to add them).
+
+---
+
+## 7. Out of scope for v1
+
+- **Multi-device / sharding** (C6) — `pjit`, `shard_map`, `nn.partitioning` are not supported. The wafer is one PJRT device.
+- **Training** — JAX runs `grad` before producing StableHLO, so the importer "supports training" in the sense that the backward pass is just more forward ops; but the *runtime model* for resident weights and multi-step orchestration is CerebrasHLO P5/§11 work, not ours.
+- **Quantization, `custom_vjp`, dynamic shapes.** Mirrors MetalHLO's exclusions.
+- **Hardware** — v1 is the WSE simulator only (inherited from CerebrasHLO).
+
+---
+
+## 8. Layout
+
+Standard MLIR conventions, mirroring CerebrasHLO/§9:
+
+```
+CerebrasStableHLO/
+├── DESIGN.md  SCOPING.md  README.md  ONBOARDING.md
+├── CMakeLists.txt                  ← top-level; pulls in ../CerebrasHLO
+├── include/cerebrasstablehlo/
+│   └── Dialect/StablehloImport/
+│       ├── IR/                     ← StablehloImport.{h,td}
+│       └── Transforms/             ← Passes.{h,td} for --stablehlo-to-fabric
+├── lib/
+│   ├── Dialect/StablehloImport/
+│   │   ├── IR/                     ← StablehloImportDialect.cpp
+│   │   └── Transforms/             ← StablehloToFabric.cpp, AttentionMatcher.cpp, …
+│   └── PJRT/                       ← Api.cpp, Client.cpp, Executable.cpp, …
+├── tools/cerebrasstablehlo-opt/    ← cerebrasstablehlo-opt.cpp
+├── python/
+│   ├── pyproject.toml
+│   └── jax_plugins/cerebrasstablehlo/  ← __init__.py, bytecode_to_text.py
+├── third_party/                    ← pjrt_c_api.h (vendored from OpenXLA)
+├── examples/                       ← s0_identity, s1_elementwise, s2_mlp, s3_transformer
+└── test/                           ← lit suite + JAX parity tests
+```
+
+---
+
+## 9. Open follow-ups
+
+- Add a `CerebrasHLOConfig.cmake` export to CerebrasHLO so consumers can `find_package(CerebrasHLO)` instead of relying on a sibling-dir `add_subdirectory`. Not blocking — the `add_subdirectory(EXCLUDE_FROM_ALL)` path is fine for now.
+- Decide whether the PJRT execute path should `import` the Python `runtime/cerebrashlo/` modules in-process (linking the embedded interpreter) or shell out to `cs_python` (the SDK's wrapper). The latter is simpler and matches how CerebrasHLO examples already run; the former is faster for repeated jit calls. **Likely shell out for S0, in-process for S1+.**
