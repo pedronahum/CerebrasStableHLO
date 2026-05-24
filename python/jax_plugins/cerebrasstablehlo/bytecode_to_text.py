@@ -43,6 +43,40 @@ def main():
     text = re.sub(r",\s*precision_config\s*=\s*\[[^\]]*\]", "", text)
     text = re.sub(r",\s*precision\s*=\s*\[[^\]]*\]", "", text)
 
+    # Expand stablehlo.convolution's dimension_numbers from the
+    # `#stablehlo.conv<[b, 0, 1, f]x[0, 1, i, o]->[b, 0, 1, f]>` form into
+    # the individual i64 + array<i64: ...> attributes the analyzer reads.
+    # Done before the generic #stablehlo.NAME<...> → {...} rewrite below
+    # because the conv form isn't a valid dict literal.
+    def expand_conv_dn(m):
+        i_lay = [s.strip() for s in m.group(1).split(",")]
+        k_lay = [s.strip() for s in m.group(2).split(",")]
+        o_lay = [s.strip() for s in m.group(3).split(",")]
+        i_b = i_lay.index("b")
+        i_f = i_lay.index("f")
+        i_sp = [j for j, c in enumerate(i_lay) if c not in ("b", "f")]
+        k_i = k_lay.index("i")
+        k_o = k_lay.index("o")
+        k_sp = [j for j, c in enumerate(k_lay) if c not in ("i", "o")]
+        o_b = o_lay.index("b")
+        o_f = o_lay.index("f")
+        o_sp = [j for j, c in enumerate(o_lay) if c not in ("b", "f")]
+        parts = [
+            f"input_batch_dimension = {i_b} : i64",
+            f"input_feature_dimension = {i_f} : i64",
+            f"input_spatial_dimensions = array<i64: {', '.join(str(x) for x in i_sp)}>",
+            f"kernel_input_feature_dimension = {k_i} : i64",
+            f"kernel_output_feature_dimension = {k_o} : i64",
+            f"kernel_spatial_dimensions = array<i64: {', '.join(str(x) for x in k_sp)}>",
+            f"output_batch_dimension = {o_b} : i64",
+            f"output_feature_dimension = {o_f} : i64",
+            f"output_spatial_dimensions = array<i64: {', '.join(str(x) for x in o_sp)}>",
+        ]
+        return ", ".join(parts)
+    text = re.sub(
+        r"dimension_numbers\s*=\s*#stablehlo\.conv<\[([^\]]+)\]x\[([^\]]+)\]->\[([^\]]+)\]>",
+        expand_conv_dn, text)
+
     # Convert StableHLO typed struct attributes (#stablehlo.NAME<INNER>) to
     # plain dict attributes ({INNER}). The dialect provides no attribute
     # parsing hook in our context, so we strip the type wrapper and let the

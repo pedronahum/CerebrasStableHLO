@@ -213,6 +213,28 @@ def main() -> int:
     n = jax.random.normal(key, (4,))
     check("random_normal_shape", n.shape, (4,))
 
+    # --- 2D convolution with SAME padding (NHWC / HWIO) ---
+    rng2 = np.random.default_rng(1)
+    conv_x = jnp.array(rng2.standard_normal((1, 4, 4, 2)).astype(np.float32))
+    conv_k = jnp.array(rng2.standard_normal((3, 3, 2, 3)).astype(np.float32))
+    conv_y = jax.lax.conv_general_dilated(
+        conv_x, conv_k, (1, 1), "SAME",
+        dimension_numbers=("NHWC", "HWIO", "NHWC"))
+    # numpy reference with explicit (1, 1) padding.
+    cxnp = np.pad(np.asarray(conv_x), ((0,0), (1,1), (1,1), (0,0)))
+    cknp = np.asarray(conv_k)
+    conv_ref = np.zeros((1, 4, 4, 3), np.float32)
+    for i in range(4):
+        for j in range(4):
+            for o in range(3):
+                acc = 0.0
+                for kh in range(3):
+                    for kw in range(3):
+                        for ci in range(2):
+                            acc += cxnp[0, i+kh, j+kw, ci] * cknp[kh, kw, ci, o]
+                conv_ref[0, i, j, o] = acc
+    check("conv2d_SAME", conv_y, conv_ref)
+
     print()
     if _FAILED:
         print(f"FAILED ({len(_FAILED)}): {_FAILED}")

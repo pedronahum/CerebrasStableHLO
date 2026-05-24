@@ -481,6 +481,12 @@ struct HostInstruction {
   int64_t conv_output_batch_dim = 0;
   int64_t conv_output_feature_dim = 0;
   std::vector<int64_t> conv_output_spatial_dims;
+  // Per-spatial-axis padding (low, high). Empty (or all zero) means no
+  // padding. The executor walks the padded input coordinate space and
+  // treats out-of-range positions as 0 (they contribute nothing to the
+  // dot product).
+  std::vector<int64_t> conv_padding_low;
+  std::vector<int64_t> conv_padding_high;
   // For HostOp::Reverse: axes to reverse along.
   std::vector<int64_t> reverse_dimensions;
   // For HostOp::While. Variadic state: N operand_ssa = initial state, N
@@ -3840,11 +3846,38 @@ std::string lowerOp(mlir::Operation &op,
     };
     if (auto e = rejectIfNonDefault("lhs_dilation", 1); !e.empty()) return e;
     if (auto e = rejectIfNonDefault("rhs_dilation", 1); !e.empty()) return e;
-    if (auto p = op.getAttrOfType<mlir::DenseI64ArrayAttr>("padding"))
-      for (int64_t v : p.asArrayRef())
-        if (v != 0)
-          return "@" + funcName + ": 'stablehlo.convolution' non-zero "
-                 "padding not supported in v1 at " + locString(&op);
+    // Padding: accept either a flat DenseI64ArrayAttr (2*S entries:
+    // lo_0, hi_0, lo_1, hi_1, ...) or a DenseIntElementsAttr<S x 2>.
+    // Negative padding isn't supported. The executor walks the padded
+    // input coordinate space and skips out-of-range positions.
+    int64_t S_for_pad = (int64_t)in_sp.size();
+    std::vector<int64_t> conv_pad_low(S_for_pad, 0),
+                         conv_pad_high(S_for_pad, 0);
+    if (auto pflat = op.getAttrOfType<mlir::DenseI64ArrayAttr>("padding")) {
+      llvm::ArrayRef<int64_t> v = pflat.asArrayRef();
+      if ((int64_t)v.size() != 2 * S_for_pad)
+        return "@" + funcName + ": 'stablehlo.convolution' flat padding "
+               "length must be 2 * #spatial at " + locString(&op);
+      for (int64_t i = 0; i < S_for_pad; ++i) {
+        conv_pad_low[i]  = v[2 * i];
+        conv_pad_high[i] = v[2 * i + 1];
+      }
+    } else if (auto pdense =
+                   op.getAttrOfType<mlir::DenseIntElementsAttr>("padding")) {
+      auto t = mlir::dyn_cast<mlir::RankedTensorType>(pdense.getType());
+      if (!t || t.getShape() != llvm::ArrayRef<int64_t>{S_for_pad, 2})
+        return "@" + funcName + ": 'stablehlo.convolution' padding tensor "
+               "must have shape <#spatial x 2> at " + locString(&op);
+      auto it = pdense.getValues<int64_t>().begin();
+      for (int64_t i = 0; i < S_for_pad; ++i) {
+        conv_pad_low[i]  = *it++;
+        conv_pad_high[i] = *it++;
+      }
+    }
+    for (int64_t i = 0; i < S_for_pad; ++i)
+      if (conv_pad_low[i] < 0 || conv_pad_high[i] < 0)
+        return "@" + funcName + ": 'stablehlo.convolution' negative "
+               "padding not supported at " + locString(&op);
     if (auto a = op.getAttrOfType<mlir::IntegerAttr>("feature_group_count"))
       if (a.getInt() != 1)
         return "@" + funcName + ": 'stablehlo.convolution' "
@@ -3872,12 +3905,16 @@ std::string lowerOp(mlir::Operation &op,
       int64_t in_size = in_dims[in_sp[i]];
       int64_t k_size = kr_dims[k_sp[i]];
       int64_t out_size = result_dims[out_sp[i]];
-      int64_t expected = (in_size - k_size) / strides[i] + 1;
+      int64_t padded = in_size + conv_pad_low[i] + conv_pad_high[i];
+      int64_t expected = (padded - k_size) / strides[i] + 1;
       if (out_size != expected)
         return "@" + funcName + ": 'stablehlo.convolution' result spatial "
                "extent " + std::to_string(i) + " = " + std::to_string(out_size)
                + " doesn't match expected " + std::to_string(expected) +
-               " (no padding, no dilation) at " + locString(&op);
+               " (window=" + std::to_string(k_size) + ", stride=" +
+               std::to_string(strides[i]) + ", pad_lo=" +
+               std::to_string(conv_pad_low[i]) + ", pad_hi=" +
+               std::to_string(conv_pad_high[i]) + ") at " + locString(&op);
     }
     ins.conv_input_batch_dim = in_b;
     ins.conv_input_feature_dim = in_f;
@@ -3888,6 +3925,8 @@ std::string lowerOp(mlir::Operation &op,
     ins.conv_output_batch_dim = out_b;
     ins.conv_output_feature_dim = out_f;
     ins.conv_output_spatial_dims = std::move(out_sp);
+    ins.conv_padding_low  = std::move(conv_pad_low);
+    ins.conv_padding_high = std::move(conv_pad_high);
     ins.window_strides = std::move(strides);
     break;
   }
@@ -5002,7 +5041,8 @@ void execConvolutionF32(const BufferImpl &input, const BufferImpl &kernel,
                         const std::vector<int64_t> &k_sp,
                         int64_t out_b, int64_t out_f,
                         const std::vector<int64_t> &out_sp,
-                        const std::vector<int64_t> &strides) {
+                        const std::vector<int64_t> &strides,
+                        const std::vector<int64_t> &pad_low) {
   const auto &in_dims = input.dims;
   const auto &kr_dims = kernel.dims;
   const auto &out_dims = out.dims;
@@ -5030,13 +5070,22 @@ void execConvolutionF32(const BufferImpl &input, const BufferImpl &kernel,
     // Walk window + input feature.
     std::fill(w_idx.begin(), w_idx.end(), 0);
     while (true) {
-      for (int64_t c_in = 0; c_in < C_in; ++c_in) {
-        // Build input index.
+      // Compute the (possibly padded) input spatial index. If any axis
+      // falls outside the unpadded range, this window position contributes
+      // 0 — skip it entirely (saves the dot-product loop).
+      bool inside = true;
+      std::vector<int64_t> in_sp_idx(S);
+      for (int64_t i = 0; i < S; ++i) {
+        int64_t lo = pad_low.empty() ? 0 : pad_low[i];
+        int64_t v = sp_out[i] * strides[i] + w_idx[i] - lo;
+        if (v < 0 || v >= in_dims[in_sp[i]]) { inside = false; break; }
+        in_sp_idx[i] = v;
+      }
+      if (inside) for (int64_t c_in = 0; c_in < C_in; ++c_in) {
         in_idx[in_b] = n;
         in_idx[in_f] = c_in;
         for (int64_t i = 0; i < S; ++i)
-          in_idx[in_sp[i]] = sp_out[i] * strides[i] + w_idx[i];
-        // Build kernel index.
+          in_idx[in_sp[i]] = in_sp_idx[i];
         kr_idx[k_in_f] = c_in;
         kr_idx[k_out_f] = c_out;
         for (int64_t i = 0; i < S; ++i)
@@ -6487,7 +6536,7 @@ void runProgram(const ProgramFragment &program,
                            ins.conv_output_batch_dim,
                            ins.conv_output_feature_dim,
                            ins.conv_output_spatial_dims,
-                           ins.window_strides);
+                           ins.window_strides, ins.conv_padding_low);
       } else {
         BufferImpl lhs_f32 = convertToF32(lhs);
         BufferImpl rhs_f32 = convertToF32(rhs);
@@ -6503,7 +6552,7 @@ void runProgram(const ProgramFragment &program,
                            ins.conv_output_batch_dim,
                            ins.conv_output_feature_dim,
                            ins.conv_output_spatial_dims,
-                           ins.window_strides);
+                           ins.window_strides, ins.conv_padding_low);
         convertFromF32(res_f32, *result);
       }
       break;
