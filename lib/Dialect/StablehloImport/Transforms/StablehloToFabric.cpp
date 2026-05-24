@@ -300,24 +300,305 @@ struct StablehloToFabricPass
       return std::nullopt;
     };
 
+    // Try to match JAX's 17-op GELU(tanh) decomposition rooted at
+    // `root`: gelu_tanh(x) = 0.5*x*(1 + tanh(sqrt(2/pi)*(x + 0.044715*x^3))).
+    //
+    //   %0  = multiply(x, x)        // x²
+    //   %1  = multiply(%0, x)       // x³
+    //   %2  = constant 0.044715
+    //   %3  = broadcast_in_dim(%2)
+    //   %4  = multiply(%3, %1)
+    //   %5  = add(x, %4)
+    //   %6  = constant 0.797884... (sqrt(2/pi))
+    //   %7  = broadcast_in_dim(%6)
+    //   %8  = multiply(%7, %5)
+    //   %9  = tanh(%8)
+    //   %10 = constant 1.0
+    //   %11 = broadcast_in_dim(%10)
+    //   %12 = add(%11, %9)
+    //   %13 = constant 0.5
+    //   %14 = broadcast_in_dim(%13)
+    //   %15 = multiply(%14, %12)
+    //   %16 = multiply(x, %15)      ← root
+    auto tryMatchGeluTanh =
+        [&body](mlir::Operation *root) -> std::optional<PatternMatch> {
+      auto isOp = [](mlir::Operation *op, llvm::StringRef name) {
+        return op && op->getName().getStringRef() == name;
+      };
+      auto unwrapBdConst =
+          [&](mlir::Value v) -> mlir::Operation * {
+        mlir::Operation *bd = v.getDefiningOp();
+        if (!isOp(bd, "stablehlo.broadcast_in_dim")) return nullptr;
+        mlir::Operation *c = bd->getOperand(0).getDefiningOp();
+        if (!isOp(c, "stablehlo.constant")) return nullptr;
+        return c;
+      };
+      auto constApproxEq = [](mlir::Operation *c, double v) -> bool {
+        auto attr = c->getAttrOfType<mlir::DenseElementsAttr>("value");
+        if (!attr) return false;
+        if (!mlir::isa<mlir::FloatType>(attr.getElementType())) return false;
+        auto val = *attr.getValues<llvm::APFloat>().begin();
+        return std::fabs(val.convertToFloat() - (float)v) < 1e-4f;
+      };
+
+      if (!isOp(root, "stablehlo.multiply")) return std::nullopt;
+      if (root->getNumOperands() != 2) return std::nullopt;
+      for (int swap = 0; swap < 2; ++swap) {
+        mlir::Value xV = root->getOperand(swap);
+        mlir::Value half_one_plus_tanh = root->getOperand(1 - swap);
+        auto xArg = mlir::dyn_cast<mlir::BlockArgument>(xV);
+        if (!xArg || xArg.getOwner() != &body) continue;
+
+        // half_one_plus_tanh = multiply(broadcast(0.5), add(broadcast(1.0), tanh(...)))
+        mlir::Operation *mul15 = half_one_plus_tanh.getDefiningOp();
+        if (!isOp(mul15, "stablehlo.multiply")) continue;
+        mlir::Operation *half = nullptr;
+        mlir::Operation *addOnePlus = nullptr;
+        for (int s2 = 0; s2 < 2; ++s2) {
+          mlir::Operation *halfBd =
+              unwrapBdConst(mul15->getOperand(s2));
+          if (halfBd && constApproxEq(halfBd, 0.5)) {
+            half = halfBd;
+            addOnePlus = mul15->getOperand(1 - s2).getDefiningOp();
+            break;
+          }
+        }
+        if (!half) continue;
+        if (!isOp(addOnePlus, "stablehlo.add")) continue;
+        // add(broadcast(1.0), tanh(...))
+        mlir::Operation *one = nullptr;
+        mlir::Operation *tanhOp = nullptr;
+        for (int s3 = 0; s3 < 2; ++s3) {
+          mlir::Operation *oneBd =
+              unwrapBdConst(addOnePlus->getOperand(s3));
+          if (oneBd && constApproxEq(oneBd, 1.0)) {
+            one = oneBd;
+            tanhOp = addOnePlus->getOperand(1 - s3).getDefiningOp();
+            break;
+          }
+        }
+        if (!one) continue;
+        if (!isOp(tanhOp, "stablehlo.tanh")) continue;
+        // tanh(multiply(broadcast(sqrt(2/pi)), add(x, multiply(broadcast(0.044715), multiply(multiply(x,x), x)))))
+        mlir::Operation *mul8 = tanhOp->getOperand(0).getDefiningOp();
+        if (!isOp(mul8, "stablehlo.multiply")) continue;
+        mlir::Operation *sqrtConst = nullptr;
+        mlir::Operation *addInner = nullptr;
+        for (int s4 = 0; s4 < 2; ++s4) {
+          mlir::Operation *bd = unwrapBdConst(mul8->getOperand(s4));
+          if (bd && constApproxEq(bd, 0.7978845608)) {
+            sqrtConst = bd;
+            addInner = mul8->getOperand(1 - s4).getDefiningOp();
+            break;
+          }
+        }
+        if (!sqrtConst) continue;
+        if (!isOp(addInner, "stablehlo.add")) continue;
+        // add(x, multiply(broadcast(0.044715), multiply(multiply(x,x), x)))
+        mlir::Operation *mul4 = nullptr;
+        for (int s5 = 0; s5 < 2; ++s5) {
+          auto xCandidate =
+              mlir::dyn_cast<mlir::BlockArgument>(addInner->getOperand(s5));
+          if (xCandidate && xCandidate == xArg) {
+            mul4 = addInner->getOperand(1 - s5).getDefiningOp();
+            break;
+          }
+        }
+        if (!isOp(mul4, "stablehlo.multiply")) continue;
+        mlir::Operation *coefConst = nullptr;
+        mlir::Operation *cube = nullptr;
+        for (int s6 = 0; s6 < 2; ++s6) {
+          mlir::Operation *bd = unwrapBdConst(mul4->getOperand(s6));
+          if (bd && constApproxEq(bd, 0.044715)) {
+            coefConst = bd;
+            cube = mul4->getOperand(1 - s6).getDefiningOp();
+            break;
+          }
+        }
+        if (!coefConst) continue;
+        if (!isOp(cube, "stablehlo.multiply")) continue;
+        // x^3 = multiply(square, x)   OR   multiply(x, square)
+        mlir::Operation *square = nullptr;
+        for (int s7 = 0; s7 < 2; ++s7) {
+          auto xCandidate =
+              mlir::dyn_cast<mlir::BlockArgument>(cube->getOperand(s7));
+          if (xCandidate && xCandidate == xArg) {
+            square = cube->getOperand(1 - s7).getDefiningOp();
+            break;
+          }
+        }
+        if (!isOp(square, "stablehlo.multiply")) continue;
+        // square = multiply(x, x)
+        auto sqL = mlir::dyn_cast<mlir::BlockArgument>(square->getOperand(0));
+        auto sqR = mlir::dyn_cast<mlir::BlockArgument>(square->getOperand(1));
+        if (!sqL || !sqR || sqL != xArg || sqR != xArg) continue;
+
+        auto xType = mlir::dyn_cast<mlir::RankedTensorType>(xArg.getType());
+        if (!xType || !xType.hasStaticShape() ||
+            !xType.getElementType().isF32()) continue;
+
+        PatternMatch m;
+        m.kernelName = "gelu";
+        m.operands = {xArg};
+        m.resultDims.assign(xType.getShape().begin(),
+                            xType.getShape().end());
+        m.rootOp = root;
+        // bd_consts (also absorb the broadcast ops feeding them).
+        auto absorbBdConst = [&](mlir::Operation *c) {
+          m.absorbed.insert(c);
+          for (mlir::Operation *user : c->getUsers())
+            m.absorbed.insert(user);
+        };
+        absorbBdConst(half);
+        absorbBdConst(one);
+        absorbBdConst(sqrtConst);
+        absorbBdConst(coefConst);
+        for (auto *op : {root, mul15, addOnePlus, tanhOp, mul8, addInner,
+                          mul4, cube, square})
+          m.absorbed.insert(op);
+        return m;
+      }
+      return std::nullopt;
+    };
+
+    // JAX softmax (numerically stable) decomposition rooted at the
+    // final divide:
+    //
+    //   %0  = constant -inf
+    //   %1  = reduce(x, -inf) {axis=last, max body}
+    //   %2  = constant -inf
+    //   %3  = broadcast_in_dim(%2)
+    //   %4  = maximum(%3, %1)                    // identity on a non-empty row
+    //   %5  = broadcast_in_dim(%4)               // [...] -> [..., 1]
+    //   %6  = broadcast_in_dim(%5)               // [..., 1] -> [..., D]
+    //   %7  = subtract(x, %6)
+    //   %8  = exponential(%7)
+    //   %9  = constant 0.0
+    //   %10 = reduce(%8, 0.0) {axis=last, add body}
+    //   %11 = broadcast_in_dim(%10)
+    //   %12 = broadcast_in_dim(%11)
+    //   %13 = divide(%8, %12)                    ← root
+    auto tryMatchSoftmax =
+        [&body](mlir::Operation *root) -> std::optional<PatternMatch> {
+      auto isOp = [](mlir::Operation *op, llvm::StringRef name) {
+        return op && op->getName().getStringRef() == name;
+      };
+      auto unwrapBdConst = [&](mlir::Value v) -> mlir::Operation * {
+        mlir::Operation *bd = v.getDefiningOp();
+        if (!isOp(bd, "stablehlo.broadcast_in_dim")) return nullptr;
+        mlir::Operation *c = bd->getOperand(0).getDefiningOp();
+        if (!isOp(c, "stablehlo.constant")) return nullptr;
+        return c;
+      };
+      auto unwrapTwoBd = [&](mlir::Value v) -> mlir::Operation * {
+        mlir::Operation *bd1 = v.getDefiningOp();
+        if (!isOp(bd1, "stablehlo.broadcast_in_dim")) return nullptr;
+        mlir::Operation *bd0 = bd1->getOperand(0).getDefiningOp();
+        if (!isOp(bd0, "stablehlo.broadcast_in_dim")) return nullptr;
+        return bd0->getOperand(0).getDefiningOp();
+      };
+      if (!isOp(root, "stablehlo.divide")) return std::nullopt;
+      if (root->getNumOperands() != 2) return std::nullopt;
+      mlir::Operation *expOp = root->getOperand(0).getDefiningOp();
+      if (!isOp(expOp, "stablehlo.exponential")) return std::nullopt;
+      // Right operand: broadcast(broadcast(reduce_sum(exp, 0)))
+      mlir::Operation *sumReduce = unwrapTwoBd(root->getOperand(1));
+      if (!isOp(sumReduce, "stablehlo.reduce")) return std::nullopt;
+      if (sumReduce->getNumOperands() != 2) return std::nullopt;
+      if (sumReduce->getOperand(0).getDefiningOp() != expOp) return std::nullopt;
+      // The reduce-init is a constant 0.0 (only used here).
+      mlir::Operation *zeroConst = sumReduce->getOperand(1).getDefiningOp();
+      if (!isOp(zeroConst, "stablehlo.constant")) return std::nullopt;
+      auto sumDims = sumReduce->getAttrOfType<mlir::DenseI64ArrayAttr>(
+          "dimensions");
+      if (!sumDims || sumDims.size() != 1 || sumDims[0] != 1) return std::nullopt;
+      // expOp = exponential(subtract(x_arg, broadcast(broadcast(...))))
+      mlir::Operation *subOp = expOp->getOperand(0).getDefiningOp();
+      if (!isOp(subOp, "stablehlo.subtract")) return std::nullopt;
+      auto xArg = mlir::dyn_cast<mlir::BlockArgument>(subOp->getOperand(0));
+      if (!xArg || xArg.getOwner() != &body) return std::nullopt;
+      mlir::Operation *maxFold = unwrapTwoBd(subOp->getOperand(1));
+      if (!isOp(maxFold, "stablehlo.maximum")) return std::nullopt;
+      // maxFold = max(broadcast(-inf), reduce_max(x_arg, -inf))
+      mlir::Operation *infBd = nullptr;
+      mlir::Operation *maxReduce = nullptr;
+      for (int s = 0; s < 2; ++s) {
+        mlir::Operation *bd =
+            unwrapBdConst(maxFold->getOperand(s));
+        if (bd) {
+          infBd = bd;
+          maxReduce = maxFold->getOperand(1 - s).getDefiningOp();
+          break;
+        }
+      }
+      if (!infBd || !isOp(maxReduce, "stablehlo.reduce")) return std::nullopt;
+      if (maxReduce->getNumOperands() != 2) return std::nullopt;
+      auto xArg2 =
+          mlir::dyn_cast<mlir::BlockArgument>(maxReduce->getOperand(0));
+      if (!xArg2 || xArg2 != xArg) return std::nullopt;
+      mlir::Operation *infInit = maxReduce->getOperand(1).getDefiningOp();
+      if (!isOp(infInit, "stablehlo.constant")) return std::nullopt;
+      auto maxDims = maxReduce->getAttrOfType<mlir::DenseI64ArrayAttr>(
+          "dimensions");
+      if (!maxDims || maxDims.size() != 1 || maxDims[0] != 1) return std::nullopt;
+
+      auto xType = mlir::dyn_cast<mlir::RankedTensorType>(xArg.getType());
+      if (!xType || xType.getShape().size() != 2) return std::nullopt;
+
+      PatternMatch m;
+      m.kernelName = "softmax";
+      m.operands = {xArg};
+      m.resultDims.assign(xType.getShape().begin(), xType.getShape().end());
+      m.rootOp = root;
+      // Absorb the chain. Also absorb the broadcasts that feed broadcasts
+      // (chains of two) — find them via the divide's right operand and
+      // the subtract's right operand and the maxFold's input.
+      auto absorbTwoBdChain = [&](mlir::Value v) {
+        mlir::Operation *bd1 = v.getDefiningOp();
+        if (bd1) m.absorbed.insert(bd1);
+        if (bd1) {
+          mlir::Operation *bd0 = bd1->getOperand(0).getDefiningOp();
+          if (bd0) m.absorbed.insert(bd0);
+        }
+      };
+      absorbTwoBdChain(root->getOperand(1));   // sum broadcasts
+      absorbTwoBdChain(subOp->getOperand(1));  // max broadcasts
+      m.absorbed.insert(root);
+      m.absorbed.insert(expOp);
+      m.absorbed.insert(subOp);
+      m.absorbed.insert(sumReduce);
+      m.absorbed.insert(zeroConst);
+      m.absorbed.insert(maxFold);
+      m.absorbed.insert(maxReduce);
+      m.absorbed.insert(infInit);
+      // The infBd const + its broadcast (single layer).
+      m.absorbed.insert(infBd);
+      for (mlir::Operation *u : infBd->getUsers()) m.absorbed.insert(u);
+      return m;
+    };
+
     // Pass 1: find pattern matches over the body. Each matched op-root
     // gets recorded; every intermediate op is added to `absorbed` so the
-    // S1 walk skips them.
+    // S1 walk skips them. Patterns are tried in order of specificity —
+    // most-specific (longest chain) first so a more general match
+    // doesn't preempt a fused one.
     llvm::DenseMap<mlir::Operation *, PatternMatch> matchByRoot;
     llvm::DenseSet<mlir::Operation *> absorbed;
-    for (mlir::Operation *opPtr : bodyOps) {
-      if (absorbed.contains(opPtr)) continue;
-      if (auto m = tryMatchRmsNorm(opPtr); m) {
-        // Reject overlapping matches — if any absorbed op is already
-        // owned by another match's set we drop this one.
-        bool overlap = false;
-        for (mlir::Operation *a : m->absorbed)
-          if (absorbed.contains(a)) { overlap = true; break; }
-        if (overlap) continue;
-        for (mlir::Operation *a : m->absorbed) absorbed.insert(a);
-        matchByRoot[opPtr] = std::move(*m);
-      }
-    }
+    auto tryMatch = [&](mlir::Operation *opPtr) {
+      if (absorbed.contains(opPtr)) return;
+      std::optional<PatternMatch> m;
+      if (!(m = tryMatchRmsNorm(opPtr)))
+       if (!(m = tryMatchGeluTanh(opPtr)))
+        m = tryMatchSoftmax(opPtr);
+      if (!m) return;
+      // Reject overlapping matches — if any absorbed op is already
+      // owned by another match's set we drop this one.
+      for (mlir::Operation *a : m->absorbed)
+        if (absorbed.contains(a)) return;
+      for (mlir::Operation *a : m->absorbed) absorbed.insert(a);
+      matchByRoot[opPtr] = std::move(*m);
+    };
+    for (mlir::Operation *opPtr : bodyOps) tryMatch(opPtr);
 
     // S0 identity is a degenerate case — no real ops in the body.
     bool isIdentity = bodyOps.empty();

@@ -90,6 +90,39 @@ def main() -> int:
         return 1
     print(f"  OK  rmsnorm: max|diff|={diff:.2e}")
 
+    # S2 GELU pattern: JAX's 17-op tanh-approximation decomposition
+    # collapses to a single fabric.kernel @gelu.
+    print("\n--- GELU(tanh approx) through fused @gelu on simulator ---")
+    @jax.jit
+    def gelu_fn(z):
+        return jax.nn.gelu(z, approximate=True)
+    z = jnp.array(rng.standard_normal((3, 4)).astype(np.float32))
+    got = gelu_fn(z)
+    zn = np.asarray(z)
+    want = 0.5 * zn * (1.0 + np.tanh(0.7978845608 * (zn + 0.044715 * zn**3)))
+    diff = np.abs(np.asarray(got) - want).max()
+    if not np.allclose(np.asarray(got), want, atol=1e-5):
+        print(f"  BAD: max|diff|={diff}")
+        return 1
+    print(f"  OK  gelu: max|diff|={diff:.2e}")
+
+    # S2 Softmax pattern: numerically-stable softmax chain (max +
+    # subtract + exp + sum + divide) collapses to fabric.kernel @softmax.
+    print("\n--- softmax through fused @softmax on simulator ---")
+    @jax.jit
+    def softmax_fn(z):
+        return jax.nn.softmax(z, axis=-1)
+    sx = jnp.array(rng.standard_normal((3, 5)).astype(np.float32))
+    got = softmax_fn(sx)
+    sxn = np.asarray(sx)
+    e = np.exp(sxn - sxn.max(axis=-1, keepdims=True))
+    want = e / e.sum(axis=-1, keepdims=True)
+    diff = np.abs(np.asarray(got) - want).max()
+    if not np.allclose(np.asarray(got), want, atol=1e-5):
+        print(f"  BAD: max|diff|={diff}")
+        return 1
+    print(f"  OK  softmax: max|diff|={diff:.2e}")
+
     print("\nALL OK — JAX → simulator end-to-end")
     return 0
 
