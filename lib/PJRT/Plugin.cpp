@@ -365,6 +365,12 @@ enum class HostOp {
   // Ternary clamp: clamp(min, x, max) elementwise, all four (incl. result)
   // sharing the same shape and numeric dtype.
   Clamp,
+  // Round helpers: banker's rounding (even) and away-from-zero rounding.
+  RoundNearestEven,
+  RoundNearestAfz,
+  // a % b — float fmod / integer remainder. Same shape and dtype
+  // constraints as the other BinarySameType ops.
+  Remainder,
 };
 
 // Whether the operand+result dtype for this elementwise op kind is PRED
@@ -1476,6 +1482,12 @@ std::optional<OpRecognized> recognizeOp(llvm::StringRef name) {
   // clamp-specific path that doesn't require a PRED first operand.
   if (name == "stablehlo.clamp")
     return OpRecognized{HostOp::Clamp, OpShape::TernarySelect};
+  if (name == "stablehlo.round_nearest_even")
+    return OpRecognized{HostOp::RoundNearestEven, OpShape::UnarySameType};
+  if (name == "stablehlo.round_nearest_afz")
+    return OpRecognized{HostOp::RoundNearestAfz, OpShape::UnarySameType};
+  if (name == "stablehlo.remainder")
+    return OpRecognized{HostOp::Remainder, OpShape::BinarySameType};
   // Ternary / compare
   if (name == "stablehlo.select")
     return OpRecognized{HostOp::Select, OpShape::TernarySelect};
@@ -3487,11 +3499,17 @@ std::string lowerOp(mlir::Operation &op,
     mlir::Attribute ivd_attr;
     if (scn_dict) ivd_attr = scn_dict.get("index_vector_dim");
     if (!ivd_attr) ivd_attr = op.getAttr("index_vector_dim");
-    auto ivdAttr = mlir::dyn_cast_or_null<mlir::IntegerAttr>(ivd_attr);
-    if (!ivdAttr)
+    int64_t ivd;
+    if (auto ivdAttr = mlir::dyn_cast_or_null<mlir::IntegerAttr>(ivd_attr)) {
+      ivd = ivdAttr.getInt();
+    } else if (scn_dict) {
+      // StableHLO default: index_vector_dim == rank(scatter_indices) means
+      // each index is a scalar (no per-position index vector).
+      ivd = (int64_t)si_dims.size();
+    } else {
       return "@" + funcName + ": 'stablehlo.scatter' missing "
              "'index_vector_dim' i64 attribute at " + locString(&op);
-    int64_t ivd = ivdAttr.getInt();
+    }
 
     // Body region must be one of: stablehlo.return(%arg1) [replacement] or
     // stablehlo.add(%arg0, %arg1) ; stablehlo.return [accumulate]. Block
@@ -3588,9 +3606,10 @@ std::string lowerOp(mlir::Operation &op,
     if (!extractTensor(op.getOperand(1).getType(), init_dims, init_elem, err))
       return "@" + funcName + ": 'stablehlo.reduce_window' init: " + err +
              " at " + locString(&op);
-    if (!isFloatLike(in_elem) || in_elem != result_elem)
+    if ((!isFloatLike(in_elem) && !isIntegerLike(in_elem) &&
+         in_elem != PJRT_Buffer_Type_PRED) || in_elem != result_elem)
       return "@" + funcName + ": 'stablehlo.reduce_window' input/result "
-             "must share a float dtype (v1) at " + locString(&op);
+             "must share a numeric (or PRED) dtype at " + locString(&op);
     if (init_elem != in_elem || !init_dims.empty())
       return "@" + funcName + ": 'stablehlo.reduce_window' init must be a "
              "scalar of the same dtype at " + locString(&op);
@@ -4580,6 +4599,9 @@ void execBinaryF32(const BufferImpl &a, const BufferImpl &b, BufferImpl &out,
   case HostOp::Atan2:
     for (size_t i = 0; i < n; ++i) po[i] = std::atan2(pa[i], pb[i]);
     break;
+  case HostOp::Remainder:
+    for (size_t i = 0; i < n; ++i) po[i] = std::fmod(pa[i], pb[i]);
+    break;
   default:
     break;  // unreachable; lowerOp + the switch in Execute prevent it
   }
@@ -4656,6 +4678,11 @@ void execBinaryFloat(const BufferImpl &a, const BufferImpl &b,
       return std::atan2(x, y);
     });
     break;
+  case HostOp::Remainder:
+    execBinaryFloatGeneric(a, b, out, [](double x, double y) {
+      return std::fmod(x, y);
+    });
+    break;
   default:
     break;
   }
@@ -4719,6 +4746,13 @@ void execUnaryFloat(const BufferImpl &a, BufferImpl &out, HostOp kind) {
     break;
   case HostOp::Erf:
     execUnaryFloatGeneric(a, out, [](double x) { return std::erf(x); });
+    break;
+  case HostOp::RoundNearestEven:
+    execUnaryFloatGeneric(a, out,
+                          [](double x) { return std::nearbyint(x); });
+    break;
+  case HostOp::RoundNearestAfz:
+    execUnaryFloatGeneric(a, out, [](double x) { return std::round(x); });
     break;
   default:
     break;
@@ -4849,6 +4883,12 @@ void execUnaryF32(const BufferImpl &a, BufferImpl &out, HostOp kind) {
     break;
   case HostOp::Erf:
     for (size_t i = 0; i < n; ++i) po[i] = std::erf(pa[i]);
+    break;
+  case HostOp::RoundNearestEven:
+    for (size_t i = 0; i < n; ++i) po[i] = std::nearbyint(pa[i]);
+    break;
+  case HostOp::RoundNearestAfz:
+    for (size_t i = 0; i < n; ++i) po[i] = std::round(pa[i]);
     break;
   default:
     break;  // unreachable
@@ -6565,6 +6605,7 @@ void runProgram(const ProgramFragment &program,
     case HostOp::Minimum:
     case HostOp::Power:
     case HostOp::Atan2:
+    case HostOp::Remainder:
       // Fast path for f32; generic path (double-routed) for f16/bf16/f64
       // and for integer dtypes (S8…U64). The validator enforces operand
       // and result share the same numeric type.
@@ -6653,6 +6694,8 @@ void runProgram(const ProgramFragment &program,
     case HostOp::Expm1:
     case HostOp::Log1p:
     case HostOp::Erf:
+    case HostOp::RoundNearestEven:
+    case HostOp::RoundNearestAfz:
       if (result->element_type == PJRT_Buffer_Type_F32)
         execUnaryF32(*ssa_view[ins.operand_ssa[0]], *result, ins.kind);
       else

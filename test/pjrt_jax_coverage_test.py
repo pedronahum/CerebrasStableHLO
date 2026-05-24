@@ -235,6 +235,42 @@ def main() -> int:
                 conv_ref[0, i, j, o] = acc
     check("conv2d_SAME", conv_y, conv_ref)
 
+    # --- round, remainder, batchnorm, integer scatter via .at[].set ---
+    check("round_even", jnp.round(jnp.array([1.4, 1.5, 1.6, 2.5])),
+          np.array([1., 2, 2, 2]))
+    check("remainder", jnp.mod(jnp.array([7., 9, 11]),
+                                jnp.array([3., 4, 4])),
+          np.array([1., 1, 3]))
+    # BatchNorm-style mean/var normalisation.
+    bn_x = jnp.array(rng.standard_normal((10, 4)).astype(np.float32))
+    m = jnp.mean(bn_x, axis=0, keepdims=True)
+    v = jnp.var(bn_x, axis=0, keepdims=True)
+    bn_out = (bn_x - m) / jnp.sqrt(v + 1e-5)
+    np_bnx = np.asarray(bn_x)
+    np_m = np_bnx.mean(0, keepdims=True)
+    np_v = np_bnx.var(0, keepdims=True)
+    check("batchnorm", bn_out, (np_bnx - np_m) / np.sqrt(np_v + 1e-5))
+    # Scatter with a scalar index — exercises the default index_vector_dim
+    # path when the dict omits it (JAX does this for at[i].set(v)).
+    check("at_set_scalar",
+          jnp.arange(10, dtype=jnp.float32).at[5].set(99.),
+          np.array([0., 1, 2, 3, 4, 99, 6, 7, 8, 9]))
+
+    # --- VJP / JVP / value_and_grad / hessian ---
+    def f_cube(v):
+        return jnp.sum(v ** 3)
+    vj_x = jnp.array([1., 2, 3])
+    _, vj_fn = jax.vjp(f_cube, vj_x)
+    (vj_g,) = vj_fn(jnp.float32(1.))
+    check("vjp_grad", vj_g, 3 * np.array([1., 2, 3]) ** 2)
+    _, jvp_t = jax.jvp(f_cube, (vj_x,), (jnp.ones_like(vj_x),))
+    check("jvp_tangent", jvp_t, np.float32(3 * (1 + 4 + 9)))
+    val, vg = jax.value_and_grad(f_cube)(vj_x)
+    check("value_and_grad_val", val, np.float32(1 + 8 + 27))
+    check("value_and_grad_grad", vg, 3 * np.array([1., 2, 3]) ** 2)
+    h_fn = jax.jit(jax.hessian(lambda v: jnp.sum(v ** 2)))
+    check("hessian", h_fn(jnp.array([1., 2, 3])), 2 * np.eye(3, dtype=np.float32))
+
     print()
     if _FAILED:
         print(f"FAILED ({len(_FAILED)}): {_FAILED}")
