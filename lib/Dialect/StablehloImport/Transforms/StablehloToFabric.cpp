@@ -194,6 +194,7 @@ struct StablehloToFabricPass
     // generic chain path on a near-miss attention).
     struct PatternMatch {
       std::string kernelName;            // "rmsnorm"
+      std::string opKind;                // optional, for "activation": "relu" | ...
       llvm::SmallVector<mlir::Value> operands;  // host inputs to the kernel
       std::vector<int64_t> resultDims;   // shape of the chain's result
       mlir::Operation *rootOp = nullptr; // the op whose result we replace
@@ -1022,6 +1023,181 @@ struct StablehloToFabricPass
       return m;
     };
 
+    // Standalone unary activations (S4) — emit `@activation` with an
+    // `op_kind` attribute. CerebrasHLO's graph composer and the
+    // single-rect matchUnarySingle both consume that attribute.
+
+    auto isOpName = [](mlir::Operation *op, llvm::StringRef name) {
+      return op && op->getName().getStringRef() == name;
+    };
+    auto rankedF32 = [](mlir::Value v) -> mlir::RankedTensorType {
+      auto t = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+      if (!t || !t.getElementType().isF32()) return {};
+      return t;
+    };
+
+    // Standalone `stablehlo.tanh(x)` → @activation(x) {op_kind="tanh"}.
+    auto tryMatchTanh =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      if (!isOpName(root, "stablehlo.tanh")) return std::nullopt;
+      auto t = rankedF32(root->getOperand(0));
+      if (!t) return std::nullopt;
+      PatternMatch m;
+      m.kernelName = "activation";
+      m.opKind = "tanh";
+      m.operands = {root->getOperand(0)};
+      m.resultDims.assign(t.getShape().begin(), t.getShape().end());
+      m.rootOp = root;
+      m.absorbed.insert(root);
+      return m;
+    };
+
+    // `relu(x)` = `maximum(broadcast(0.0), x)` (either operand order).
+    auto tryMatchRelu =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      if (!isOpName(root, "stablehlo.maximum")) return std::nullopt;
+      if (root->getNumOperands() != 2) return std::nullopt;
+      auto isZeroBd = [&](mlir::Value v,
+                          mlir::Operation **bd_out,
+                          mlir::Operation **c_out) -> bool {
+        mlir::Operation *bd = v.getDefiningOp();
+        if (!isOpName(bd, "stablehlo.broadcast_in_dim")) return false;
+        mlir::Operation *c = bd->getOperand(0).getDefiningOp();
+        if (!isOpName(c, "stablehlo.constant")) return false;
+        auto val = c->getAttrOfType<mlir::DenseElementsAttr>("value");
+        if (!val) return false;
+        if (!mlir::isa<mlir::FloatType>(val.getElementType())) return false;
+        auto f = *val.getValues<llvm::APFloat>().begin();
+        if (std::fabs(f.convertToFloat()) > 1e-7f) return false;
+        *bd_out = bd;
+        *c_out = c;
+        return true;
+      };
+      mlir::Operation *zeroBd = nullptr, *zeroConst = nullptr;
+      mlir::Value xV;
+      if (isZeroBd(root->getOperand(0), &zeroBd, &zeroConst))
+        xV = root->getOperand(1);
+      else if (isZeroBd(root->getOperand(1), &zeroBd, &zeroConst))
+        xV = root->getOperand(0);
+      else
+        return std::nullopt;
+      auto t = rankedF32(xV);
+      if (!t) return std::nullopt;
+      PatternMatch m;
+      m.kernelName = "activation";
+      m.opKind = "relu";
+      m.operands = {xV};
+      m.resultDims.assign(t.getShape().begin(), t.getShape().end());
+      m.rootOp = root;
+      m.absorbed.insert(root);
+      m.absorbed.insert(zeroBd);
+      m.absorbed.insert(zeroConst);
+      return m;
+    };
+
+    // Helper for sigmoid/silu: recognize the inner sigmoid chain
+    //   divide(broadcast(1.0), add(broadcast(1.0), exp(negate(x))))
+    // where every constant equals 1.0 and the divide's numerator
+    // broadcast wraps it. Returns the input value `x` and the absorbed
+    // ops, or false on mismatch.
+    auto recognizeSigmoidChain =
+        [&](mlir::Operation *divOp, mlir::Value &xOut,
+            llvm::DenseSet<mlir::Operation *> &ab) -> bool {
+      if (!isOpName(divOp, "stablehlo.divide")) return false;
+      auto unwrapOneBd =
+          [&](mlir::Value v, float expected,
+              mlir::Operation **bd_out,
+              mlir::Operation **c_out) -> bool {
+        mlir::Operation *bd = v.getDefiningOp();
+        if (!isOpName(bd, "stablehlo.broadcast_in_dim")) return false;
+        mlir::Operation *c = bd->getOperand(0).getDefiningOp();
+        if (!isOpName(c, "stablehlo.constant")) return false;
+        auto val = c->getAttrOfType<mlir::DenseElementsAttr>("value");
+        if (!val) return false;
+        if (!mlir::isa<mlir::FloatType>(val.getElementType())) return false;
+        auto f = *val.getValues<llvm::APFloat>().begin();
+        if (std::fabs(f.convertToFloat() - expected) > 1e-6f) return false;
+        *bd_out = bd;
+        *c_out = c;
+        return true;
+      };
+      mlir::Operation *numBd = nullptr, *numConst = nullptr;
+      if (!unwrapOneBd(divOp->getOperand(0), 1.0f, &numBd, &numConst))
+        return false;
+      mlir::Operation *addOp = divOp->getOperand(1).getDefiningOp();
+      if (!isOpName(addOp, "stablehlo.add")) return false;
+      mlir::Operation *oneBd = nullptr, *oneConst = nullptr;
+      mlir::Operation *expOp = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *bd = nullptr, *cc = nullptr;
+        if (unwrapOneBd(addOp->getOperand(sw), 1.0f, &bd, &cc)) {
+          oneBd = bd;
+          oneConst = cc;
+          expOp = addOp->getOperand(1 - sw).getDefiningOp();
+          break;
+        }
+      }
+      if (!oneBd || !isOpName(expOp, "stablehlo.exponential")) return false;
+      mlir::Operation *negOp = expOp->getOperand(0).getDefiningOp();
+      if (!isOpName(negOp, "stablehlo.negate")) return false;
+      xOut = negOp->getOperand(0);
+      ab.insert(divOp);
+      ab.insert(numBd);
+      ab.insert(numConst);
+      ab.insert(addOp);
+      ab.insert(oneBd);
+      ab.insert(oneConst);
+      ab.insert(expOp);
+      ab.insert(negOp);
+      return true;
+    };
+
+    // `sigmoid(x)` = `1 / (1 + exp(-x))`.
+    auto tryMatchSigmoid =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      mlir::Value xV;
+      llvm::DenseSet<mlir::Operation *> ab;
+      if (!recognizeSigmoidChain(root, xV, ab)) return std::nullopt;
+      auto t = rankedF32(xV);
+      if (!t) return std::nullopt;
+      PatternMatch m;
+      m.kernelName = "activation";
+      m.opKind = "sigmoid";
+      m.operands = {xV};
+      m.resultDims.assign(t.getShape().begin(), t.getShape().end());
+      m.rootOp = root;
+      m.absorbed = std::move(ab);
+      return m;
+    };
+
+    // `silu(x)` = `x * sigmoid(x)`. Root is the final multiply.
+    auto tryMatchSilu =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      if (!isOpName(root, "stablehlo.multiply")) return std::nullopt;
+      if (root->getNumOperands() != 2) return std::nullopt;
+      // One side is x (any value), the other is sigmoid(x). Try both.
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Value xCand = root->getOperand(sw);
+        mlir::Operation *sigOp = root->getOperand(1 - sw).getDefiningOp();
+        mlir::Value sigInput;
+        llvm::DenseSet<mlir::Operation *> ab;
+        if (!recognizeSigmoidChain(sigOp, sigInput, ab)) continue;
+        if (sigInput != xCand) continue;
+        auto t = rankedF32(xCand);
+        if (!t) continue;
+        PatternMatch m;
+        m.kernelName = "activation";
+        m.opKind = "silu";
+        m.operands = {xCand};
+        m.resultDims.assign(t.getShape().begin(), t.getShape().end());
+        m.rootOp = root;
+        m.absorbed = std::move(ab);
+        m.absorbed.insert(root);
+        return m;
+      }
+      return std::nullopt;
+    };
+
     // Pass 1: find pattern matches over the body. Each matched op-root
     // gets recorded; every intermediate op is added to `absorbed` so the
     // S1 walk skips them.
@@ -1067,6 +1243,10 @@ struct StablehloToFabricPass
         tryMatchLayerNorm,
         tryMatchRmsNorm,
         tryMatchGeluTanh,
+        tryMatchSilu,      // wraps sigmoid — run before tryMatchSigmoid
+        tryMatchSigmoid,
+        tryMatchRelu,
+        tryMatchTanh,
         tryMatchSoftmax,
     };
     for (const auto &matcher : matcherPasses) {
@@ -1121,6 +1301,7 @@ struct StablehloToFabricPass
     struct OpPlan {
       mlir::Operation *op;
       std::string kernelName;
+      std::string opKind;                // forwarded to fabric.kernel as `op_kind`
       std::vector<int64_t> resultDims;
       // Empty for a plain S1 op (kernel operands == op operands).
       // Non-empty for an S2 pattern match (kernel operands picked by
@@ -1147,6 +1328,7 @@ struct StablehloToFabricPass
         OpPlan p;
         p.op = opPtr;
         p.kernelName = m.kernelName;
+        p.opKind = m.opKind;
         p.resultDims = m.resultDims;
         p.kernelOperands.append(m.operands.begin(), m.operands.end());
         plan.push_back(std::move(p));
@@ -1253,10 +1435,27 @@ struct StablehloToFabricPass
         }
         p.kernelName = "gemm";
       } else {
-        op.emitError() << "--stablehlo-to-fabric: op '" << opName
-                       << "' not supported yet (S1 accepts "
-                          "stablehlo.{add, multiply, subtract, divide, "
-                          "maximum, minimum, dot_general})";
+        // The op survived all pattern matchers (it wasn't absorbed) and
+        // isn't on the op-by-op S1 list. Print an actionable message
+        // pointing at the supported set and the higher-level patterns —
+        // a real-world transformer almost always hits this through a
+        // missed pattern match (a broadcast/constant that we'd expect a
+        // higher-level kernel to fold) rather than because the op is
+        // intrinsically unsupported. See COVERAGE.md for the full
+        // matrix.
+        op.emitError()
+            << "--stablehlo-to-fabric: op '" << opName
+            << "' has no lowering. Supported today:\n"
+            << "  - elementwise (op-by-op, S1): stablehlo.{add, multiply, "
+               "subtract, divide, maximum, minimum, dot_general}\n"
+            << "  - fused patterns (S3): RMSNorm, LayerNorm, GELU(tanh), "
+               "softmax, scaled-dot-product attention, SwiGLU\n"
+            << "If this op is part of a higher-level pattern that's "
+               "supposed to be matched (constant + broadcast for a "
+               "scalar broadcast, reduce for a mean, etc.), the matcher "
+               "didn't fire — check operand shapes and constant values. "
+               "Standalone support for shape/unary ops is the S4 coverage "
+               "push (see DESIGN.md §6, CerebrasStableHLO/COVERAGE.md).";
         return signalPassFailure();
       }
       plan.push_back(std::move(p));
@@ -1267,8 +1466,23 @@ struct StablehloToFabricPass
     if (!isIdentity) {
       if (ret.getNumOperands() != 1 ||
           ret.getOperand(0) != plan.back().op->getResult(0)) {
-        ret.emitError() << "--stablehlo-to-fabric (S1): the function "
-                           "must return exactly the last op's result";
+        if (ret.getNumOperands() != 1) {
+          ret.emitError()
+              << "--stablehlo-to-fabric: multi-result functions are not "
+                 "supported yet — got " << ret.getNumOperands()
+              << " return values, expected 1. Workaround: split into "
+                 "separate `jax.jit`s, or pack outputs into a single "
+                 "tensor host-side. Multi-output is on the S4 coverage "
+                 "push (see DESIGN.md §6, CerebrasStableHLO/COVERAGE.md).";
+        } else {
+          ret.emitError()
+              << "--stablehlo-to-fabric: the function must return the "
+                 "last op's result. Got a return value defined by an "
+                 "intermediate op — likely the matchers absorbed the "
+                 "intended root and the return refers to something "
+                 "inside the matched pattern. See COVERAGE.md for "
+                 "diagnostics.";
+        }
         return signalPassFailure();
       }
     }
@@ -1356,6 +1570,8 @@ struct StablehloToFabricPass
         auto callee = mlir::SymbolRefAttr::get(ctx, p.kernelName);
         auto kernel = b.create<cerebrashlo::fabric::KernelOp>(
             loc, /*results=*/mlir::TypeRange{resDt}, callee, operands);
+        if (!p.opKind.empty())
+          kernel->setAttr("op_kind", b.getStringAttr(p.opKind));
         if (isLast) {
           b.create<cerebrashlo::fabric::CollectOp>(loc, "out0",
                                                    kernel.getResult(0));

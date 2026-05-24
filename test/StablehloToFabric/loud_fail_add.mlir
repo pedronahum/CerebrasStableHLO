@@ -5,9 +5,9 @@
 // it's rejected with a loud-fail naming the offending op + the accepted
 // set (DESIGN.md C3). The `not` prefix asserts the tool exits non-zero.
 
-// CHECK: error: --stablehlo-to-fabric: op 'stablehlo.constant' not supported yet
-// CHECK-SAME: S1 accepts stablehlo.{add, multiply, subtract, divide,
-// CHECK-SAME: maximum, minimum, dot_general}
+// CHECK: error: --stablehlo-to-fabric: op 'stablehlo.constant' has no lowering
+// CHECK: stablehlo.{add, multiply, subtract, divide, maximum, minimum, dot_general}
+// CHECK: COVERAGE.md
 module {
   func.func @main(%a: tensor<3xf32>) -> tensor<3xf32> {
     %k = "stablehlo.constant"()

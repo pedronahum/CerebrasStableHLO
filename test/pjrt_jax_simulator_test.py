@@ -123,6 +123,28 @@ def main() -> int:
         return 1
     print(f"  OK  softmax: max|diff|={diff:.2e}")
 
+    # S4 activations: relu / sigmoid / tanh / silu collapse to a
+    # single `@activation` kernel (one per kind) on a 1x1 rect.
+    print("\n--- standalone activations through fused @activation ---")
+    act_cases = [
+        ("relu", jax.nn.relu, lambda v: np.maximum(v, 0)),
+        ("sigmoid", jax.nn.sigmoid, lambda v: 1.0 / (1.0 + np.exp(-v))),
+        ("tanh", jnp.tanh, lambda v: np.tanh(v)),
+        ("silu", jax.nn.silu, lambda v: v * (1.0 / (1.0 + np.exp(-v)))),
+    ]
+    for name, fn, ref in act_cases:
+        @jax.jit
+        def act(z):
+            return fn(z)
+        z = jnp.array(rng.standard_normal((4, 8)).astype(np.float32))
+        got = act(z)
+        want = ref(np.asarray(z))
+        diff = np.abs(np.asarray(got) - want).max()
+        if not np.allclose(np.asarray(got), want, atol=1e-5):
+            print(f"  BAD {name}: max|diff|={diff}")
+            return 1
+        print(f"  OK  {name}: max|diff|={diff:.2e}")
+
     # S2 LayerNorm pattern: JAX's ~24-op LayerNorm decomposition
     # collapses to a single fabric.kernel @layernorm.
     print("\n--- LayerNorm through fused @layernorm on simulator ---")
