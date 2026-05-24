@@ -9,10 +9,12 @@ target_link_libraries(cerebrasstablehlo-translate
   CerebrasHLOFabricTransforms
   CerebrasHLOEmit
   MLIRFuncDialect
+  MLIRFuncInlinerExtension
   MLIRIR
   MLIRParser
   MLIRPass
   MLIRSupport
+  MLIRTransforms
 )
 
 mlir_check_all_link_libraries(cerebrasstablehlo-translate)

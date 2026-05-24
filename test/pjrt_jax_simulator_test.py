@@ -172,6 +172,34 @@ def main() -> int:
         return 1
     print(f"  OK  attention: max|diff|={diff:.2e}")
 
+    # S2 SwiGLU pattern: `Y = (silu(X @ W_gate) * (X @ W_up)) @ W_down`
+    # arrives from JAX with the silu split into a private function. The
+    # cerebrasstablehlo-translate pipeline inlines it first, then the
+    # matcher collapses the chain to one fabric.kernel @swiglu(X, W_gate,
+    # W_up, W_down).
+    print("\n--- SwiGLU through fused @swiglu on simulator ---")
+    def swiglu(z, wg, wu, wd):
+        gate = jax.nn.silu(z @ wg)
+        up = z @ wu
+        return (gate * up) @ wd
+    @jax.jit
+    def swi_fn(z, wg, wu, wd):
+        return swiglu(z, wg, wu, wd)
+    sz = jnp.array(rng.standard_normal((4, 8)).astype(np.float32))
+    swg = jnp.array(rng.standard_normal((8, 6)).astype(np.float32))
+    swu = jnp.array(rng.standard_normal((8, 6)).astype(np.float32))
+    swd = jnp.array(rng.standard_normal((6, 8)).astype(np.float32))
+    got = swi_fn(sz, swg, swu, swd)
+    zn, wgn, wun, wdn = (np.asarray(x) for x in (sz, swg, swu, swd))
+    gate = (zn @ wgn) * (1.0 / (1.0 + np.exp(-(zn @ wgn))))
+    up = zn @ wun
+    want = (gate * up) @ wdn
+    diff = np.abs(np.asarray(got) - want).max()
+    if not np.allclose(np.asarray(got), want, atol=1e-4):
+        print(f"  BAD: max|diff|={diff}")
+        return 1
+    print(f"  OK  swiglu: max|diff|={diff:.2e}")
+
     print("\nALL OK — JAX → simulator end-to-end")
     return 0
 

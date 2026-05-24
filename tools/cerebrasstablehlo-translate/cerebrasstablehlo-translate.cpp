@@ -31,11 +31,13 @@
 #include "cerebrasstablehlo/Dialect/StablehloImport/IR/StablehloImport.h"
 #include "cerebrasstablehlo/Dialect/StablehloImport/Transforms/Passes.h"
 
+#include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Parser/Parser.h"
 #include "mlir/Pass/PassManager.h"
+#include "mlir/Transforms/Passes.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Path.h"
@@ -72,7 +74,13 @@ int main(int argc, char **argv) {
       argc, argv,
       "CerebrasStableHLO StableHLO -> Fabric -> CSL translator\n");
 
-  MLIRContext context;
+  DialectRegistry registry;
+  // The MLIR inliner discovers callable ops via a dialect interface
+  // attached to the func dialect — register the extension before the
+  // context loads the dialect so `func.call` is inlinable.
+  func::registerInlinerExtension(registry);
+
+  MLIRContext context(registry);
   context.allowUnregisteredDialects(true);
   context.getOrLoadDialect<cerebrashlo::fabric::FabricDialect>();
   context.getOrLoadDialect<
@@ -87,6 +95,12 @@ int main(int argc, char **argv) {
   }
 
   PassManager pm(&context);
+  // 0. Inline `func.call`s into `@main`. JAX serializes things like
+  //    `jax.nn.silu` and `jax.nn.gelu` as private helper `func.func`s
+  //    and calls them from `@main`. The pattern matchers all look
+  //    inside a single function body, so we run the standard MLIR
+  //    inliner first.
+  pm.addPass(mlir::createInlinerPass());
   // 1. StableHLO import — emits a fabric.program in place of the func.func.
   //    Pass --fabric-dims through so the device side sees the same wafer
   //    geometry the manifest will report to the runtime.

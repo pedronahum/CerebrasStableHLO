@@ -899,6 +899,152 @@ struct StablehloToFabricPass
       return m;
     };
 
+    // JAX SwiGLU FFN — `Y = (silu(X @ W_gate) * (X @ W_up)) @ W_down`.
+    // After inlining, JAX emits silu(z) = z * (1 / (1 + exp(-z))). Root is
+    // the outermost dot_general; the matcher walks back through the multiply
+    // and the silu expansion to find X, W_gate, W_up, W_down (all block args).
+    // CerebrasHLO's @swiglu kernel takes the 4 operands and folds the three
+    // dots + the silu into one PE body.
+    auto tryMatchSwiglu =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      auto isOp = [](mlir::Operation *op, llvm::StringRef name) {
+        return op && op->getName().getStringRef() == name;
+      };
+      auto isStandardMatmul = [&](mlir::Operation *dot) -> bool {
+        auto dn = dot->getAttrOfType<mlir::DictionaryAttr>(
+            "dot_dimension_numbers");
+        std::vector<int64_t> lhs_b, rhs_b, lhs_c, rhs_c;
+        if (!readDdnList(dot, dn, "lhs_batching_dimensions", lhs_b) ||
+            !readDdnList(dot, dn, "rhs_batching_dimensions", rhs_b) ||
+            !readDdnList(dot, dn, "lhs_contracting_dimensions", lhs_c) ||
+            !readDdnList(dot, dn, "rhs_contracting_dimensions", rhs_c))
+          return false;
+        return lhs_b.empty() && rhs_b.empty() &&
+               lhs_c == std::vector<int64_t>{1} &&
+               rhs_c == std::vector<int64_t>{0};
+      };
+      auto unwrap1bdToConst = [&](mlir::Value v) -> mlir::Operation * {
+        mlir::Operation *bd = v.getDefiningOp();
+        if (!isOp(bd, "stablehlo.broadcast_in_dim")) return nullptr;
+        mlir::Operation *c = bd->getOperand(0).getDefiningOp();
+        if (!isOp(c, "stablehlo.constant")) return nullptr;
+        return c;
+      };
+      auto checkOneConst = [&](mlir::Operation *c) -> bool {
+        auto v = c->getAttrOfType<mlir::DenseElementsAttr>("value");
+        if (!v) return false;
+        if (!mlir::isa<mlir::FloatType>(v.getElementType())) return false;
+        auto f = *v.getValues<llvm::APFloat>().begin();
+        return std::fabs(f.convertToFloat() - 1.0f) < 1e-6f;
+      };
+
+      if (!isOp(root, "stablehlo.dot_general")) return std::nullopt;
+      if (root->getNumOperands() != 2) return std::nullopt;
+      if (!isStandardMatmul(root)) return std::nullopt;
+      // root = dot_general(siluTimesUp, W_down_arg).
+      auto wdArg = mlir::dyn_cast<mlir::BlockArgument>(root->getOperand(1));
+      if (!wdArg || wdArg.getOwner() != &body) return std::nullopt;
+      mlir::Operation *siluTimesUp = root->getOperand(0).getDefiningOp();
+      if (!isOp(siluTimesUp, "stablehlo.multiply")) return std::nullopt;
+
+      // One side of the multiply is silu_out (a multiply itself), the other
+      // is up_dot (a dot_general). Multiply is commutative — try both.
+      mlir::Operation *siluOut = nullptr;
+      mlir::Operation *upDot = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *a = siluTimesUp->getOperand(sw).getDefiningOp();
+        mlir::Operation *b = siluTimesUp->getOperand(1 - sw).getDefiningOp();
+        if (isOp(a, "stablehlo.multiply") && isOp(b, "stablehlo.dot_general")) {
+          siluOut = a;
+          upDot = b;
+          break;
+        }
+      }
+      if (!siluOut || !upDot) return std::nullopt;
+
+      // up_dot = dot_general(X_arg, W_up_arg), standard matmul.
+      if (!isStandardMatmul(upDot)) return std::nullopt;
+      auto xArg = mlir::dyn_cast<mlir::BlockArgument>(upDot->getOperand(0));
+      auto wuArg = mlir::dyn_cast<mlir::BlockArgument>(upDot->getOperand(1));
+      if (!xArg || xArg.getOwner() != &body) return std::nullopt;
+      if (!wuArg || wuArg.getOwner() != &body) return std::nullopt;
+
+      // silu_out = multiply(gateDot, sigmoidOut) where one side is the
+      // gate dot and the other is 1/(1+exp(-gateDot)). The gate dot is
+      // shared between the silu and the sigmoid argument — so we anchor
+      // on the side that is itself a dot_general.
+      mlir::Operation *gateDot = nullptr;
+      mlir::Operation *sigmoidDiv = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *a = siluOut->getOperand(sw).getDefiningOp();
+        mlir::Operation *b = siluOut->getOperand(1 - sw).getDefiningOp();
+        if (isOp(a, "stablehlo.dot_general") && isOp(b, "stablehlo.divide")) {
+          gateDot = a;
+          sigmoidDiv = b;
+          break;
+        }
+      }
+      if (!gateDot || !sigmoidDiv) return std::nullopt;
+
+      // gateDot = dot_general(X_arg, W_gate_arg), standard matmul.
+      if (!isStandardMatmul(gateDot)) return std::nullopt;
+      if (gateDot->getOperand(0) != xArg) return std::nullopt;
+      auto wgArg = mlir::dyn_cast<mlir::BlockArgument>(gateDot->getOperand(1));
+      if (!wgArg || wgArg.getOwner() != &body) return std::nullopt;
+
+      // sigmoidDiv = divide(broadcast(1.0), add(broadcast(1.0), exp(negate(gateDot))))
+      mlir::Operation *numConst = unwrap1bdToConst(sigmoidDiv->getOperand(0));
+      mlir::Operation *numBd = sigmoidDiv->getOperand(0).getDefiningOp();
+      if (!numConst || !checkOneConst(numConst)) return std::nullopt;
+      mlir::Operation *addOp = sigmoidDiv->getOperand(1).getDefiningOp();
+      if (!isOp(addOp, "stablehlo.add")) return std::nullopt;
+      mlir::Operation *oneConst2 = nullptr;
+      mlir::Operation *oneBd2 = nullptr;
+      mlir::Operation *expOp = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *c = unwrap1bdToConst(addOp->getOperand(sw));
+        mlir::Operation *e = addOp->getOperand(1 - sw).getDefiningOp();
+        if (c && checkOneConst(c) && isOp(e, "stablehlo.exponential")) {
+          oneConst2 = c;
+          oneBd2 = addOp->getOperand(sw).getDefiningOp();
+          expOp = e;
+          break;
+        }
+      }
+      if (!oneConst2 || !expOp) return std::nullopt;
+      mlir::Operation *negOp = expOp->getOperand(0).getDefiningOp();
+      if (!isOp(negOp, "stablehlo.negate")) return std::nullopt;
+      if (negOp->getOperand(0).getDefiningOp() != gateDot) return std::nullopt;
+
+      // Shape validation. X [B, H], W_gate [H, I], W_up [H, I],
+      // W_down [I, H_out], Y [B, H_out].
+      auto xType = mlir::dyn_cast<mlir::RankedTensorType>(xArg.getType());
+      auto wgType = mlir::dyn_cast<mlir::RankedTensorType>(wgArg.getType());
+      auto wuType = mlir::dyn_cast<mlir::RankedTensorType>(wuArg.getType());
+      auto wdType = mlir::dyn_cast<mlir::RankedTensorType>(wdArg.getType());
+      if (!xType || xType.getShape().size() != 2) return std::nullopt;
+      if (!wgType || wgType.getShape().size() != 2) return std::nullopt;
+      if (!wuType || wuType.getShape().size() != 2) return std::nullopt;
+      if (!wdType || wdType.getShape().size() != 2) return std::nullopt;
+      int64_t B = xType.getShape()[0], H = xType.getShape()[1];
+      int64_t I = wgType.getShape()[1], Hout = wdType.getShape()[1];
+      if (wgType.getShape()[0] != H) return std::nullopt;
+      if (wuType.getShape()[0] != H || wuType.getShape()[1] != I)
+        return std::nullopt;
+      if (wdType.getShape()[0] != I) return std::nullopt;
+
+      PatternMatch m;
+      m.kernelName = "swiglu";
+      m.operands = {xArg, wgArg, wuArg, wdArg};
+      m.resultDims = {B, Hout};
+      m.rootOp = root;
+      for (auto *op : {root, siluTimesUp, siluOut, sigmoidDiv, addOp, expOp,
+                       negOp, gateDot, upDot, numConst, numBd, oneConst2,
+                       oneBd2})
+        if (op) m.absorbed.insert(op);
+      return m;
+    };
+
     // Pass 1: find pattern matches over the body. Each matched op-root
     // gets recorded; every intermediate op is added to `absorbed` so the
     // S1 walk skips them. Patterns are tried in order of specificity —
@@ -911,11 +1057,12 @@ struct StablehloToFabricPass
     auto tryMatch = [&](mlir::Operation *opPtr) {
       if (absorbed.contains(opPtr)) return;
       std::optional<PatternMatch> m;
-      if (!(m = tryMatchAttention(opPtr)))
-       if (!(m = tryMatchLayerNorm(opPtr)))
-        if (!(m = tryMatchRmsNorm(opPtr)))
-         if (!(m = tryMatchGeluTanh(opPtr)))
-          m = tryMatchSoftmax(opPtr);
+      if (!(m = tryMatchSwiglu(opPtr)))
+       if (!(m = tryMatchAttention(opPtr)))
+        if (!(m = tryMatchLayerNorm(opPtr)))
+         if (!(m = tryMatchRmsNorm(opPtr)))
+          if (!(m = tryMatchGeluTanh(opPtr)))
+           m = tryMatchSoftmax(opPtr);
       if (!m) return;
       // Reject overlapping matches — if any absorbed op is already
       // owned by another match's set we drop this one.
