@@ -64,8 +64,23 @@ def main() -> int:
         arr = rng.standard_normal(elems).astype(np.float32)
         host_inputs.append((spec, arr))
 
+    # An explicit --reference always wins — handy for both pipeline
+    # programs and one-shot kernels we don't have a built-in formula
+    # for (e.g. @rmsnorm). Evaluated with in0/in1/... bound to the
+    # host inputs reshaped per manifest.
+    if args.reference:
+        ns = {f"in{i}": host_inputs[i][1].reshape(host_inputs[i][0]["shape"])
+              for i in range(len(host_inputs))}
+        ns["np"] = np
+        try:
+            ref = eval(args.reference, ns)
+        except Exception as e:
+            print(f"  BAD: --reference '{args.reference}' raised: {e!r}")
+            return 1
+        ref_arr = np.asarray(ref).astype(np.float32)
+        expected = [ref_arr.ravel()]
     # Compute the expected outputs from manifest's kernel.
-    if kernel == "passthrough":
+    elif kernel == "passthrough":
         expected = [arr for _, arr in host_inputs]
     elif kernel in _BINARY_OPS:
         if len(host_inputs) != 2 or len(outputs) != 1:
@@ -87,29 +102,14 @@ def main() -> int:
         B = b.reshape(b_spec["shape"])
         expected = [(A @ B).astype(np.float32).ravel()]
     elif kernel == "pipeline":
-        # Multi-rect chain — the composer names the launch fn 'main' but
-        # the manifest's `kernel` is the recipe name, not a specific op.
-        # Caller supplies the reference formula explicitly.
-        if not args.reference:
-            print("  WARN: kernel='pipeline' with no --reference; running "
-                  "without numeric verification")
-            expected = None
-        else:
-            ns = {f"in{i}": host_inputs[i][1].reshape(
-                      host_inputs[i][0]["shape"])
-                  for i in range(len(host_inputs))}
-            ns["np"] = np
-            try:
-                ref = eval(args.reference, ns)
-            except Exception as e:
-                print(f"  BAD: --reference '{args.reference}' raised: {e!r}")
-                return 1
-            ref_arr = np.asarray(ref).astype(np.float32)
-            # Match the layout the device returns (1 output per
-            # manifest entry, flattened).
-            expected = [ref_arr.ravel()]
+        # Multi-rect chain — caller had the chance to pass --reference;
+        # without it we can still run and just skip numeric verification.
+        print("  WARN: kernel='pipeline' with no --reference; running "
+              "without numeric verification")
+        expected = None
     else:
-        print(f"  BAD: unknown kernel '{kernel}' in manifest")
+        print(f"  BAD: unknown kernel '{kernel}' in manifest (and no "
+              f"--reference provided)")
         return 1
 
     # Read each spec's PE position. For single-rect programs it's [0, 0];

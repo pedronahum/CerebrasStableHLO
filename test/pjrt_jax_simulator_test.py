@@ -70,6 +70,26 @@ def main() -> int:
         return 1
     print(f"  OK  linear: max|diff|={np.abs(np.asarray(got) - want).max():.2e}")
 
+    # S2 RMSNorm pattern: JAX's 15-op decomposition collapses to a
+    # single fabric.kernel @rmsnorm.
+    print("\n--- RMSNorm through fused @rmsnorm on simulator ---")
+    def rmsnorm(z, gamma, eps=1e-5):
+        return z / jnp.sqrt(jnp.mean(z * z, axis=-1, keepdims=True) + eps) * gamma
+    g = jnp.array(rng.standard_normal(4).astype(np.float32))
+    x = jnp.array(rng.standard_normal((3, 4)).astype(np.float32))
+    @jax.jit
+    def rms_fn(z, gm):
+        return rmsnorm(z, gm)
+    got = rms_fn(x, g)
+    x_np, g_np = np.asarray(x), np.asarray(g)
+    want = (x_np / np.sqrt((x_np * x_np).mean(axis=-1, keepdims=True) + 1e-5)
+            * g_np)
+    diff = np.abs(np.asarray(got) - want).max()
+    if not np.allclose(np.asarray(got), want, atol=1e-5):
+        print(f"  BAD: max|diff|={diff}")
+        return 1
+    print(f"  OK  rmsnorm: max|diff|={diff:.2e}")
+
     print("\nALL OK — JAX → simulator end-to-end")
     return 0
 

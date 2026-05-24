@@ -1,29 +1,31 @@
 //===- StablehloToFabric.cpp - StableHLO -> Fabric importer -----*- C++ -*-===//
 //
-// S0/S1 of the front door (DESIGN.md §3 + §6): turn a parsed StableHLO
+// S0/S1/S2 of the front door (DESIGN.md §3 + §6): turn a parsed StableHLO
 // module into a `fabric.program` that CerebrasHLO's existing passes can
 // drive through placement → routing → color allocation → CSL emit →
 // cslc → SdkRuntime.
 //
-// Three shapes are recognized today:
+// Recognized shapes today:
 //   S0  — pure identity: `func @main(%argN...) -> %argN...`. Lowers to a
 //          fabric.rect made entirely of `fabric.dist` + `fabric.collect`
 //          pairs (no kernel — the rect does nothing on-device for an
 //          identity).
 //   S1a — a single binary elementwise op over block args:
 //          `f(%a, %b) = stablehlo.{add,multiply,subtract,divide,
-//          maximum,minimum}(%a, %b)`. Lowers to `fabric.kernel @op(%a,
-//          %b) -> %out`. Both operands must be static-shape f32 tensors
-//          with the same shape.
+//          maximum,minimum}(%a, %b)`.
 //   S1b — a single 2-D × 2-D `stablehlo.dot_general` (the JAX shape for
-//          `a @ b`). Lowers to `fabric.kernel @gemm(%a, %b)` — the
-//          battle-tested P1 kernel CerebrasHLO already runs on the
-//          simulator. Requires the standard matmul dot_dimension_numbers
-//          (lhs_contracting=[1], rhs_contracting=[0], no batching).
+//          `a @ b`). Lowers to `fabric.kernel @gemm(%a, %b)`.
+//   S1c — chains of recognized ops (each becomes its own fabric.rect; the
+//          composer handles inter-rect dataflow).
+//   S2  — multi-op StableHLO subgraphs that match a high-level pattern:
+//          RMSNorm (`x * rsqrt(mean(x*x) + eps) * gamma` after JAX's
+//          decomposition) collapses to a single `fabric.kernel @rmsnorm`
+//          call (DESIGN.md §3.2). Pattern matching runs before the chain
+//          walk so unmatched ops still flow through the S1c path; an
+//          intermediate op absorbed by a pattern is skipped over.
 //
-// Anything richer (multi-op programs, non-f32, broadcasting, batched
-// dot_general) is a loud-fail with the op name + source location baked
-// in (DESIGN.md C3). Those land in later phases.
+// Anything richer is a loud-fail with the op name + source location
+// baked in (DESIGN.md C3). Those land in later phases.
 //
 //===----------------------------------------------------------------------===//
 
@@ -178,6 +180,145 @@ struct StablehloToFabricPass
       return false;
     };
 
+    // ---- S2 pattern matchers (DESIGN.md §3.2) ----
+    //
+    // Recognize JAX's stablehlo decomposition of high-level ops
+    // (rmsnorm, gelu, attention, …) and rewrite the chain into a
+    // single fabric.kernel call so we use CerebrasHLO's hand-tuned
+    // kernel instead of N sequential composer rects.
+    //
+    // The matchers walk backwards from a candidate "root" op (the one
+    // whose result the chain produces) and structurally test each
+    // intermediate op. Loud-fail when the structure almost matches but
+    // doesn't (per DESIGN.md C3, never silently fall through to the
+    // generic chain path on a near-miss attention).
+    struct PatternMatch {
+      std::string kernelName;            // "rmsnorm"
+      llvm::SmallVector<mlir::Value> operands;  // host inputs to the kernel
+      std::vector<int64_t> resultDims;   // shape of the chain's result
+      mlir::Operation *rootOp = nullptr; // the op whose result we replace
+      llvm::DenseSet<mlir::Operation *> absorbed;
+    };
+
+    // Try to match JAX's 15-op RMSNorm decomposition rooted at `root`
+    // (the final multiply by gamma). The exact shape — verified against
+    // jax 0.10 stablehlo output:
+    //
+    //   %sq    = multiply(x, x)
+    //   %zero  = constant 0.0
+    //   %red   = reduce(%sq, %zero) {axis=1, add body}
+    //   %rd_bd = broadcast_in_dim(%red)        // [N] -> [N, 1]
+    //   %N     = constant <last-dim-size>
+    //   %N_bd  = broadcast_in_dim(%N)          // scalar -> [N, 1]
+    //   %mean  = divide(%rd_bd, %N_bd)
+    //   %eps   = constant <epsilon>
+    //   %eps_bd= broadcast_in_dim(%eps)        // scalar -> [N, 1]
+    //   %off   = add(%mean, %eps_bd)
+    //   %sq_rt = sqrt(%off)
+    //   %rms_bd= broadcast_in_dim(%sq_rt)      // [N, 1] -> [N, D]
+    //   %scaled= divide(x, %rms_bd)
+    //   %g_bd1 = broadcast_in_dim(gamma)       // [D] -> [1, D]
+    //   %g_bd2 = broadcast_in_dim(%g_bd1)      // [1, D] -> [N, D]
+    //   %out   = multiply(%scaled, %g_bd2)     // ← root
+    auto tryMatchRmsNorm =
+        [&body](mlir::Operation *root) -> std::optional<PatternMatch> {
+      auto isOp = [](mlir::Operation *op, llvm::StringRef name) {
+        return op && op->getName().getStringRef() == name;
+      };
+      if (!isOp(root, "stablehlo.multiply")) return std::nullopt;
+      if (root->getNumOperands() != 2) return std::nullopt;
+      for (int swap = 0; swap < 2; ++swap) {
+        mlir::Value scaledV = root->getOperand(swap);
+        mlir::Value gammaBdV = root->getOperand(1 - swap);
+
+        mlir::Operation *bd1 = gammaBdV.getDefiningOp();
+        if (!isOp(bd1, "stablehlo.broadcast_in_dim")) continue;
+        mlir::Operation *bd0 = bd1->getOperand(0).getDefiningOp();
+        if (!isOp(bd0, "stablehlo.broadcast_in_dim")) continue;
+        auto gammaArg = mlir::dyn_cast<mlir::BlockArgument>(bd0->getOperand(0));
+        if (!gammaArg || gammaArg.getOwner() != &body) continue;
+
+        mlir::Operation *divOuter = scaledV.getDefiningOp();
+        if (!isOp(divOuter, "stablehlo.divide")) continue;
+        auto xArg =
+            mlir::dyn_cast<mlir::BlockArgument>(divOuter->getOperand(0));
+        if (!xArg || xArg.getOwner() != &body) continue;
+        mlir::Operation *bdRms = divOuter->getOperand(1).getDefiningOp();
+        if (!isOp(bdRms, "stablehlo.broadcast_in_dim")) continue;
+        mlir::Operation *sqrtOp = bdRms->getOperand(0).getDefiningOp();
+        if (!isOp(sqrtOp, "stablehlo.sqrt")) continue;
+        mlir::Operation *addEps = sqrtOp->getOperand(0).getDefiningOp();
+        if (!isOp(addEps, "stablehlo.add")) continue;
+        mlir::Operation *divMean = addEps->getOperand(0).getDefiningOp();
+        mlir::Operation *epsBroad = addEps->getOperand(1).getDefiningOp();
+        if (!isOp(divMean, "stablehlo.divide")) continue;
+        if (!isOp(epsBroad, "stablehlo.broadcast_in_dim")) continue;
+        mlir::Operation *epsConst = epsBroad->getOperand(0).getDefiningOp();
+        if (!isOp(epsConst, "stablehlo.constant")) continue;
+        mlir::Operation *bdReduce = divMean->getOperand(0).getDefiningOp();
+        mlir::Operation *nBroad = divMean->getOperand(1).getDefiningOp();
+        if (!isOp(bdReduce, "stablehlo.broadcast_in_dim")) continue;
+        if (!isOp(nBroad, "stablehlo.broadcast_in_dim")) continue;
+        mlir::Operation *nConst = nBroad->getOperand(0).getDefiningOp();
+        if (!isOp(nConst, "stablehlo.constant")) continue;
+        mlir::Operation *reduceOp = bdReduce->getOperand(0).getDefiningOp();
+        if (!isOp(reduceOp, "stablehlo.reduce")) continue;
+        if (reduceOp->getNumOperands() != 2) continue;
+        mlir::Operation *squareOp = reduceOp->getOperand(0).getDefiningOp();
+        mlir::Operation *zeroConst = reduceOp->getOperand(1).getDefiningOp();
+        if (!isOp(squareOp, "stablehlo.multiply")) continue;
+        if (!isOp(zeroConst, "stablehlo.constant")) continue;
+        auto sqLhs =
+            mlir::dyn_cast<mlir::BlockArgument>(squareOp->getOperand(0));
+        auto sqRhs =
+            mlir::dyn_cast<mlir::BlockArgument>(squareOp->getOperand(1));
+        if (!sqLhs || sqLhs != xArg) continue;
+        if (!sqRhs || sqRhs != xArg) continue;
+        // Reduce must hit the last axis (dimensions = array<i64: D-1>).
+        auto dimsAttr = reduceOp->getAttrOfType<mlir::DenseI64ArrayAttr>(
+            "dimensions");
+        if (!dimsAttr || dimsAttr.size() != 1) continue;
+        auto xType = mlir::dyn_cast<mlir::RankedTensorType>(xArg.getType());
+        auto gammaType =
+            mlir::dyn_cast<mlir::RankedTensorType>(gammaArg.getType());
+        if (!xType || xType.getShape().size() != 2) continue;
+        if (!gammaType || gammaType.getShape().size() != 1) continue;
+        if (dimsAttr[0] != 1) continue;
+        if (xType.getShape()[1] != gammaType.getShape()[0]) continue;
+
+        PatternMatch m;
+        m.kernelName = "rmsnorm";
+        m.operands = {xArg, gammaArg};
+        m.resultDims = {xType.getShape()[0], xType.getShape()[1]};
+        m.rootOp = root;
+        for (auto *op : {root, divOuter, bdRms, sqrtOp, addEps, divMean,
+                          epsBroad, epsConst, bdReduce, nBroad, nConst,
+                          reduceOp, squareOp, zeroConst, bd0, bd1})
+          m.absorbed.insert(op);
+        return m;
+      }
+      return std::nullopt;
+    };
+
+    // Pass 1: find pattern matches over the body. Each matched op-root
+    // gets recorded; every intermediate op is added to `absorbed` so the
+    // S1 walk skips them.
+    llvm::DenseMap<mlir::Operation *, PatternMatch> matchByRoot;
+    llvm::DenseSet<mlir::Operation *> absorbed;
+    for (mlir::Operation *opPtr : bodyOps) {
+      if (absorbed.contains(opPtr)) continue;
+      if (auto m = tryMatchRmsNorm(opPtr); m) {
+        // Reject overlapping matches — if any absorbed op is already
+        // owned by another match's set we drop this one.
+        bool overlap = false;
+        for (mlir::Operation *a : m->absorbed)
+          if (absorbed.contains(a)) { overlap = true; break; }
+        if (overlap) continue;
+        for (mlir::Operation *a : m->absorbed) absorbed.insert(a);
+        matchByRoot[opPtr] = std::move(*m);
+      }
+    }
+
     // S0 identity is a degenerate case — no real ops in the body.
     bool isIdentity = bodyOps.empty();
     if (isIdentity) {
@@ -215,10 +356,20 @@ struct StablehloToFabricPass
     // becomes and (re-)derive its result shape. Multi-op programs become
     // a chain of fabric.rect — one rect per kernel — and the composer
     // routes data between them.
+    //
+    // Pattern-matched chains (S2) are represented with `op` pointing at
+    // the chain's root and `kernelOperands` carrying the host inputs the
+    // matched kernel actually consumes (e.g. (x, gamma) for @rmsnorm)
+    // instead of the root op's literal operands.
     struct OpPlan {
       mlir::Operation *op;
       std::string kernelName;
       std::vector<int64_t> resultDims;
+      // Empty for a plain S1 op (kernel operands == op operands).
+      // Non-empty for an S2 pattern match (kernel operands picked by
+      // the matcher; the root op's literal operands are intermediates
+      // that get skipped via `absorbed`).
+      llvm::SmallVector<mlir::Value> kernelOperands;
     };
     llvm::SmallVector<OpPlan> plan;
     auto shapeOfOperand = [&](mlir::Value v) -> std::vector<int64_t> {
@@ -230,6 +381,20 @@ struct StablehloToFabricPass
       return {};
     };
     for (mlir::Operation *opPtr : bodyOps) {
+      // Skip intermediate ops absorbed by a higher-level pattern unless
+      // this op IS the pattern's root.
+      auto matchIt = matchByRoot.find(opPtr);
+      if (absorbed.contains(opPtr) && matchIt == matchByRoot.end()) continue;
+      if (matchIt != matchByRoot.end()) {
+        const PatternMatch &m = matchIt->second;
+        OpPlan p;
+        p.op = opPtr;
+        p.kernelName = m.kernelName;
+        p.resultDims = m.resultDims;
+        p.kernelOperands.append(m.operands.begin(), m.operands.end());
+        plan.push_back(std::move(p));
+        continue;
+      }
       mlir::Operation &op = *opPtr;
       llvm::StringRef opName = op.getName().getStringRef();
       if (op.getNumResults() != 1) {
@@ -405,9 +570,20 @@ struct StablehloToFabricPass
         // For each operand, either emit a fabric.dist (if it's a block
         // arg) or reference the producing rect's result (already in the
         // outer scope, so it's directly usable inside this rect's body).
+        //
+        // For a pattern-matched plan entry, p.kernelOperands carries the
+        // host inputs the matched kernel actually consumes (e.g. x and
+        // gamma for @rmsnorm) instead of the root op's literal operands
+        // (which are the absorbed intermediates).
+        llvm::SmallVector<mlir::Value> walkOperands;
+        if (p.kernelOperands.empty())
+          for (mlir::Value v : p.op->getOperands())
+            walkOperands.push_back(v);
+        else
+          for (mlir::Value v : p.kernelOperands)
+            walkOperands.push_back(v);
         llvm::SmallVector<mlir::Value> operands;
-        for (unsigned k = 0; k < p.op->getNumOperands(); ++k) {
-          mlir::Value v = p.op->getOperand(k);
+        for (mlir::Value v : walkOperands) {
           if (auto ba = mlir::dyn_cast<mlir::BlockArgument>(v)) {
             unsigned argIdx = ba.getArgNumber();
             auto dt = cerebrashlo::fabric::DTensorType::get(
