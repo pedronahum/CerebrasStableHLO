@@ -351,6 +351,9 @@ enum class HostOp {
   ShiftLeft,
   ShiftRightArithmetic,
   ShiftRightLogical,
+  // Ternary clamp: clamp(min, x, max) elementwise, all four (incl. result)
+  // sharing the same shape and numeric dtype.
+  Clamp,
 };
 
 // Whether the operand+result dtype for this elementwise op kind is PRED
@@ -1451,6 +1454,11 @@ std::optional<OpRecognized> recognizeOp(llvm::StringRef name) {
                         OpShape::BinarySameType};
   if (name == "stablehlo.shift_right_logical")
     return OpRecognized{HostOp::ShiftRightLogical, OpShape::BinarySameType};
+  // Ternary clamp(min, x, max): three operands sharing shape+dtype with
+  // the result. Reuse TernarySelect's shape; the validator then takes a
+  // clamp-specific path that doesn't require a PRED first operand.
+  if (name == "stablehlo.clamp")
+    return OpRecognized{HostOp::Clamp, OpShape::TernarySelect};
   // Ternary / compare
   if (name == "stablehlo.select")
     return OpRecognized{HostOp::Select, OpShape::TernarySelect};
@@ -2060,6 +2068,26 @@ std::string lowerOp(mlir::Operation &op,
   // goes through the recognizer below, which fast-paths add/mul/max/min.
   if (op_name == "stablehlo.reduce" && op.getNumResults() > 1)
     return lowerReduceVariadic(op, ssa, funcName, program);
+  // Layout / sharding annotations that JAX sometimes leaks into the
+  // module (sdy.sharding_constraint, stablehlo.optimization_barrier).
+  // For single-device execution they're identity passthroughs — record
+  // each result Value as the same SSA index as its corresponding operand.
+  if (op_name == "sdy.sharding_constraint" ||
+      op_name == "stablehlo.optimization_barrier") {
+    if (op.getNumOperands() != op.getNumResults())
+      return "@" + funcName + ": '" + op_name.str() +
+             "' expects operand and result counts to match at " +
+             locString(&op);
+    for (unsigned i = 0; i < op.getNumOperands(); ++i) {
+      auto it = ssa.find(op.getOperand(i));
+      if (it == ssa.end())
+        return "@" + funcName + ": '" + op_name.str() +
+               "' operand " + std::to_string(i) +
+               " is not a known SSA value at " + locString(&op);
+      ssa[op.getResult(i)] = it->second;
+    }
+    return "";
+  }
 
   auto recognized = recognizeOp(op_name);
   if (!recognized)
@@ -3789,8 +3817,39 @@ std::string lowerOp(mlir::Operation &op,
   }
   case OpShape::TernarySelect: {
     if (op.getNumOperands() != 3)
-      return "@" + funcName + ": 'stablehlo.select' expects 3 operands, got " +
+      return "@" + funcName + ": '" + op_name.str() +
+             "' expects 3 operands, got " +
              std::to_string(op.getNumOperands()) + " at " + locString(&op);
+    if (recognized->kind == HostOp::Clamp) {
+      // stablehlo.clamp(min, x, max): all three operands and the result
+      // share the result's dtype. The min/max may be a scalar (broadcast
+      // to everywhere) — like select's scalar pred. Numeric dtype only.
+      if (!isFloatLike(result_elem) && !isIntegerLike(result_elem))
+        return "@" + funcName + ": 'stablehlo.clamp' result dtype must be "
+               "numeric at " + locString(&op);
+      for (unsigned arg : {0u, 1u, 2u}) {
+        std::vector<int64_t> d;
+        PJRT_Buffer_Type t;
+        std::string e;
+        if (!extractTensor(op.getOperand(arg).getType(), d, t, e))
+          return "@" + funcName + ": 'stablehlo.clamp' operand " +
+                 std::to_string(arg) + ": " + e + " at " + locString(&op);
+        if (t != result_elem)
+          return "@" + funcName + ": 'stablehlo.clamp' operand " +
+                 std::to_string(arg) + " dtype must match the result at " +
+                 locString(&op);
+        // min and max may be scalar broadcasts (arg 0 and 2). x (arg 1)
+        // must match the result shape.
+        bool allow_scalar = (arg == 0 || arg == 2);
+        if (d != result_dims && !(allow_scalar && d.empty()))
+          return "@" + funcName + ": 'stablehlo.clamp' operand " +
+                 std::to_string(arg) +
+                 (allow_scalar ? " must match the result shape or be scalar"
+                               : " must match the result shape") + " at " +
+                 locString(&op);
+      }
+      break;
+    }
     // pred (i1/PRED) — same shape as result. true/false — any matching
     // dtype, same shape.
     std::vector<int64_t> predDims;
@@ -4069,10 +4128,11 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
   registry.insert<mlir::BuiltinDialect>();
   registry.insert<cerebrasstablehlo::stablehloimport::StablehloImportDialect>();
   mlir::MLIRContext ctx(registry);
-  // No allowUnregisteredDialects() — the StablehloImport dialect's
-  // allowUnknownOperations() is what lets stablehlo.* ops parse generically.
-  // If the input mentions some other unregistered dialect, that's a real
-  // unsupported case, not something to silently accept.
+  // Allow unregistered dialects too. JAX occasionally emits ops in non-
+  // stablehlo dialects (e.g. `chlo.erf_inv` from jax.random.normal). We
+  // can't execute them, but accepting them at parse time means we surface
+  // a clean "op not implemented" error instead of a parse failure.
+  ctx.allowUnregisteredDialects(true);
 
   // Capture diagnostics so we can surface parse errors back through PJRT.
   std::string diag_buf;
@@ -6172,6 +6232,27 @@ void runProgram(const ProgramFragment &program,
       const BufferImpl &tv = *ssa_view[ins.operand_ssa[1]];
       const BufferImpl &fv = *ssa_view[ins.operand_ssa[2]];
       execSelectF32(pred, tv, fv, *result);
+      break;
+    }
+    case HostOp::Clamp: {
+      const BufferImpl &lo = *ssa_view[ins.operand_ssa[0]];
+      const BufferImpl &xv = *ssa_view[ins.operand_ssa[1]];
+      const BufferImpl &hi = *ssa_view[ins.operand_ssa[2]];
+      size_t n = elementCount(result->dims);
+      size_t bpe = elementBytes(result->element_type);
+      result->data.assign(n * bpe, 0);
+      bool lo_scalar = lo.dims.empty();
+      bool hi_scalar = hi.dims.empty();
+      for (size_t i = 0; i < n; ++i) {
+        double lov = readAsDouble(lo.data.data(), lo_scalar ? 0 : i,
+                                  lo.element_type);
+        double hiv = readAsDouble(hi.data.data(), hi_scalar ? 0 : i,
+                                  hi.element_type);
+        double v   = readAsDouble(xv.data.data(), i, xv.element_type);
+        if (v < lov) v = lov;
+        if (v > hiv) v = hiv;
+        writeFromDouble(result->data.data(), i, v, result->element_type);
+      }
       break;
     }
     case HostOp::CompareEq:

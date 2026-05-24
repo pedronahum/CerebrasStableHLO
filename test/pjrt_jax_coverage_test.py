@@ -154,6 +154,43 @@ def main() -> int:
     check("scan_final", final, np.float32(0+1+2+3+4))
     check("scan_ys", ys, np.array([0., 0., 1., 3., 6.], np.float32))
 
+    # --- vmap, cond, switch, fori_loop ---
+    g_vmap = jax.vmap(lambda v: v ** 2 + 1)
+    check("vmap", g_vmap(jnp.arange(8, dtype=jnp.float32)),
+          np.arange(8, dtype=np.float32) ** 2 + 1)
+
+    check("cond_true",
+          jax.lax.cond(True, lambda v: v + 1, lambda v: v * 2,
+                       jnp.float32(5.)),
+          np.float32(6.))
+    check("cond_false",
+          jax.lax.cond(False, lambda v: v + 1, lambda v: v * 2,
+                       jnp.float32(5.)),
+          np.float32(10.))
+
+    branches = [lambda v: v + 1, lambda v: v * 2, lambda v: v - 3]
+    check("switch_1", jax.lax.switch(1, branches, jnp.float32(5.)),
+          np.float32(10.))
+
+    check("fori_loop",
+          jax.lax.fori_loop(0, 10, lambda i, acc: acc + i, jnp.int32(0)),
+          np.int32(45))
+
+    check("linspace", jnp.linspace(0., 1., 5),
+          np.linspace(0., 1., 5).astype(np.float32))
+
+    check("clamp", jnp.clip(x, -0.5, 0.5),
+          np.clip(x_np, -0.5, 0.5))
+
+    # --- jax.grad + jit(grad) ---
+    def grad_loss(w, xs):
+        return jnp.sum((xs @ w) ** 2)
+    w_init = jnp.array(rng.standard_normal((3, 1)).astype(np.float32))
+    xs_in = jnp.array(rng.standard_normal((4, 3)).astype(np.float32))
+    g_ref = 2 * np.asarray(xs_in).T @ (np.asarray(xs_in) @ np.asarray(w_init))
+    check("grad", jax.grad(grad_loss)(w_init, xs_in), g_ref)
+    check("jit(grad)", jax.jit(jax.grad(grad_loss))(w_init, xs_in), g_ref)
+
     print()
     if _FAILED:
         print(f"FAILED ({len(_FAILED)}): {_FAILED}")
