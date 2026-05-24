@@ -15,6 +15,7 @@
 
 #include "pjrt_types.h"
 
+#include "Simulator.h"
 #include "cerebrasstablehlo/Dialect/StablehloImport/IR/StablehloImport.h"
 
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -557,6 +558,12 @@ struct LoadedExecutableImpl {
   // Devices the LoadedExecutable runs on. v1 = single-device, always {0}.
   std::vector<PJRT_Device *> devices;
   bool deleted = false;
+  // Simulator backend (`CEREBRASSTABLEHLO_BACKEND=simulator`): non-empty
+  // when the program was compiled through the Fabric → cslc chain. The
+  // `executable` field above stays empty in that case; Execute reads from
+  // the artifact instead.
+  bool simulator_backend = false;
+  cerebrasstablehlo::simulator::Artifact sim_artifact;
 };
 
 //===----------------------------------------------------------------------===//
@@ -4374,6 +4381,45 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
     source = source_owned;
   }
 
+  // Simulator backend short-circuit. When CEREBRASSTABLEHLO_BACKEND=
+  // simulator is set, send the MLIR through the Fabric → cslc chain
+  // (sibling Simulator.cpp). Compile succeeds iff that chain produces a
+  // loadable artifact; anything our --stablehlo-to-fabric pass can't
+  // recognize is a typed loud-fail (DESIGN.md C3).
+  if (cerebrasstablehlo::simulator::backendEnabled()) {
+    std::string buildRoot;
+    if (const char *e = std::getenv("CEREBRASSTABLEHLO_BUILD_ROOT")) {
+      buildRoot = e;
+    } else {
+      // Default: alongside the plugin .so. Mirrors the path the JAX
+      // entry point computed when registering the plugin (build/lib/PJRT
+      // ... build/).
+      buildRoot = "/Users/pedro/programming/CerebrasStableHLO/build";
+    }
+    auto loaded = std::make_unique<LoadedExecutableImpl>();
+    loaded->simulator_backend = true;
+    std::string err = cerebrasstablehlo::simulator::compile(
+        std::string(source), buildRoot, loaded->sim_artifact);
+    if (!err.empty())
+      return makeError(PJRT_Error_Code_UNIMPLEMENTED, err);
+    // Surface input/output shapes via the regular ExecutableImpl so the
+    // rest of the PJRT vtable (NumOutputs, etc.) sees them.
+    loaded->executable = std::make_unique<ExecutableImpl>();
+    for (const auto &b : loaded->sim_artifact.inputs) {
+      loaded->executable->input_dims.push_back(b.shape);
+      loaded->executable->input_types.push_back(PJRT_Buffer_Type_F32);
+    }
+    for (const auto &b : loaded->sim_artifact.outputs) {
+      loaded->executable->output_dims.push_back(b.shape);
+      loaded->executable->output_types.push_back(PJRT_Buffer_Type_F32);
+    }
+    loaded->executable->num_outputs = loaded->sim_artifact.outputs.size();
+    auto *client = getImpl<ClientImpl>(args->client->impl);
+    loaded->devices = client->device_ptrs;
+    args->executable = new PJRT_LoadedExecutable{loaded.release()};
+    return nullptr;
+  }
+
   mlir::DialectRegistry registry;
   registry.insert<mlir::func::FuncDialect>();
   registry.insert<mlir::BuiltinDialect>();
@@ -6856,6 +6902,36 @@ pjrt_loaded_executable_execute(PJRT_LoadedExecutable_Execute_Args *args) {
   PJRT_Memory *memory_handle = nullptr;
   if (device_handle)
     memory_handle = getImpl<DeviceImpl>(device_handle->impl)->default_memory;
+
+  // Simulator backend: send each input buffer's bytes through the
+  // sim_artifact, then unpack outputs into fresh PJRT_Buffers.
+  if (loaded->simulator_backend) {
+    std::vector<std::vector<uint8_t>> in_bytes(num_args);
+    for (size_t i = 0; i < num_args; ++i) {
+      auto *src = getImpl<BufferImpl>(in[i]->impl);
+      if (src->deleted)
+        return makeError(PJRT_Error_Code_FAILED_PRECONDITION,
+                         "Execute on a deleted input buffer");
+      in_bytes[i] = src->data;
+    }
+    std::vector<std::vector<uint8_t>> out_bytes;
+    std::string err = cerebrasstablehlo::simulator::execute(
+        loaded->sim_artifact, in_bytes, out_bytes);
+    if (!err.empty())
+      return makeError(PJRT_Error_Code_UNKNOWN, err);
+    for (size_t i = 0; i < out_bytes.size(); ++i) {
+      auto *clone = new BufferImpl();
+      clone->dims = loaded->sim_artifact.outputs[i].shape;
+      clone->element_type = PJRT_Buffer_Type_F32;
+      clone->data = std::move(out_bytes[i]);
+      clone->device = device_handle;
+      clone->memory = memory_handle;
+      out[i] = new PJRT_Buffer{clone};
+    }
+    if (args->device_complete_events)
+      args->device_complete_events[0] = makeReadyEvent();
+    return nullptr;
+  }
 
   std::vector<const BufferImpl *> ssa_view(exe.program.num_ssa, nullptr);
   std::vector<std::unique_ptr<BufferImpl>> ssa_owned(exe.program.num_ssa);

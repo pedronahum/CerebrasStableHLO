@@ -1,0 +1,353 @@
+//===- Simulator.cpp - PJRT plugin's simulator-backend hooks --------------===//
+#include "Simulator.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+namespace fs = std::filesystem;
+
+namespace cerebrasstablehlo {
+namespace simulator {
+
+bool backendEnabled() {
+  const char *e = std::getenv("CEREBRASSTABLEHLO_BACKEND");
+  return e && std::string(e) == "simulator";
+}
+
+namespace {
+
+/// Run a subprocess; return the exit code. stdout + stderr are appended
+/// to `log` so the caller can include them in error messages.
+int runSubprocess(const std::vector<std::string> &argv, std::string &log) {
+  // Build argv with C-style char* pointers (last entry is NULL).
+  std::vector<char *> cargv;
+  cargv.reserve(argv.size() + 1);
+  for (const std::string &s : argv) cargv.push_back(const_cast<char *>(s.c_str()));
+  cargv.push_back(nullptr);
+
+  int outFd[2];
+  if (pipe(outFd) < 0) {
+    log += "pipe() failed\n";
+    return -1;
+  }
+  pid_t pid = fork();
+  if (pid < 0) {
+    log += "fork() failed\n";
+    ::close(outFd[0]); ::close(outFd[1]);
+    return -1;
+  }
+  if (pid == 0) {
+    // Child: redirect stdout + stderr into the write end of the pipe.
+    dup2(outFd[1], STDOUT_FILENO);
+    dup2(outFd[1], STDERR_FILENO);
+    ::close(outFd[0]);
+    ::close(outFd[1]);
+    execvp(cargv[0], cargv.data());
+    std::fprintf(stderr, "execvp(%s) failed\n", cargv[0]);
+    std::_Exit(127);
+  }
+  // Parent: read from the pipe until EOF, then wait.
+  ::close(outFd[1]);
+  char buf[4096];
+  ssize_t n;
+  while ((n = ::read(outFd[0], buf, sizeof(buf))) > 0)
+    log.append(buf, n);
+  ::close(outFd[0]);
+  int status = 0;
+  ::waitpid(pid, &status, 0);
+  if (WIFEXITED(status)) return WEXITSTATUS(status);
+  return -1;
+}
+
+/// Pick a unique build subdir, e.g. <buildRoot>/sim/{pid}_{counter}.
+std::string uniqueSubdir(const std::string &buildRoot, const char *prefix) {
+  static std::atomic<int> counter{0};
+  int c = counter.fetch_add(1);
+  fs::path p = fs::path(buildRoot) / "sim" /
+               (std::string(prefix) + "_" + std::to_string(::getpid()) + "_" +
+                std::to_string(c));
+  std::error_code ec;
+  fs::create_directories(p, ec);
+  return p.string();
+}
+
+/// Trim ASCII whitespace from both ends of `s`.
+std::string trim(std::string s) {
+  size_t a = 0, b = s.size();
+  while (a < b && std::isspace((unsigned char)s[a])) ++a;
+  while (b > a && std::isspace((unsigned char)s[b - 1])) --b;
+  return s.substr(a, b - a);
+}
+
+/// Very small JSON-ish field extractor — enough to read the handful of
+/// keys we need out of cslc's manifest.json without linking a real parser.
+/// Returns "" if not found. Robust to whitespace + nested braces.
+std::string findJsonString(const std::string &json, const std::string &key) {
+  std::string needle = "\"" + key + "\"";
+  size_t i = json.find(needle);
+  if (i == std::string::npos) return "";
+  i = json.find(':', i);
+  if (i == std::string::npos) return "";
+  ++i;
+  while (i < json.size() && (json[i] == ' ' || json[i] == '\t')) ++i;
+  if (i >= json.size() || json[i] != '"') return "";
+  ++i;
+  size_t start = i;
+  while (i < json.size() && json[i] != '"') ++i;
+  return json.substr(start, i - start);
+}
+
+/// Parse a list-of-objects under "inputs" or "outputs" — extracting each
+/// object's "name", "shape", "dtype", and optional "pe".
+bool parseBufferList(const std::string &json, const std::string &key,
+                     std::vector<BufferSpec> &out, std::string &err) {
+  std::string needle = "\"" + key + "\"";
+  size_t i = json.find(needle);
+  if (i == std::string::npos) { err = "no " + key + " field"; return false; }
+  i = json.find('[', i);
+  if (i == std::string::npos) { err = key + " missing [ ]"; return false; }
+  ++i;
+  // Walk objects until ']'.
+  while (true) {
+    while (i < json.size() && (std::isspace((unsigned char)json[i]) ||
+                                json[i] == ',')) ++i;
+    if (i >= json.size()) { err = key + " unterminated"; return false; }
+    if (json[i] == ']') break;
+    if (json[i] != '{') { err = key + " expected { at " + std::to_string(i);
+                          return false; }
+    // Find the matching '}' — naive brace counting (no nested braces in
+    // our cslc-emitted manifests).
+    size_t start = i;
+    int depth = 0;
+    for (; i < json.size(); ++i) {
+      if (json[i] == '{') ++depth;
+      else if (json[i] == '}') { --depth; if (depth == 0) { ++i; break; } }
+    }
+    std::string obj = json.substr(start, i - start);
+    BufferSpec b;
+    b.name = findJsonString(obj, "name");
+    b.hostDtype = findJsonString(obj, "dtype");
+    // Parse shape = [ ... ]
+    {
+      size_t s = obj.find("\"shape\"");
+      if (s != std::string::npos) {
+        s = obj.find('[', s);
+        size_t e = obj.find(']', s);
+        std::string body = obj.substr(s + 1, e - s - 1);
+        std::stringstream ss(body);
+        std::string num;
+        while (std::getline(ss, num, ',')) {
+          num = trim(num);
+          if (!num.empty()) b.shape.push_back(std::stoll(num));
+        }
+      }
+    }
+    // Optional pe = [x, y]
+    {
+      size_t s = obj.find("\"pe\"");
+      if (s != std::string::npos) {
+        s = obj.find('[', s);
+        size_t e = obj.find(']', s);
+        std::string body = obj.substr(s + 1, e - s - 1);
+        std::stringstream ss(body);
+        std::string num;
+        std::vector<int> coords;
+        while (std::getline(ss, num, ',')) {
+          num = trim(num);
+          if (!num.empty()) coords.push_back(std::stoi(num));
+        }
+        if (coords.size() == 2) { b.pe_x = coords[0]; b.pe_y = coords[1]; }
+      }
+    }
+    out.push_back(std::move(b));
+  }
+  return true;
+}
+
+std::string parseManifest(const std::string &manifestPath, Artifact &art) {
+  std::ifstream in(manifestPath);
+  if (!in) return "cannot read manifest " + manifestPath;
+  std::stringstream ss;
+  ss << in.rdbuf();
+  std::string json = ss.str();
+  art.launch = findJsonString(json, "launch");
+  std::string err;
+  if (!parseBufferList(json, "inputs", art.inputs, err))
+    return "manifest: " + err;
+  if (!parseBufferList(json, "outputs", art.outputs, err))
+    return "manifest: " + err;
+  return "";
+}
+
+std::string getEnvOr(const char *name, const std::string &fallback) {
+  if (const char *e = std::getenv(name)) return e;
+  return fallback;
+}
+
+} // namespace
+
+std::string compile(const std::string &mlirSource,
+                    const std::string &buildRoot, Artifact &out) {
+  // Step 1: write MLIR text to a temp file in the build root.
+  std::string workDir = uniqueSubdir(buildRoot, "compile");
+  std::string mlirPath = workDir + "/program.mlir";
+  {
+    std::ofstream f(mlirPath);
+    if (!f) return "could not write " + mlirPath;
+    f << mlirSource;
+  }
+  std::string cslDir = workDir + "/csl";
+  std::string log;
+
+  // Step 2: cerebrasstablehlo-translate -> CSL files.
+  std::string translateBin =
+      getEnvOr("CEREBRASSTABLEHLO_TRANSLATE",
+               buildRoot + "/bin/cerebrasstablehlo-translate");
+  int rc = runSubprocess({translateBin, mlirPath, "-o", cslDir}, log);
+  if (rc != 0)
+    return "simulator: cerebrasstablehlo-translate failed (exit " +
+           std::to_string(rc) + "):\n" + log;
+
+  // Step 3: read manifest.json to extract fabric_dims / fabric_offsets to
+  // pass into cslc, and to extract input/output specs for execute.
+  std::string manifestPath = cslDir + "/manifest.json";
+  std::ifstream mIn(manifestPath);
+  if (!mIn) return "simulator: missing " + manifestPath;
+  std::stringstream mSs;
+  mSs << mIn.rdbuf();
+  std::string manifest = mSs.str();
+
+  // fabric_dims / fabric_offsets come out as "[W, H]" — parse to "W,H".
+  auto readPair = [&](const char *key, std::string &commaForm) -> std::string {
+    std::string needle = std::string("\"") + key + "\"";
+    size_t s = manifest.find(needle);
+    if (s == std::string::npos)
+      return std::string("manifest missing ") + key;
+    s = manifest.find('[', s);
+    size_t e = manifest.find(']', s);
+    std::string body = manifest.substr(s + 1, e - s - 1);
+    // Strip whitespace.
+    std::string clean;
+    for (char c : body) if (c != ' ' && c != '\t') clean.push_back(c);
+    commaForm = clean;
+    return "";
+  };
+  std::string fabDims, fabOffs;
+  if (auto e = readPair("fabric_dims", fabDims); !e.empty()) return e;
+  if (auto e = readPair("fabric_offsets", fabOffs); !e.empty()) return e;
+
+  // Step 4: cslc inside the Lima VM via the driver script. The driver
+  // re-execs through `limactl shell` on its own when invoked from
+  // macOS, so the host-side call is the same regardless of where it
+  // runs.
+  std::string vm = getEnvOr("CEREBRASSTABLEHLO_VM", "cs_sdk");
+  std::string repoParent =
+      getEnvOr("CEREBRASSTABLEHLO_REPO_PARENT", "/Users/pedro/programming");
+  std::string cslcDriver = repoParent + "/CerebrasHLO/runtime/cerebrashlo/"
+                                        "cslc_driver.py";
+
+  // The driver expects a relative source-dir, so cd into repoParent and
+  // pass a path relative to it. The cslDir already lives under the
+  // CerebrasStableHLO repo, which is a sibling of CerebrasHLO under the
+  // common parent, so a strip-prefix gets us the right relative path.
+  std::string relCslDir;
+  {
+    std::string prefix = repoParent + "/";
+    if (cslDir.compare(0, prefix.size(), prefix) == 0)
+      relCslDir = cslDir.substr(prefix.size());
+    else
+      relCslDir = cslDir;  // best-effort
+  }
+
+  log.clear();
+  rc = runSubprocess(
+      {"limactl", "shell", vm, "--", "bash", "-lc",
+       std::string("cd '") + repoParent + "' && python3 '" + cslcDriver +
+           "' --source-dir '" + relCslDir + "' --top layout.csl " +
+           "--out out --arch wse3 --fabric-dims '" + fabDims +
+           "' --fabric-offsets '" + fabOffs + "' --channels 1"},
+      log);
+  if (rc != 0)
+    return "simulator: cslc_driver failed (exit " + std::to_string(rc) +
+           "):\n" + log;
+
+  out.artifactDir = cslDir + "/out";
+  out.manifestPath = manifestPath;
+  if (auto e = parseManifest(manifestPath, out); !e.empty()) return e;
+  return "";
+}
+
+std::string execute(const Artifact &art,
+                    const std::vector<std::vector<uint8_t>> &inputs,
+                    std::vector<std::vector<uint8_t>> &outputs) {
+  if (inputs.size() != art.inputs.size())
+    return "simulator execute: argument count " +
+           std::to_string(inputs.size()) +
+           " mismatches manifest input count " +
+           std::to_string(art.inputs.size());
+  // Build directory: sibling of artifactDir.
+  fs::path artPath(art.artifactDir);
+  std::string workDir =
+      uniqueSubdir(artPath.parent_path().parent_path().string(), "exec");
+  std::string inputDir = workDir + "/inputs";
+  std::string outputDir = workDir + "/outputs";
+  fs::create_directories(inputDir);
+  fs::create_directories(outputDir);
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    std::ofstream f(inputDir + "/" + art.inputs[i].name + ".bin",
+                    std::ios::binary);
+    if (!f) return "simulator: could not write input " + art.inputs[i].name;
+    f.write(reinterpret_cast<const char *>(inputs[i].data()),
+            (std::streamsize)inputs[i].size());
+  }
+
+  std::string vm = getEnvOr("CEREBRASSTABLEHLO_VM", "cs_sdk");
+  std::string repoParent =
+      getEnvOr("CEREBRASSTABLEHLO_REPO_PARENT", "/Users/pedro/programming");
+
+  std::string runner =
+      getEnvOr("CEREBRASSTABLEHLO_SIMULATOR_RUN",
+               repoParent + "/CerebrasStableHLO/python/jax_plugins/"
+                            "cerebrasstablehlo/simulator_run.py");
+
+  std::string log;
+  int rc = runSubprocess(
+      {"limactl", "shell", vm, "--", "bash", "-lc",
+       std::string("cd '") + repoParent + "' && cs_python '" + runner +
+           "' --artifact '" + art.artifactDir + "' --manifest '" +
+           art.manifestPath + "' --input-dir '" + inputDir +
+           "' --output-dir '" + outputDir + "'"},
+      log);
+  if (rc != 0)
+    return "simulator: run failed (exit " + std::to_string(rc) + "):\n" + log;
+
+  // Read each output back. Shape comes from manifest.
+  outputs.resize(art.outputs.size());
+  for (size_t i = 0; i < art.outputs.size(); ++i) {
+    int64_t n = 1;
+    for (int64_t d : art.outputs[i].shape) n *= d;
+    size_t bytes = (size_t)n * 4;  // f32 only for now
+    std::ifstream f(outputDir + "/" + art.outputs[i].name + ".bin",
+                    std::ios::binary);
+    if (!f) return "simulator: missing output " + art.outputs[i].name;
+    outputs[i].resize(bytes);
+    f.read(reinterpret_cast<char *>(outputs[i].data()), bytes);
+    if ((size_t)f.gcount() != bytes)
+      return "simulator: output " + art.outputs[i].name +
+             " short read (" + std::to_string(f.gcount()) + "/" +
+             std::to_string(bytes) + ")";
+  }
+  return "";
+}
+
+} // namespace simulator
+} // namespace cerebrasstablehlo

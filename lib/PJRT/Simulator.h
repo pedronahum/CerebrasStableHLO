@@ -1,0 +1,72 @@
+//===- Simulator.h - PJRT plugin's simulator-backend hooks ------*- C++ -*-===//
+//
+// Bridges the PJRT plugin's Compile/Execute paths to the cslc + SdkRuntime
+// chain when `CEREBRASSTABLEHLO_BACKEND=simulator` is set. Both functions
+// shell out to subprocesses:
+//
+//   - Compile: cerebrasstablehlo-translate (host) + cslc_driver.py (inside
+//     the cs_sdk Lima VM).
+//   - Execute: simulator_run.py (inside the VM, via cs_python), with raw
+//     f32 .bin files for inputs/outputs.
+//
+// On success Compile populates an opaque artifact descriptor the Execute
+// path consumes; on failure both functions return a typed error string the
+// PJRT plugin surfaces to JAX.
+//===----------------------------------------------------------------------===//
+#ifndef CEREBRASSTABLEHLO_PJRT_SIMULATOR_H
+#define CEREBRASSTABLEHLO_PJRT_SIMULATOR_H
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace cerebrasstablehlo {
+namespace simulator {
+
+/// True when the env var `CEREBRASSTABLEHLO_BACKEND` selects the simulator.
+bool backendEnabled();
+
+/// Metadata about one host-visible buffer (input or output) extracted
+/// from the artifact's manifest.json. The Execute path uses this to map
+/// PJRT_Buffer slots to the named symbols cslc emitted.
+struct BufferSpec {
+  std::string name;
+  std::vector<int64_t> shape;
+  std::string hostDtype;  // "f32" for now
+  int pe_x = 0;
+  int pe_y = 0;
+};
+
+/// What Compile attaches to the LoadedExecutable for Execute to read.
+struct Artifact {
+  /// Directory the cslc driver wrote (contains bin/, east/, west/, out.json).
+  std::string artifactDir;
+  /// manifest.json's absolute path.
+  std::string manifestPath;
+  /// Per-input / per-output metadata extracted from manifest.json.
+  std::vector<BufferSpec> inputs;
+  std::vector<BufferSpec> outputs;
+  /// Launch function (manifest's "launch" — usually "main").
+  std::string launch;
+};
+
+/// Compile a StableHLO MLIR module to a cslc artifact.
+/// `mlirSource` is the textual MLIR (already converted from VHLO bytecode
+/// upstream by `bytecode_to_text.py`).
+/// `buildRoot` is a writable directory under the repo (we pick a per-
+/// invocation subdir from it). Path must be visible inside the Lima VM.
+/// On success, populates `out`. On failure, returns a non-empty error.
+std::string compile(const std::string &mlirSource,
+                    const std::string &buildRoot, Artifact &out);
+
+/// Run the artifact with `inputs[i]` as raw f32 bytes for `art.inputs[i]`.
+/// Returns `outputs[i]` as raw f32 bytes (sized to match
+/// `art.outputs[i].shape`). On failure, returns a non-empty error.
+std::string execute(const Artifact &art,
+                    const std::vector<std::vector<uint8_t>> &inputs,
+                    std::vector<std::vector<uint8_t>> &outputs);
+
+} // namespace simulator
+} // namespace cerebrasstablehlo
+
+#endif

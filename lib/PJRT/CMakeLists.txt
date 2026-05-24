@@ -5,7 +5,7 @@
 # stablehlo MLIR text. CerebrasHLO Fabric/Emit are still NOT linked here —
 # the runtime path is identity-memcpy until S1d wires it up.
 
-add_library(PJRTCerebrasStableHLO SHARED Plugin.cpp)
+add_library(PJRTCerebrasStableHLO SHARED Plugin.cpp Simulator.cpp)
 
 set_target_properties(PJRTCerebrasStableHLO PROPERTIES
   CXX_STANDARD 17
