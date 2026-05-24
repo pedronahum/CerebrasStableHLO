@@ -123,6 +123,30 @@ def main() -> int:
         return 1
     print(f"  OK  softmax: max|diff|={diff:.2e}")
 
+    # S2 LayerNorm pattern: JAX's ~24-op LayerNorm decomposition
+    # collapses to a single fabric.kernel @layernorm.
+    print("\n--- LayerNorm through fused @layernorm on simulator ---")
+    def layernorm(z, gm, bt, eps=1e-5):
+        mu = jnp.mean(z, axis=-1, keepdims=True)
+        var = jnp.mean((z - mu) ** 2, axis=-1, keepdims=True)
+        return (z - mu) / jnp.sqrt(var + eps) * gm + bt
+    gm = jnp.array(rng.standard_normal(8).astype(np.float32))
+    bt = jnp.array(rng.standard_normal(8).astype(np.float32))
+    lz = jnp.array(rng.standard_normal((4, 8)).astype(np.float32))
+    @jax.jit
+    def ln_fn(z, gm, bt):
+        return layernorm(z, gm, bt)
+    got = ln_fn(lz, gm, bt)
+    zn, gmn, btn = np.asarray(lz), np.asarray(gm), np.asarray(bt)
+    mu_n = zn.mean(axis=-1, keepdims=True)
+    var_n = ((zn - mu_n) ** 2).mean(axis=-1, keepdims=True)
+    want = (zn - mu_n) / np.sqrt(var_n + 1e-5) * gmn + btn
+    diff = np.abs(np.asarray(got) - want).max()
+    if not np.allclose(np.asarray(got), want, atol=1e-5):
+        print(f"  BAD: max|diff|={diff}")
+        return 1
+    print(f"  OK  layernorm: max|diff|={diff:.2e}")
+
     # S2 attention pattern: scaled-dot-product attention as
     # `softmax(Q @ K^T / sqrt(D)) @ V` arrives as ~21 stablehlo ops and
     # collapses to a single fabric.kernel @attention(Q, K, V).

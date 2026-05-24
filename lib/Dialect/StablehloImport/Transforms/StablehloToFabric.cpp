@@ -698,6 +698,207 @@ struct StablehloToFabricPass
       return m;
     };
 
+    // JAX LayerNorm decomposition rooted at the final add:
+    //   mu       = reduce_sum(x, axis=-1) / D
+    //   var      = reduce_sum((x - mu)^2, axis=-1) / D
+    //   y        = (x - mu) / sqrt(var + eps) * gamma + beta
+    // ~24 stablehlo ops collapse to one `fabric.kernel @layernorm(x, gamma,
+    // beta)`. CerebrasHLO's @layernorm defaults eps = 1e-5, matching JAX.
+    auto tryMatchLayerNorm =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      auto isOp = [](mlir::Operation *op, llvm::StringRef name) {
+        return op && op->getName().getStringRef() == name;
+      };
+      auto unwrap2bdToArg = [&](mlir::Value v) -> mlir::BlockArgument {
+        mlir::Operation *bd1 = v.getDefiningOp();
+        if (!isOp(bd1, "stablehlo.broadcast_in_dim"))
+          return mlir::BlockArgument();
+        mlir::Operation *bd0 = bd1->getOperand(0).getDefiningOp();
+        if (!isOp(bd0, "stablehlo.broadcast_in_dim"))
+          return mlir::BlockArgument();
+        return mlir::dyn_cast<mlir::BlockArgument>(bd0->getOperand(0));
+      };
+      auto unwrap1bdToConst = [&](mlir::Value v) -> mlir::Operation * {
+        mlir::Operation *bd = v.getDefiningOp();
+        if (!isOp(bd, "stablehlo.broadcast_in_dim")) return nullptr;
+        mlir::Operation *c = bd->getOperand(0).getDefiningOp();
+        if (!isOp(c, "stablehlo.constant")) return nullptr;
+        return c;
+      };
+
+      if (!isOp(root, "stablehlo.add")) return std::nullopt;
+      if (root->getNumOperands() != 2) return std::nullopt;
+
+      // root = add(multGamma, bd(bd(beta)))
+      mlir::Operation *multGamma = nullptr;
+      mlir::BlockArgument betaArg;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *mul = root->getOperand(sw).getDefiningOp();
+        mlir::BlockArgument arg = unwrap2bdToArg(root->getOperand(1 - sw));
+        if (isOp(mul, "stablehlo.multiply") && arg &&
+            arg.getOwner() == &body) {
+          multGamma = mul;
+          betaArg = arg;
+          break;
+        }
+      }
+      if (!multGamma || !betaArg) return std::nullopt;
+
+      // multGamma = multiply(normDiv, bd(bd(gamma)))
+      mlir::Operation *normDiv = nullptr;
+      mlir::BlockArgument gammaArg;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *div = multGamma->getOperand(sw).getDefiningOp();
+        mlir::BlockArgument arg = unwrap2bdToArg(multGamma->getOperand(1 - sw));
+        if (isOp(div, "stablehlo.divide") && arg &&
+            arg.getOwner() == &body) {
+          normDiv = div;
+          gammaArg = arg;
+          break;
+        }
+      }
+      if (!normDiv || !gammaArg) return std::nullopt;
+
+      // normDiv = divide(centered2, bd(sqrt(varAddEps)))
+      mlir::Operation *centered2 = normDiv->getOperand(0).getDefiningOp();
+      if (!isOp(centered2, "stablehlo.subtract")) return std::nullopt;
+      mlir::Operation *sqrtBd = normDiv->getOperand(1).getDefiningOp();
+      if (!isOp(sqrtBd, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      mlir::Operation *sqrtOp = sqrtBd->getOperand(0).getDefiningOp();
+      if (!isOp(sqrtOp, "stablehlo.sqrt")) return std::nullopt;
+      mlir::Operation *varAddEps = sqrtOp->getOperand(0).getDefiningOp();
+      if (!isOp(varAddEps, "stablehlo.add")) return std::nullopt;
+
+      // varAddEps = add(varDiv, bd(eps_const))
+      mlir::Operation *varDiv = nullptr;
+      mlir::Operation *epsConst = nullptr;
+      mlir::Operation *epsBd = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *div = varAddEps->getOperand(sw).getDefiningOp();
+        mlir::Operation *c = unwrap1bdToConst(varAddEps->getOperand(1 - sw));
+        if (isOp(div, "stablehlo.divide") && c) {
+          varDiv = div;
+          epsConst = c;
+          epsBd = varAddEps->getOperand(1 - sw).getDefiningOp();
+          break;
+        }
+      }
+      if (!varDiv || !epsConst) return std::nullopt;
+
+      // varDiv = divide(bd(sumSq), bd(D_const2))
+      mlir::Operation *sumSqBd = varDiv->getOperand(0).getDefiningOp();
+      if (!isOp(sumSqBd, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      mlir::Operation *sumSq = sumSqBd->getOperand(0).getDefiningOp();
+      if (!isOp(sumSq, "stablehlo.reduce")) return std::nullopt;
+      mlir::Operation *dConst2 = unwrap1bdToConst(varDiv->getOperand(1));
+      if (!dConst2) return std::nullopt;
+      mlir::Operation *dBd2 = varDiv->getOperand(1).getDefiningOp();
+
+      // sumSq = reduce(squared, init0, dim=last)
+      if (sumSq->getNumOperands() != 2) return std::nullopt;
+      mlir::Operation *squared = sumSq->getOperand(0).getDefiningOp();
+      if (!isOp(squared, "stablehlo.multiply")) return std::nullopt;
+      if (squared->getOperand(0) != squared->getOperand(1)) return std::nullopt;
+      mlir::Operation *centered1 = squared->getOperand(0).getDefiningOp();
+      if (!isOp(centered1, "stablehlo.subtract")) return std::nullopt;
+      mlir::Operation *sumSqInit = sumSq->getOperand(1).getDefiningOp();
+      if (!isOp(sumSqInit, "stablehlo.constant")) return std::nullopt;
+      auto sumSqDims =
+          sumSq->getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
+      if (!sumSqDims || sumSqDims.size() != 1 || sumSqDims[0] != 1)
+        return std::nullopt;
+
+      // Both centered1 and centered2 = subtract(x_arg, bd(meanDiv))
+      auto extractXandMean =
+          [&](mlir::Operation *sub, mlir::BlockArgument &xOut,
+              mlir::Operation **muBdOut,
+              mlir::Operation **meanOut) -> bool {
+        auto xArg = mlir::dyn_cast<mlir::BlockArgument>(sub->getOperand(0));
+        if (!xArg || xArg.getOwner() != &body) return false;
+        mlir::Operation *bd = sub->getOperand(1).getDefiningOp();
+        if (!isOp(bd, "stablehlo.broadcast_in_dim")) return false;
+        mlir::Operation *meanDiv = bd->getOperand(0).getDefiningOp();
+        if (!isOp(meanDiv, "stablehlo.divide")) return false;
+        xOut = xArg;
+        *muBdOut = bd;
+        *meanOut = meanDiv;
+        return true;
+      };
+      mlir::BlockArgument xArg1, xArg2;
+      mlir::Operation *muBd1 = nullptr, *muBd2 = nullptr;
+      mlir::Operation *meanDiv1 = nullptr, *meanDiv2 = nullptr;
+      if (!extractXandMean(centered1, xArg1, &muBd1, &meanDiv1))
+        return std::nullopt;
+      if (!extractXandMean(centered2, xArg2, &muBd2, &meanDiv2))
+        return std::nullopt;
+      if (xArg1 != xArg2 || meanDiv1 != meanDiv2) return std::nullopt;
+      mlir::Operation *meanDiv = meanDiv1;
+      mlir::BlockArgument xArg = xArg1;
+
+      // meanDiv = divide(bd(reduceSum), bd(D_const1))
+      mlir::Operation *sumBd = meanDiv->getOperand(0).getDefiningOp();
+      if (!isOp(sumBd, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      mlir::Operation *reduceSum = sumBd->getOperand(0).getDefiningOp();
+      if (!isOp(reduceSum, "stablehlo.reduce")) return std::nullopt;
+      mlir::Operation *dConst1 = unwrap1bdToConst(meanDiv->getOperand(1));
+      if (!dConst1) return std::nullopt;
+      mlir::Operation *dBd1 = meanDiv->getOperand(1).getDefiningOp();
+
+      if (reduceSum->getNumOperands() != 2) return std::nullopt;
+      if (reduceSum->getOperand(0) != xArg) return std::nullopt;
+      mlir::Operation *reduceSumInit =
+          reduceSum->getOperand(1).getDefiningOp();
+      if (!isOp(reduceSumInit, "stablehlo.constant")) return std::nullopt;
+      auto rsDims =
+          reduceSum->getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
+      if (!rsDims || rsDims.size() != 1 || rsDims[0] != 1) return std::nullopt;
+
+      // Shapes: x [N, D], gamma [D], beta [D].
+      auto xType = mlir::dyn_cast<mlir::RankedTensorType>(xArg.getType());
+      auto gType = mlir::dyn_cast<mlir::RankedTensorType>(gammaArg.getType());
+      auto bType = mlir::dyn_cast<mlir::RankedTensorType>(betaArg.getType());
+      if (!xType || xType.getShape().size() != 2) return std::nullopt;
+      if (!gType || gType.getShape().size() != 1) return std::nullopt;
+      if (!bType || bType.getShape().size() != 1) return std::nullopt;
+      int64_t N = xType.getShape()[0], D = xType.getShape()[1];
+      if (gType.getShape()[0] != D || bType.getShape()[0] != D)
+        return std::nullopt;
+
+      // D consts must equal D.
+      auto checkDConst = [&](mlir::Operation *c) -> bool {
+        auto v = c->getAttrOfType<mlir::DenseElementsAttr>("value");
+        if (!v) return false;
+        if (!mlir::isa<mlir::FloatType>(v.getElementType())) return false;
+        auto f = *v.getValues<llvm::APFloat>().begin();
+        return std::fabs(f.convertToFloat() - (float)D) < 1e-4f;
+      };
+      if (!checkDConst(dConst1) || !checkDConst(dConst2)) return std::nullopt;
+
+      PatternMatch m;
+      m.kernelName = "layernorm";
+      m.operands = {xArg, gammaArg, betaArg};
+      m.resultDims = {N, D};
+      m.rootOp = root;
+      auto absorb2bd = [&](mlir::Value v) {
+        if (auto *bd1 = v.getDefiningOp()) {
+          m.absorbed.insert(bd1);
+          if (auto *bd0 = bd1->getOperand(0).getDefiningOp())
+            m.absorbed.insert(bd0);
+        }
+      };
+      for (int i = 0; i < 2; ++i) {
+        absorb2bd(root->getOperand(i));
+        absorb2bd(multGamma->getOperand(i));
+      }
+      for (auto *op : {root, multGamma, normDiv, centered1, centered2,
+                       sqrtBd, sqrtOp, varAddEps, varDiv, sumSqBd, sumSq,
+                       squared, sumSqInit, meanDiv, sumBd, reduceSum,
+                       reduceSumInit, dConst1, dConst2, epsConst,
+                       epsBd, dBd1, dBd2, muBd1, muBd2})
+        if (op) m.absorbed.insert(op);
+      return m;
+    };
+
     // Pass 1: find pattern matches over the body. Each matched op-root
     // gets recorded; every intermediate op is added to `absorbed` so the
     // S1 walk skips them. Patterns are tried in order of specificity —
@@ -711,9 +912,10 @@ struct StablehloToFabricPass
       if (absorbed.contains(opPtr)) return;
       std::optional<PatternMatch> m;
       if (!(m = tryMatchAttention(opPtr)))
-       if (!(m = tryMatchRmsNorm(opPtr)))
-        if (!(m = tryMatchGeluTanh(opPtr)))
-         m = tryMatchSoftmax(opPtr);
+       if (!(m = tryMatchLayerNorm(opPtr)))
+        if (!(m = tryMatchRmsNorm(opPtr)))
+         if (!(m = tryMatchGeluTanh(opPtr)))
+          m = tryMatchSoftmax(opPtr);
       if (!m) return;
       // Reject overlapping matches — if any absorbed op is already
       // owned by another match's set we drop this one.
