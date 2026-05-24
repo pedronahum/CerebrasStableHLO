@@ -4,8 +4,10 @@ llvm_update_compile_flags(cerebrasstablehlo-opt)
 target_link_libraries(cerebrasstablehlo-opt
   PRIVATE
   CerebrasStableHLOStablehloImport
+  CerebrasStableHLOStablehloImportTransforms
   CerebrasHLOFabric
   CerebrasHLOFabricTransforms
+  MLIRFuncDialect
   MLIRIR
   MLIRParser
   MLIRSupport

@@ -62,6 +62,9 @@ include_directories(${CMAKE_BINARY_DIR}/CerebrasHLO/include)
 
 # ---- Our own subdirectories ----------------------------------------------
 add_subdirectory(include/cerebrasstablehlo/Dialect/StablehloImport/IR)
+add_subdirectory(include/cerebrasstablehlo/Dialect/StablehloImport/Transforms)
 add_subdirectory(lib/Dialect/StablehloImport/IR)
+add_subdirectory(lib/Dialect/StablehloImport/Transforms)
 add_subdirectory(lib/PJRT)
 add_subdirectory(tools/cerebrasstablehlo-opt)
+add_subdirectory(test)

@@ -3,24 +3,29 @@
 // Mirrors CerebrasHLO/tools/cerebras-hlo-opt. Registers the Fabric dialect
 // (from CerebrasHLO) and our StablehloImport dialect, so .mlir files
 // containing stablehlo + fabric can be parsed, verified, transformed, and
-// round-tripped. The --stablehlo-to-fabric pass is registered here once
-// implemented (DESIGN.md §3, S2+).
+// round-tripped. Also registers our own --stablehlo-to-fabric pass plus
+// the existing Fabric pass pipeline (assign-layouts → placement → … →
+// allocate-colors) so a single tool can drive a module all the way from
+// parsed StableHLO to a placed-and-colored fabric.program.
 //
 //===----------------------------------------------------------------------===//
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 
 #include "cerebrashlo/Dialect/Fabric/IR/FabricDialect.h"
 #include "cerebrashlo/Dialect/Fabric/Transforms/Passes.h"
 #include "cerebrasstablehlo/Dialect/StablehloImport/IR/StablehloImport.h"
+#include "cerebrasstablehlo/Dialect/StablehloImport/Transforms/Passes.h"
 
 int main(int argc, char **argv) {
   mlir::DialectRegistry registry;
   registry.insert<cerebrashlo::fabric::FabricDialect>();
   registry.insert<cerebrasstablehlo::stablehloimport::StablehloImportDialect>();
+  registry.insert<mlir::func::FuncDialect>();
 
   cerebrashlo::fabric::registerFabricPasses();
-  // TODO(S2): register --stablehlo-to-fabric here.
+  cerebrasstablehlo::stablehloimport::registerStablehloImportPasses();
 
   return mlir::asMainReturnCode(mlir::MlirOptMain(
       argc, argv, "CerebrasStableHLO optimizer driver\n", registry));
