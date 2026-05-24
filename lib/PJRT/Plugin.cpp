@@ -345,6 +345,12 @@ enum class HostOp {
   Expm1,
   Log1p,
   Erf,
+  // Bitwise shifts on integer dtypes. Right-arithmetic preserves the sign
+  // bit; right-logical fills with zeros. All three are binary with both
+  // operands and the result sharing the same integer dtype.
+  ShiftLeft,
+  ShiftRightArithmetic,
+  ShiftRightLogical,
 };
 
 // Whether the operand+result dtype for this elementwise op kind is PRED
@@ -423,6 +429,13 @@ struct HostInstruction {
   std::vector<int64_t> collapsed_slice_dims;
   std::vector<int64_t> start_index_map;
   int64_t index_vector_dim = 0;
+  // Batched gather: operand dims at `operand_batching_dims[k]` are matched
+  // 1:1 with start_indices dims at `start_indices_batching_dims[k]`. The
+  // executor copies the batching position from start_indices into the
+  // operand index instead of reading it from the index vector. Empty in
+  // the non-batched case.
+  std::vector<int64_t> operand_batching_dims;
+  std::vector<int64_t> start_indices_batching_dims;
   // For HostOp::Sort{Asc,Desc}: which axis to sort along.
   int64_t sort_dimension = -1;
   // For HostOp::Scatter{Replace,Add}. Names mirror StableHLO.
@@ -464,6 +477,12 @@ struct HostInstruction {
   // inline storage and to keep HostInstruction copyable).
   std::shared_ptr<ProgramFragment> cond_program;
   std::shared_ptr<ProgramFragment> body_program;
+  // Implicit captures of the cond/body regions of While. Each entry is an
+  // outer SSA index; the executor pre-fills inner SSA slots
+  // 0..cond_captures.size()-1 (resp. body_captures.size()-1) with the
+  // outer values before binding state at the next N slots.
+  std::vector<int> while_cond_captures;
+  std::vector<int> while_body_captures;
   // For HostOp::ReduceVariadic: per-result dtype + dims (each output is the
   // input shape with reduce_dimensions removed). The body lives in
   // body_program; operand_ssa is [N inputs, N inits] (2N entries).
@@ -1422,6 +1441,16 @@ std::optional<OpRecognized> recognizeOp(llvm::StringRef name) {
   // both `stablehlo.erf` and the longer-form just in case.
   if (name == "stablehlo.erf")
     return OpRecognized{HostOp::Erf, OpShape::UnarySameType};
+  // Bitwise shifts (integer-only). Same BinarySameType shape; the
+  // validator (which already accepts integer dtypes for non-pred ops)
+  // takes care of operand/result agreement.
+  if (name == "stablehlo.shift_left")
+    return OpRecognized{HostOp::ShiftLeft, OpShape::BinarySameType};
+  if (name == "stablehlo.shift_right_arithmetic")
+    return OpRecognized{HostOp::ShiftRightArithmetic,
+                        OpShape::BinarySameType};
+  if (name == "stablehlo.shift_right_logical")
+    return OpRecognized{HostOp::ShiftRightLogical, OpShape::BinarySameType};
   // Ternary / compare
   if (name == "stablehlo.select")
     return OpRecognized{HostOp::Select, OpShape::TernarySelect};
@@ -1502,6 +1531,27 @@ std::vector<mlir::Value> collectRegionCaptures(mlir::Region &region) {
 //
 // `context` is used for error messages — it should be a bare function-name-
 // like string (e.g. "main while cond"); lowerOp adds the "@" prefix.
+// Inline a func.call into the current ProgramFragment by lowering the
+// callee body with the callee's block args bound to the call's operand
+// SSA indices, then publishing the callee's return values into the caller
+// map at the call's result Values. Returns "" on success. This is shared
+// between the top-level @main walker and lowerRegion so func.call works
+// inside while/case/reduce bodies too.
+std::string inlineFuncCall(mlir::func::CallOp call,
+                           llvm::DenseMap<mlir::Value, int> &localSsa,
+                           const std::string &fname,
+                           ProgramFragment &program);
+
+// Like lowerRegion but also accepts implicit captures: the region may
+// reference outer SSA values. Captures get pre-bound to inner SSA slots
+// 0..K-1, and `caps_outer` is populated with their outer SSA indices in
+// parallel. Block args land at slots K..K+N-1.
+std::string lowerRegionWithCaptures(mlir::Region &region,
+                                    const std::string &context,
+                                    const llvm::DenseMap<mlir::Value, int> &outer_ssa,
+                                    ProgramFragment &out,
+                                    std::vector<int> &caps_outer);
+
 std::string lowerRegion(mlir::Region &region,
                         const std::string &context,
                         ProgramFragment &out) {
@@ -1520,6 +1570,11 @@ std::string lowerRegion(mlir::Region &region,
       term = &op;
       break;
     }
+    if (auto call = mlir::dyn_cast<mlir::func::CallOp>(&op)) {
+      if (auto e = inlineFuncCall(call, ssa, context, out); !e.empty())
+        return e;
+      continue;
+    }
     std::string err = lowerOp(op, ssa, context, out);
     if (!err.empty()) return err;
   }
@@ -1531,6 +1586,118 @@ std::string lowerRegion(mlir::Region &region,
       return "@" + context + ": return operand is not a known SSA value at " +
              locString(term);
     out.output_ssa.push_back(it->second);
+  }
+  return "";
+}
+
+std::string lowerRegionWithCaptures(
+    mlir::Region &region, const std::string &context,
+    const llvm::DenseMap<mlir::Value, int> &outer_ssa,
+    ProgramFragment &out, std::vector<int> &caps_outer) {
+  if (region.getBlocks().size() != 1)
+    return "@" + context + ": region must be a single block";
+  mlir::Block &block = region.front();
+  // Collect implicit captures (values used inside but defined outside).
+  auto caps = collectRegionCaptures(region);
+  caps_outer.clear();
+  caps_outer.reserve(caps.size());
+  llvm::DenseMap<mlir::Value, int> ssa;
+  for (mlir::Value v : caps) {
+    auto it = outer_ssa.find(v);
+    if (it == outer_ssa.end())
+      return "@" + context + ": captured value not in outer SSA at " +
+             locString(region.getParentOp());
+    caps_outer.push_back(it->second);
+    ssa[v] = out.num_ssa++;
+  }
+  // Block args follow the captures in the inner SSA space.
+  for (mlir::BlockArgument arg : block.getArguments())
+    ssa[arg] = out.num_ssa++;
+  mlir::Operation *term = nullptr;
+  for (mlir::Operation &op : block.getOperations()) {
+    if (op.getName().getStringRef() == "stablehlo.return") {
+      term = &op;
+      break;
+    }
+    if (auto call = mlir::dyn_cast<mlir::func::CallOp>(&op)) {
+      if (auto e = inlineFuncCall(call, ssa, context, out); !e.empty())
+        return e;
+      continue;
+    }
+    if (auto e = lowerOp(op, ssa, context, out); !e.empty()) return e;
+  }
+  if (!term)
+    return "@" + context + ": region missing stablehlo.return terminator";
+  for (mlir::Value v : term->getOperands()) {
+    auto it = ssa.find(v);
+    if (it == ssa.end())
+      return "@" + context + ": return operand is not a known SSA value at " +
+             locString(term);
+    out.output_ssa.push_back(it->second);
+  }
+  return "";
+}
+
+std::string inlineFuncCall(mlir::func::CallOp call,
+                           llvm::DenseMap<mlir::Value, int> &localSsa,
+                           const std::string &fname,
+                           ProgramFragment &program) {
+  // Walk up to the enclosing module to look up the callee by symbol.
+  mlir::Operation *parent = call.getOperation();
+  while (parent && !mlir::isa<mlir::ModuleOp>(parent))
+    parent = parent->getParentOp();
+  if (!parent)
+    return "@" + fname + ": func.call has no enclosing module at " +
+           locString(call.getOperation());
+  auto module = mlir::cast<mlir::ModuleOp>(parent);
+  auto callee = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+  if (!callee)
+    return "@" + fname + ": func.call to unknown callee '@" +
+           call.getCallee().str() + "' at " + locString(call.getOperation());
+  if (callee.getBlocks().size() != 1)
+    return "@" + fname + ": callee '@" + callee.getName().str() +
+           "' must have exactly one block at " + locString(call.getOperation());
+  if (callee.getNumArguments() != call.getNumOperands())
+    return "@" + fname + ": func.call to '@" + callee.getName().str() +
+           "' operand count mismatch at " + locString(call.getOperation());
+  llvm::DenseMap<mlir::Value, int> calleeSsa;
+  for (mlir::BlockArgument carg : callee.getArguments()) {
+    mlir::Value v = call.getOperand(carg.getArgNumber());
+    auto it = localSsa.find(v);
+    if (it == localSsa.end())
+      return "@" + fname + ": func.call operand " +
+             std::to_string(carg.getArgNumber()) +
+             " is not a known SSA value at " + locString(call.getOperation());
+    calleeSsa[carg] = it->second;
+  }
+  mlir::Block &calleeBlk = callee.getBlocks().front();
+  // Process the callee body — inlining nested func.calls recursively.
+  mlir::Operation *term = nullptr;
+  for (mlir::Operation &cop : calleeBlk.getOperations()) {
+    if (mlir::isa<mlir::func::ReturnOp>(&cop)) { term = &cop; break; }
+    if (auto nested = mlir::dyn_cast<mlir::func::CallOp>(&cop)) {
+      if (auto e = inlineFuncCall(nested, calleeSsa,
+                                  callee.getName().str(), program);
+          !e.empty()) return e;
+      continue;
+    }
+    if (auto e = lowerOp(cop, calleeSsa, callee.getName().str(), program);
+        !e.empty()) return e;
+  }
+  if (!term)
+    return "@" + fname + ": callee '@" + callee.getName().str() +
+           "' must end in func.return at " + locString(call.getOperation());
+  auto cret = mlir::cast<mlir::func::ReturnOp>(term);
+  if (cret.getNumOperands() != call.getNumResults())
+    return "@" + fname + ": func.call result count mismatch with "
+           "callee return at " + locString(call.getOperation());
+  for (unsigned r = 0; r < call.getNumResults(); ++r) {
+    mlir::Value rv = cret.getOperand(r);
+    auto it = calleeSsa.find(rv);
+    if (it == calleeSsa.end())
+      return "@" + fname + ": callee return operand " + std::to_string(r) +
+             " is not a known SSA value at " + locString(call.getOperation());
+    localSsa[call.getResult(r)] = it->second;
   }
   return "";
 }
@@ -1559,7 +1726,8 @@ std::string lowerWhile(mlir::Operation &op,
              std::to_string(i) + "] type mismatch between operand and "
              "result at " + locString(&op);
   }
-  // For each state slot, only ranked f32 tensors are supported in v1.
+  // Each state slot must be a ranked tensor with a supported dtype. The
+  // executor reads/writes state via byte-copy so any element type works.
   for (unsigned i = 0; i < N; ++i) {
     std::vector<int64_t> dims;
     PJRT_Buffer_Type elem;
@@ -1567,9 +1735,10 @@ std::string lowerWhile(mlir::Operation &op,
     if (!extractTensor(op.getOperand(i).getType(), dims, elem, err))
       return "@" + funcName + ": 'stablehlo.while' state[" +
              std::to_string(i) + "]: " + err + " at " + locString(&op);
-    if (elem != PJRT_Buffer_Type_F32)
-      return "@" + funcName + ": 'stablehlo.while' v1 supports f32 state "
-             "only (slot " + std::to_string(i) + ") at " + locString(&op);
+    if (!isFloatLike(elem) && !isIntegerLike(elem) &&
+        elem != PJRT_Buffer_Type_PRED)
+      return "@" + funcName + ": 'stablehlo.while' state[" +
+             std::to_string(i) + "] has unsupported dtype at " + locString(&op);
   }
 
   HostInstruction ins;
@@ -1582,15 +1751,20 @@ std::string lowerWhile(mlir::Operation &op,
              "SSA value at " + locString(&op);
     ins.operand_ssa.push_back(it->second);
   }
-  // Lower cond + body regions. Each region's block args (the state) become
-  // SSA 0..N-1 in the region's own space.
+  // Lower cond + body regions. Each region's captures (outer values it
+  // references implicitly) get pre-bound to inner SSA 0..K-1, then block
+  // args (the state) land at K..K+N-1.
   ins.cond_program = std::make_shared<ProgramFragment>();
   ins.body_program = std::make_shared<ProgramFragment>();
   std::string ctx = funcName + " while cond";
-  if (auto e = lowerRegion(op.getRegion(0), ctx, *ins.cond_program); !e.empty())
+  if (auto e = lowerRegionWithCaptures(op.getRegion(0), ctx, ssa,
+                                       *ins.cond_program,
+                                       ins.while_cond_captures); !e.empty())
     return e;
   ctx = funcName + " while body";
-  if (auto e = lowerRegion(op.getRegion(1), ctx, *ins.body_program); !e.empty())
+  if (auto e = lowerRegionWithCaptures(op.getRegion(1), ctx, ssa,
+                                       *ins.body_program,
+                                       ins.while_body_captures); !e.empty())
     return e;
   // Validate cond returns 1 scalar PRED; body returns N values matching state.
   if (ins.cond_program->output_ssa.size() != 1)
@@ -2229,9 +2403,10 @@ std::string lowerOp(mlir::Operation &op,
     if (!extractTensor(op.getOperand(0).getType(), in_dims, in_elem, err))
       return "@" + funcName + ": 'stablehlo.reduce' input: " + err + " at " +
              locString(&op);
-    if (!isFloatLike(in_elem) || in_elem != result_elem)
+    if ((!isFloatLike(in_elem) && !isIntegerLike(in_elem) &&
+         in_elem != PJRT_Buffer_Type_PRED) || in_elem != result_elem)
       return "@" + funcName + ": 'stablehlo.reduce' input and result must "
-             "share a single float dtype (v1) at " + locString(&op);
+             "share a single numeric dtype at " + locString(&op);
     std::vector<int64_t> init_dims;
     PJRT_Buffer_Type init_elem;
     if (!extractTensor(op.getOperand(1).getType(), init_dims, init_elem, err))
@@ -2308,12 +2483,19 @@ std::string lowerOp(mlir::Operation &op,
       ins.kind = HostOp::ReduceMax;
     else if (innerName == "stablehlo.minimum")
       ins.kind = HostOp::ReduceMin;
+    else if (innerName == "stablehlo.and")
+      // Reduce-and over PRED: min(0/1, 0/1) gives the AND truth table.
+      // The runtime takes the same F32-mediated path as ReduceMin.
+      ins.kind = HostOp::ReduceMin;
+    else if (innerName == "stablehlo.or")
+      // Reduce-or over PRED: max(0/1, 0/1) gives the OR truth table.
+      ins.kind = HostOp::ReduceMax;
     else
       return "@" + funcName + ": 'stablehlo.reduce' body op '" +
-             innerName.str() + "' not supported in S1c (try add / multiply "
-             "/ maximum / minimum) at " + locString(&inner);
+             innerName.str() + "' not supported (try add / multiply "
+             "/ maximum / minimum / and / or) at " + locString(&inner);
     // Inner op must operate on the two block args (in either order, since
-    // all four supported ops are commutative) and produce a scalar f32.
+    // all five supported ops are commutative) and produce a scalar f32.
     if (inner.getNumOperands() != 2 || inner.getNumResults() != 1)
       return "@" + funcName + ": 'stablehlo.reduce' body inner op shape "
              "wrong at " + locString(&inner);
@@ -2745,11 +2927,16 @@ std::string lowerOp(mlir::Operation &op,
       mlir::Attribute a;
       if (dn_dict) a = dn_dict.get(attr);
       if (!a) a = op.getAttr(attr);
-      if (!a)
+      if (!a) {
+        // StableHLO omits empty fields from #stablehlo.gather<...>; if a
+        // dict exists at all, treat a missing field as empty. Match the
+        // same convention dot_general uses.
+        if (dn_dict) { out.clear(); return ""; }
         return "@" + funcName + ": 'stablehlo.gather' missing '" +
                std::string(attr) + "' (expected either a top-level "
                "array<i64: ...> or a field inside a dimension_numbers={...} "
                "dict) at " + locString(&op);
+      }
       if (auto da = mlir::dyn_cast<mlir::DenseI64ArrayAttr>(a)) {
         llvm::ArrayRef<int64_t> r = da.asArrayRef();
         out.assign(r.begin(), r.end());
@@ -2772,11 +2959,19 @@ std::string lowerOp(mlir::Operation &op,
              locString(&op);
     };
     std::vector<int64_t> offset_dims, collapsed, smap, slice_sz;
+    std::vector<int64_t> op_batch_dims, si_batch_dims;
     if (auto e = readDims("offset_dims", offset_dims); !e.empty()) return e;
     if (auto e = readDims("collapsed_slice_dims", collapsed); !e.empty())
       return e;
     if (auto e = readDims("start_index_map", smap); !e.empty()) return e;
     if (auto e = readDims("slice_sizes", slice_sz); !e.empty()) return e;
+    // Batching dims (StableHLO ≥ 1.0): may be absent in non-batched gathers.
+    (void)readDims("operand_batching_dims", op_batch_dims);
+    (void)readDims("start_indices_batching_dims", si_batch_dims);
+    if (op_batch_dims.size() != si_batch_dims.size())
+      return "@" + funcName + ": 'stablehlo.gather' operand_batching_dims "
+             "and start_indices_batching_dims must have the same length at " +
+             locString(&op);
     mlir::Attribute ivd_attr;
     if (dn_dict) ivd_attr = dn_dict.get("index_vector_dim");
     if (!ivd_attr) ivd_attr = op.getAttr("index_vector_dim");
@@ -2808,6 +3003,8 @@ std::string lowerOp(mlir::Operation &op,
 
     // Batch dims of start_indices = rank(start_indices) minus the
     // index_vector_dim slot. Result rank = #batch + #offset_dims.
+    // (Batching dims of start_indices count as part of #batch, since they
+    // remain in the result; they just also constrain operand indexing.)
     int64_t Rb = (index_vector_dim == Rsi) ? Rsi : Rsi - 1;
     int64_t Rofs = (int64_t)offset_dims.size();
     if (Rres != Rb + Rofs)
@@ -2842,15 +3039,35 @@ std::string lowerOp(mlir::Operation &op,
                locString(&op);
       isCollapsed[d] = true;
     }
-    // Check that the # of non-collapsed slice dims = # of offset_dims.
-    int64_t nNonCollapsed = 0;
+    // Batching dims occupy their own operand slots: not indexed via the
+    // start vector, not collapsed, not offset. Mark them so the offset-
+    // pairing loop below skips over them.
+    std::vector<bool> isOpBatch(Rop, false);
+    for (int64_t d : op_batch_dims) {
+      if (d < 0 || d >= Rop)
+        return "@" + funcName + ": 'stablehlo.gather' operand_batching_dim "
+               "out of range at " + locString(&op);
+      if (isOpBatch[d] || isCollapsed[d])
+        return "@" + funcName + ": 'stablehlo.gather' operand_batching_dim "
+               + std::to_string(d) + " conflicts with another role at " +
+               locString(&op);
+      if (slice_sz[d] != 1)
+        return "@" + funcName + ": 'stablehlo.gather' operand_batching_dim "
+               + std::to_string(d) + " must have slice_size == 1 at " +
+               locString(&op);
+      isOpBatch[d] = true;
+    }
+    // Check that the # of non-collapsed, non-batching slice dims = # of
+    // offset_dims (the batching dims are matched 1:1 with start_indices
+    // batching dims and surface as part of the batch result extents).
+    int64_t nNonCollapsedOffsets = 0;
     for (int64_t i = 0; i < Rop; ++i)
-      if (!isCollapsed[i]) ++nNonCollapsed;
-    if (nNonCollapsed != Rofs)
-      return "@" + funcName + ": 'stablehlo.gather' #non-collapsed slice "
-             "dims (" + std::to_string(nNonCollapsed) + ") must equal "
-             "len(offset_dims) (" + std::to_string(Rofs) + ") at " +
-             locString(&op);
+      if (!isCollapsed[i] && !isOpBatch[i]) ++nNonCollapsedOffsets;
+    if (nNonCollapsedOffsets != Rofs)
+      return "@" + funcName + ": 'stablehlo.gather' #non-collapsed "
+             "non-batching slice dims (" + std::to_string(nNonCollapsedOffsets) +
+             ") must equal len(offset_dims) (" + std::to_string(Rofs) +
+             ") at " + locString(&op);
     // Result extents along offset_dims must match the non-collapsed slice
     // sizes in operand-axis order. Sorting offset_dims to enumerate them in
     // result-axis order would be wrong — the spec pairs them by *position*.
@@ -2863,7 +3080,7 @@ std::string lowerOp(mlir::Operation &op,
                  "strictly ascending at " + locString(&op);
       size_t off_i = 0;
       for (int64_t i = 0; i < Rop; ++i) {
-        if (isCollapsed[i]) continue;
+        if (isCollapsed[i] || isOpBatch[i]) continue;
         if (result_dims[offset_dims[off_i]] != slice_sz[i])
           return "@" + funcName + ": 'stablehlo.gather' result extent at "
                  "offset_dim doesn't match non-collapsed slice size at " +
@@ -2893,6 +3110,8 @@ std::string lowerOp(mlir::Operation &op,
     ins.start_index_map = smap;
     ins.slice_sizes = slice_sz;
     ins.index_vector_dim = index_vector_dim;
+    ins.operand_batching_dims = std::move(op_batch_dims);
+    ins.start_indices_batching_dims = std::move(si_batch_dims);
     break;
   }
   case OpShape::Sort: {
@@ -2997,23 +3216,60 @@ std::string lowerOp(mlir::Operation &op,
       return "@" + funcName + ": 'stablehlo.scatter' result shape must equal "
              "input shape at " + locString(&op);
 
+    // JAX serializes scatter's dimension_numbers as a single
+    // #stablehlo.scatter<...> struct attribute; bytecode_to_text.py
+    // rewrites it to a top-level DictionaryAttr. Our own host tests pass
+    // each sub-field as a separate DenseI64ArrayAttr. Support both.
+    auto scn_dict =
+        op.getAttrOfType<mlir::DictionaryAttr>("scatter_dimension_numbers");
     auto readDims = [&](const char *a, std::vector<int64_t> &out) -> std::string {
-      auto at = op.getAttrOfType<mlir::DenseI64ArrayAttr>(a);
-      if (!at)
-        return "@" + funcName + ": 'stablehlo.scatter' missing "
-               "DenseI64ArrayAttr '" + std::string(a) + "' (v1 expects "
-               "the scatter_dimension_numbers sub-fields as separate "
-               "array<i64: ...> attributes) at " + locString(&op);
-      llvm::ArrayRef<int64_t> r = at.asArrayRef();
-      out.assign(r.begin(), r.end());
-      return "";
+      mlir::Attribute attr;
+      if (scn_dict) attr = scn_dict.get(a);
+      if (!attr) attr = op.getAttr(a);
+      if (!attr) {
+        if (scn_dict) { out.clear(); return ""; }
+        return "@" + funcName + ": 'stablehlo.scatter' missing '" +
+               std::string(a) + "' (expected either a top-level "
+               "array<i64: ...> or a field inside a "
+               "scatter_dimension_numbers={...} dict) at " + locString(&op);
+      }
+      if (auto da = mlir::dyn_cast<mlir::DenseI64ArrayAttr>(attr)) {
+        llvm::ArrayRef<int64_t> r = da.asArrayRef();
+        out.assign(r.begin(), r.end());
+        return "";
+      }
+      if (auto arr = mlir::dyn_cast<mlir::ArrayAttr>(attr)) {
+        out.clear();
+        for (mlir::Attribute e : arr) {
+          auto ia = mlir::dyn_cast<mlir::IntegerAttr>(e);
+          if (!ia)
+            return "@" + funcName + ": 'stablehlo.scatter' field '" +
+                   std::string(a) + "' has non-integer element at " +
+                   locString(&op);
+          out.push_back(ia.getInt());
+        }
+        return "";
+      }
+      return "@" + funcName + ": 'stablehlo.scatter' field '" +
+             std::string(a) + "' has unsupported attribute kind at " +
+             locString(&op);
     };
     std::vector<int64_t> uwd, iwd, sdtod;
     if (auto e = readDims("update_window_dims", uwd); !e.empty()) return e;
     if (auto e = readDims("inserted_window_dims", iwd); !e.empty()) return e;
     if (auto e = readDims("scatter_dims_to_operand_dims", sdtod); !e.empty())
       return e;
-    auto ivdAttr = op.getAttrOfType<mlir::IntegerAttr>("index_vector_dim");
+    std::vector<int64_t> input_batching_dims, sci_batching_dims;
+    (void)readDims("input_batching_dims", input_batching_dims);
+    (void)readDims("scatter_indices_batching_dims", sci_batching_dims);
+    if (input_batching_dims.size() != sci_batching_dims.size())
+      return "@" + funcName + ": 'stablehlo.scatter' input_batching_dims "
+             "and scatter_indices_batching_dims must have the same length "
+             "at " + locString(&op);
+    mlir::Attribute ivd_attr;
+    if (scn_dict) ivd_attr = scn_dict.get("index_vector_dim");
+    if (!ivd_attr) ivd_attr = op.getAttr("index_vector_dim");
+    auto ivdAttr = mlir::dyn_cast_or_null<mlir::IntegerAttr>(ivd_attr);
     if (!ivdAttr)
       return "@" + funcName + ": 'stablehlo.scatter' missing "
              "'index_vector_dim' i64 attribute at " + locString(&op);
@@ -3503,9 +3759,14 @@ std::string lowerOp(mlir::Operation &op,
              std::to_string(expected) + " operands, got " +
              std::to_string(op.getNumOperands()) + " at " + locString(&op);
     bool need_pred = kindExpectsPredOperand(recognized->kind);
-    if (need_pred && result_elem != PJRT_Buffer_Type_PRED)
+    // stablehlo.{and,or,xor,not} are logical-on-PRED *or* bitwise-on-integer.
+    // The single op-name is reused for both. Accept either: PRED → logical,
+    // integer → bitwise. The executor branches on element_type at runtime.
+    if (need_pred && result_elem != PJRT_Buffer_Type_PRED &&
+        !isIntegerLike(result_elem))
       return "@" + funcName + ": '" + op_name.str() +
-             "' result dtype must be PRED at " + locString(&op);
+             "' result dtype must be PRED or an integer type at " +
+             locString(&op);
     if (!need_pred && !isFloatLike(result_elem) &&
         !isIntegerLike(result_elem))
       return "@" + funcName + ": '" + op_name.str() +
@@ -3613,11 +3874,12 @@ std::string lowerOp(mlir::Operation &op,
   }
 
   // Record operand SSA indices.
-  for (mlir::Value operand : op.getOperands()) {
+  for (auto [idx, operand] : llvm::enumerate(op.getOperands())) {
     auto it = ssa.find(operand);
     if (it == ssa.end())
       return "@" + funcName + ": '" + op_name.str() +
-             "' operand is not a known SSA value (forward references not "
+             "' operand #" + std::to_string(idx) +
+             " is not a known SSA value (forward references not "
              "supported) at " + locString(&op);
     ins.operand_ssa.push_back(it->second);
   }
@@ -3665,65 +3927,15 @@ std::string analyzeModule(mlir::ModuleOp module, CompileResult &result) {
   // fresh map binding the callee's block args to the caller's operand SSA
   // indices, walk the callee body, and on return write each callee return
   // value's SSA index back into the parent map at the call's result Value.
-  std::function<std::string(mlir::Block &, llvm::DenseMap<mlir::Value, int> &,
-                            const std::string &)>
-      walkBlock;
-  walkBlock = [&](mlir::Block &blk,
-                  llvm::DenseMap<mlir::Value, int> &localSsa,
-                  const std::string &fname) -> std::string {
-    for (mlir::Operation &op : blk.without_terminator()) {
-      if (auto call = mlir::dyn_cast<mlir::func::CallOp>(&op)) {
-        auto callee = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
-        if (!callee)
-          return "@" + fname + ": func.call to unknown callee '@" +
-                 call.getCallee().str() + "' at " + locString(&op);
-        if (callee.getBlocks().size() != 1)
-          return "@" + fname + ": callee '@" + callee.getName().str() +
-                 "' must have exactly one block at " + locString(&op);
-        if (callee.getNumArguments() != call.getNumOperands())
-          return "@" + fname + ": func.call to '@" +
-                 callee.getName().str() + "' operand count mismatch at " +
-                 locString(&op);
-        llvm::DenseMap<mlir::Value, int> calleeSsa;
-        for (mlir::BlockArgument carg : callee.getArguments()) {
-          mlir::Value v = call.getOperand(carg.getArgNumber());
-          auto it = localSsa.find(v);
-          if (it == localSsa.end())
-            return "@" + fname + ": func.call operand " +
-                   std::to_string(carg.getArgNumber()) +
-                   " is not a known SSA value at " + locString(&op);
-          calleeSsa[carg] = it->second;
-        }
-        mlir::Block &calleeBlk = callee.getBlocks().front();
-        if (auto err = walkBlock(calleeBlk, calleeSsa,
-                                 callee.getName().str()); !err.empty())
-          return err;
-        auto cret = mlir::dyn_cast<mlir::func::ReturnOp>(
-            calleeBlk.getTerminator());
-        if (!cret)
-          return "@" + fname + ": callee '@" + callee.getName().str() +
-                 "' must end in func.return at " + locString(&op);
-        if (cret.getNumOperands() != call.getNumResults())
-          return "@" + fname + ": func.call result count mismatch with "
-                 "callee return at " + locString(&op);
-        for (unsigned r = 0; r < call.getNumResults(); ++r) {
-          mlir::Value rv = cret.getOperand(r);
-          auto it = calleeSsa.find(rv);
-          if (it == calleeSsa.end())
-            return "@" + fname + ": callee return operand " +
-                   std::to_string(r) +
-                   " is not a known SSA value at " + locString(&op);
-          localSsa[call.getResult(r)] = it->second;
-        }
-        continue;
-      }
-      std::string err = lowerOp(op, localSsa, fname, result.program);
-      if (!err.empty()) return err;
+  for (mlir::Operation &op : body.without_terminator()) {
+    if (auto call = mlir::dyn_cast<mlir::func::CallOp>(&op)) {
+      if (auto e = inlineFuncCall(call, ssa, funcName, result.program);
+          !e.empty()) return e;
+      continue;
     }
-    return "";
-  };
-
-  if (auto err = walkBlock(body, ssa, funcName); !err.empty()) return err;
+    std::string err = lowerOp(op, ssa, funcName, result.program);
+    if (!err.empty()) return err;
+  }
 
   mlir::Operation *term = body.getTerminator();
   auto ret = mlir::dyn_cast<mlir::func::ReturnOp>(term);
@@ -4233,19 +4445,44 @@ void execUnaryFloat(const BufferImpl &a, BufferImpl &out, HostOp kind) {
 void execBinaryPred(const BufferImpl &a, const BufferImpl &b, BufferImpl &out,
                     HostOp kind) {
   size_t n = elementCount(out.dims);
-  out.data.assign(n, 0);
+  size_t bpe = elementBytes(out.element_type);
+  out.data.assign(n * bpe, 0);
   const uint8_t *pa = a.data.data();
   const uint8_t *pb = b.data.data();
   uint8_t *po = out.data.data();
+  // Per StableHLO, stablehlo.{and,or,xor} on PRED is logical and on
+  // integers is bitwise. Logical: store the per-element {0,1} byte.
+  // Bitwise: per-element bitwise op over the raw bytes (the dtype width
+  // determines stride; the operation is byte-wise either way because
+  // logical AND/OR of bytes commutes with the bit-wise reduction across
+  // 1-byte words).
+  if (out.element_type == PJRT_Buffer_Type_PRED) {
+    switch (kind) {
+    case HostOp::And:
+      for (size_t i = 0; i < n; ++i) po[i] = (pa[i] && pb[i]) ? 1 : 0;
+      break;
+    case HostOp::Or:
+      for (size_t i = 0; i < n; ++i) po[i] = (pa[i] || pb[i]) ? 1 : 0;
+      break;
+    case HostOp::Xor:
+      for (size_t i = 0; i < n; ++i) po[i] = ((!!pa[i]) ^ (!!pb[i])) ? 1 : 0;
+      break;
+    default:
+      break;  // unreachable
+    }
+    return;
+  }
+  // Integer: per-element bitwise op over the whole element width.
+  size_t total = n * bpe;
   switch (kind) {
   case HostOp::And:
-    for (size_t i = 0; i < n; ++i) po[i] = (pa[i] && pb[i]) ? 1 : 0;
+    for (size_t i = 0; i < total; ++i) po[i] = pa[i] & pb[i];
     break;
   case HostOp::Or:
-    for (size_t i = 0; i < n; ++i) po[i] = (pa[i] || pb[i]) ? 1 : 0;
+    for (size_t i = 0; i < total; ++i) po[i] = pa[i] | pb[i];
     break;
   case HostOp::Xor:
-    for (size_t i = 0; i < n; ++i) po[i] = ((!!pa[i]) ^ (!!pb[i])) ? 1 : 0;
+    for (size_t i = 0; i < total; ++i) po[i] = pa[i] ^ pb[i];
     break;
   default:
     break;  // unreachable
@@ -4253,11 +4490,18 @@ void execBinaryPred(const BufferImpl &a, const BufferImpl &b, BufferImpl &out,
 }
 
 void execNotPred(const BufferImpl &a, BufferImpl &out) {
-  size_t n = elementCount(out.dims);
-  out.data.assign(n, 0);
+  size_t n = elementCount(a.dims);
+  size_t bpe = elementBytes(out.element_type);
+  out.data.assign(n * bpe, 0);
   const uint8_t *pa = a.data.data();
   uint8_t *po = out.data.data();
-  for (size_t i = 0; i < n; ++i) po[i] = pa[i] ? 0 : 1;
+  if (out.element_type == PJRT_Buffer_Type_PRED) {
+    for (size_t i = 0; i < n; ++i) po[i] = pa[i] ? 0 : 1;
+    return;
+  }
+  // Bitwise NOT over raw bytes.
+  size_t total = n * bpe;
+  for (size_t i = 0; i < total; ++i) po[i] = (uint8_t)~pa[i];
 }
 
 void execUnaryF32(const BufferImpl &a, BufferImpl &out, HostOp kind) {
@@ -4765,7 +5009,9 @@ void execGatherF32(const BufferImpl &operand, const BufferImpl &start_indices,
                    const std::vector<int64_t> &collapsed_slice_dims,
                    const std::vector<int64_t> &start_index_map,
                    const std::vector<int64_t> &slice_sizes,
-                   int64_t index_vector_dim) {
+                   int64_t index_vector_dim,
+                   const std::vector<int64_t> &operand_batching_dims,
+                   const std::vector<int64_t> &start_indices_batching_dims) {
   const auto &op_dims = operand.dims;
   const auto &si_dims = start_indices.dims;
   const auto &out_dims = out.dims;
@@ -4840,10 +5086,20 @@ void execGatherF32(const BufferImpl &operand, const BufferImpl &start_indices,
       if (v > max_start) v = max_start;
       op_idx[d] = v;
     }
+    // Batching dims: pull the operand index straight from the matched
+    // start_indices batching position. Track them so the offset-pairing
+    // loop below skips over batched operand slots.
+    std::vector<bool> isOpBatch(Rop, false);
+    for (size_t k = 0; k < operand_batching_dims.size(); ++k) {
+      int64_t d_op = operand_batching_dims[k];
+      int64_t d_si = start_indices_batching_dims[k];
+      op_idx[d_op] = si_idx[d_si];
+      isOpBatch[d_op] = true;
+    }
     {
       size_t off_i = 0;
       for (int64_t i = 0; i < Rop; ++i) {
-        if (isIndexed[i]) continue;
+        if (isIndexed[i] || isOpBatch[i]) continue;
         if (isCollapsed[i]) {
           op_idx[i] = 0;
         } else {
@@ -5388,30 +5644,45 @@ void runProgram(const ProgramFragment &program,
       int iters = 0;
       for (;; ++iters) {
         if (iters > kMaxIters) break;
-        // cond region: SSA 0..N-1 = state, then ops, then output_ssa[0] is
-        // the PRED scalar.
+        // cond region: implicit captures fill slots 0..K_c-1, state fills
+        // K_c..K_c+N-1, then ops; output_ssa[0] is the PRED scalar.
+        size_t Kc = ins.while_cond_captures.size();
         std::vector<const BufferImpl *> cv(ins.cond_program->num_ssa, nullptr);
         std::vector<std::unique_ptr<BufferImpl>> co(ins.cond_program->num_ssa);
-        for (size_t i = 0; i < N; ++i) cv[i] = state_view[i];
+        for (size_t k = 0; k < Kc; ++k)
+          cv[k] = ssa_view[ins.while_cond_captures[k]];
+        for (size_t i = 0; i < N; ++i) cv[Kc + i] = state_view[i];
         runProgram(*ins.cond_program, cv, co, device_handle, memory_handle);
         const BufferImpl &pred = *cv[ins.cond_program->output_ssa[0]];
         // PRED = 1 byte; nonzero = true.
         if (pred.data.empty() || pred.data[0] == 0) break;
-        // body region: same state-as-block-args setup; output_ssa is the new
-        // state of arity N.
+        // body region: captures + state laid out the same way.
+        size_t Kb = ins.while_body_captures.size();
         std::vector<const BufferImpl *> bv(ins.body_program->num_ssa, nullptr);
         std::vector<std::unique_ptr<BufferImpl>> bo(ins.body_program->num_ssa);
-        for (size_t i = 0; i < N; ++i) bv[i] = state_view[i];
+        for (size_t k = 0; k < Kb; ++k)
+          bv[k] = ssa_view[ins.while_body_captures[k]];
+        for (size_t i = 0; i < N; ++i) bv[Kb + i] = state_view[i];
         runProgram(*ins.body_program, bv, bo, device_handle, memory_handle);
+        // Copy the body's outputs into fresh BufferImpls FIRST (without
+        // destroying the previous state slots), then swap them in. Doing
+        // the assignment in place — `state[i] = make_unique<...>` followed
+        // by reads from `bv[sid]` — would destroy the old state[i] while
+        // `bv[sid]` still points to it (the body's identity-passthrough
+        // case binds bv[i+Kb] = state_view[i] to one of the outputs).
+        std::vector<std::unique_ptr<BufferImpl>> new_state(N);
         for (size_t i = 0; i < N; ++i) {
           int sid = ins.body_program->output_ssa[i];
           const BufferImpl &nb = *bv[sid];
-          state[i] = std::make_unique<BufferImpl>();
-          state[i]->dims = nb.dims;
-          state[i]->element_type = nb.element_type;
-          state[i]->data = nb.data;
-          state[i]->device = device_handle;
-          state[i]->memory = memory_handle;
+          new_state[i] = std::make_unique<BufferImpl>();
+          new_state[i]->dims = nb.dims;
+          new_state[i]->element_type = nb.element_type;
+          new_state[i]->data = nb.data;
+          new_state[i]->device = device_handle;
+          new_state[i]->memory = memory_handle;
+        }
+        for (size_t i = 0; i < N; ++i) {
+          state[i] = std::move(new_state[i]);
           state_view[i] = state[i].get();
         }
       }
@@ -5663,7 +5934,9 @@ void runProgram(const ProgramFragment &program,
                     *ssa_view[ins.operand_ssa[1]], *result,
                     ins.offset_dims, ins.collapsed_slice_dims,
                     ins.start_index_map, ins.slice_sizes,
-                    ins.index_vector_dim);
+                    ins.index_vector_dim,
+                    ins.operand_batching_dims,
+                    ins.start_indices_batching_dims);
       break;
     case HostOp::SortAsc:
     case HostOp::SortDesc: {
@@ -5783,6 +6056,66 @@ void runProgram(const ProgramFragment &program,
         execBinaryFloat(*ssa_view[ins.operand_ssa[0]],
                         *ssa_view[ins.operand_ssa[1]], *result, ins.kind);
       break;
+    case HostOp::ShiftLeft:
+    case HostOp::ShiftRightArithmetic:
+    case HostOp::ShiftRightLogical: {
+      const BufferImpl &a = *ssa_view[ins.operand_ssa[0]];
+      const BufferImpl &b = *ssa_view[ins.operand_ssa[1]];
+      size_t n = elementCount(result->dims);
+      size_t bpe = elementBytes(result->element_type);
+      result->data.assign(n * bpe, 0);
+      PJRT_Buffer_Type t = result->element_type;
+      bool is_signed = (t == PJRT_Buffer_Type_S8 || t == PJRT_Buffer_Type_S16 ||
+                        t == PJRT_Buffer_Type_S32 || t == PJRT_Buffer_Type_S64);
+      auto loadInt = [&](const uint8_t *p, size_t i) -> uint64_t {
+        switch (bpe) {
+          case 1: return p[i];
+          case 2: return reinterpret_cast<const uint16_t *>(p)[i];
+          case 4: return reinterpret_cast<const uint32_t *>(p)[i];
+          default: return reinterpret_cast<const uint64_t *>(p)[i];
+        }
+      };
+      auto storeInt = [&](uint8_t *p, size_t i, uint64_t v) {
+        switch (bpe) {
+          case 1: p[i] = (uint8_t)v; return;
+          case 2: reinterpret_cast<uint16_t *>(p)[i] = (uint16_t)v; return;
+          case 4: reinterpret_cast<uint32_t *>(p)[i] = (uint32_t)v; return;
+          default: reinterpret_cast<uint64_t *>(p)[i] = v; return;
+        }
+      };
+      int width = (int)(bpe * 8);
+      uint64_t mask = (width == 64) ? ~0ULL : ((1ULL << width) - 1);
+      for (size_t i = 0; i < n; ++i) {
+        uint64_t lhs = loadInt(a.data.data(), i);
+        uint64_t rhs = loadInt(b.data.data(), i) & 63;
+        uint64_t out;
+        if (ins.kind == HostOp::ShiftLeft) {
+          out = (rhs >= (uint64_t)width) ? 0 : (lhs << rhs);
+        } else if (ins.kind == HostOp::ShiftRightLogical) {
+          // Zero-extend to width before shifting.
+          lhs &= mask;
+          out = (rhs >= (uint64_t)width) ? 0 : (lhs >> rhs);
+        } else {
+          // Arithmetic: sign-extend to int64 first, then >> (implementation-
+          // defined on signed in C, but on common platforms is arithmetic).
+          int64_t s;
+          if (is_signed) {
+            // Sign-extend from `width` bits.
+            uint64_t sign_bit = 1ULL << (width - 1);
+            s = (int64_t)((lhs ^ sign_bit) - sign_bit);
+          } else {
+            s = (int64_t)(lhs & mask);
+          }
+          if (rhs >= (uint64_t)width)
+            s = (s < 0) ? -1 : 0;
+          else
+            s >>= rhs;
+          out = (uint64_t)s;
+        }
+        storeInt(result->data.data(), i, out & mask);
+      }
+      break;
+    }
     case HostOp::Negate:
     case HostOp::Abs:
     case HostOp::Exponential:

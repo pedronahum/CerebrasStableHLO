@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Wide-coverage JAX integration test for CerebrasStableHLO.
+
+Each `check(...)` exercises a JAX idiom that lowers through StableHLO
+and compares against a numpy reference. The first failure aborts the
+process so the missing op is easy to identify. Add cases here as new
+gaps are discovered.
+"""
+from __future__ import annotations
+
+import math
+import sys
+
+import numpy as np
+
+import jax
+import jax.numpy as jnp
+
+
+_FAILED: list[str] = []
+
+
+def check(name: str, got, want, atol: float = 1e-4, rtol: float = 1e-4) -> None:
+    g = np.asarray(got)
+    w = np.asarray(want)
+    if g.shape != w.shape:
+        print(f"  BAD {name}: shape {g.shape} vs {w.shape}")
+        _FAILED.append(name)
+        return
+    if g.dtype.kind != w.dtype.kind:
+        # Allow int/uint mixups but not int vs float.
+        if not (g.dtype.kind in "iu" and w.dtype.kind in "iu"):
+            print(f"  BAD {name}: dtype {g.dtype} vs {w.dtype}")
+            _FAILED.append(name)
+            return
+    if not np.allclose(g, w, atol=atol, rtol=rtol, equal_nan=True):
+        diff = np.abs(g.astype(np.float64) - w.astype(np.float64)).max()
+        print(f"  BAD {name}: max|diff|={diff}")
+        _FAILED.append(name)
+        return
+    print(f"  OK  {name}")
+
+
+def main() -> int:
+    devs = jax.devices()
+    print(f"devices: {devs}")
+    if not devs or devs[0].platform != "cerebrasstablehlo":
+        print(f"  BAD: expected cerebrasstablehlo, got {devs}")
+        return 1
+    rng = np.random.default_rng(0)
+    x_np = rng.standard_normal((4, 5)).astype(np.float32)
+    x = jnp.array(x_np)
+    y_np = rng.standard_normal((4, 5)).astype(np.float32)
+    y = jnp.array(y_np)
+
+    # --- broadcasting in arithmetic ---
+    a = jnp.arange(4, dtype=jnp.float32).reshape(4, 1)
+    b = jnp.arange(5, dtype=jnp.float32).reshape(1, 5)
+    check("broadcast_add", a + b,
+          (np.arange(4).reshape(4,1) + np.arange(5).reshape(1,5)).astype(np.float32))
+    check("broadcast_mul", x * jnp.float32(2.5), x_np * 2.5)
+
+    # --- shape ops ---
+    check("expand_dims",  jnp.expand_dims(x, 0),  x_np[None, ...])
+    check("squeeze",      jnp.squeeze(jnp.expand_dims(x, 0), 0), x_np)
+    check("ravel",        jnp.ravel(x),           x_np.ravel())
+    check("stack",        jnp.stack([x, y], axis=0), np.stack([x_np, y_np]))
+    check("concat0",      jnp.concatenate([x, y], axis=0), np.concatenate([x_np, y_np], 0))
+    check("concat1",      jnp.concatenate([x, y], axis=1), np.concatenate([x_np, y_np], 1))
+    check("tile",         jnp.tile(x, (1, 2)),    np.tile(x_np, (1, 2)))
+    check("repeat",       jnp.repeat(x, 2, axis=0), np.repeat(x_np, 2, axis=0))
+    check("split0",       jnp.split(x, 2, axis=0)[0], np.split(x_np, 2, axis=0)[0])
+    check("flip0",        jnp.flip(x, axis=0),    np.flip(x_np, 0))
+
+    # --- indexing ---
+    check("slice_basic",  x[1:3, :], x_np[1:3, :])
+    check("slice_stride", x[::2, ::2], x_np[::2, ::2])
+    idx = jnp.array([0, 2, 3], dtype=jnp.int32)
+    check("take_axis0",   x[idx],     x_np[np.array([0, 2, 3])])
+    check("take_axis1",   jnp.take(x, jnp.array([1,4]), axis=1),
+                          x_np[:, [1, 4]])
+    along = jnp.array([[0,1,2,3,4],
+                       [4,3,2,1,0],
+                       [1,1,2,2,3],
+                       [0,4,0,4,0]], dtype=jnp.int32)
+    check("take_along_axis1", jnp.take_along_axis(x, along, axis=1),
+                              np.take_along_axis(x_np, np.array(along), axis=1))
+
+    # --- scatter via .at[].set / .add ---
+    z = jnp.zeros((4, 5), dtype=jnp.float32)
+    z2 = z.at[jnp.array([0, 2])].set(jnp.array([[1.,1,1,1,1],[2,2,2,2,2]],
+                                                dtype=jnp.float32))
+    want_z2 = np.zeros((4,5), np.float32)
+    want_z2[0] = 1; want_z2[2] = 2
+    check("at_set", z2, want_z2)
+    z3 = jnp.zeros((4, 5), dtype=jnp.float32).at[jnp.array([0,0,1])].add(
+        jnp.ones((3, 5), dtype=jnp.float32))
+    want_z3 = np.zeros((4,5), np.float32); want_z3[0] = 2; want_z3[1] = 1
+    check("at_add_accum", z3, want_z3)
+
+    # --- reductions ---
+    check("sum_axis", jnp.sum(x, axis=0), x_np.sum(0))
+    check("mean_axis", jnp.mean(x, axis=1), x_np.mean(1))
+    check("max_axis", jnp.max(x, axis=1), x_np.max(1))
+    check("prod_all", jnp.prod(jnp.array([1.,2.,3.,4.])), np.float32(24.))
+    check("all_axis", jnp.all(jnp.array([[True,False],[True,True]]), axis=0),
+                      np.array([True, False]))
+    check("any_axis", jnp.any(jnp.array([[True,False],[False,False]]), axis=0),
+                      np.array([True, False]))
+
+    # --- one_hot, log_softmax, softmax (jax.nn) ---
+    check("one_hot", jax.nn.one_hot(jnp.array([0,2,1,3]), 4),
+                     np.eye(4)[np.array([0,2,1,3])].astype(np.float32))
+    check("log_softmax", jax.nn.log_softmax(x, axis=-1),
+                         x_np - np.log(np.exp(x_np - x_np.max(-1, keepdims=True)).sum(-1, keepdims=True)) - x_np.max(-1, keepdims=True))
+    check("softmax", jax.nn.softmax(x, axis=-1),
+                     np.exp(x_np - x_np.max(-1, keepdims=True)) /
+                         np.exp(x_np - x_np.max(-1, keepdims=True)).sum(-1, keepdims=True))
+
+    # --- linear algebra extras ---
+    check("einsum_ij_jk", jnp.einsum('ij,jk->ik', x, jnp.ones((5,2), dtype=jnp.float32)),
+                          np.einsum('ij,jk->ik', x_np, np.ones((5,2), np.float32)))
+    A = rng.standard_normal((2,3,4)).astype(np.float32)
+    B = rng.standard_normal((2,4,5)).astype(np.float32)
+    check("einsum_batched",
+        jnp.einsum('bij,bjk->bik', jnp.array(A), jnp.array(B)),
+        np.einsum('bij,bjk->bik', A, B))
+    check("linalg_norm_l2", jnp.linalg.norm(x), np.linalg.norm(x_np))
+    check("linalg_norm_axis", jnp.linalg.norm(x, axis=1),
+                              np.linalg.norm(x_np, axis=1))
+
+    # --- where / clip ---
+    check("where", jnp.where(x > 0, x, -x), np.abs(x_np))
+    check("clip", jnp.clip(x, -0.5, 0.5), np.clip(x_np, -0.5, 0.5))
+
+    # --- bitwise / integer ---
+    ii = jnp.array([0b1010, 0b1100, 0b0110], dtype=jnp.int32)
+    check("bitwise_and", ii & jnp.int32(0b1100),
+                         np.array([0b1010, 0b1100, 0b0110], np.int32) & 0b1100)
+    check("bitwise_shl", ii << jnp.int32(1),
+                         np.array([0b1010, 0b1100, 0b0110], np.int32) << 1)
+
+    # --- triangular helpers ---
+    check("triu", jnp.triu(jnp.ones((4,4), dtype=jnp.float32)),
+                  np.triu(np.ones((4,4), np.float32)))
+    check("tril", jnp.tril(jnp.ones((4,4), dtype=jnp.float32)),
+                  np.tril(np.ones((4,4), np.float32)))
+
+    # --- jax.lax.scan via while ---
+    def scan_body(carry, x):
+        return carry + x, carry
+    final, ys = jax.lax.scan(scan_body, jnp.float32(0.),
+                              jnp.arange(5, dtype=jnp.float32))
+    check("scan_final", final, np.float32(0+1+2+3+4))
+    check("scan_ys", ys, np.array([0., 0., 1., 3., 6.], np.float32))
+
+    print()
+    if _FAILED:
+        print(f"FAILED ({len(_FAILED)}): {_FAILED}")
+        return 1
+    print("ALL OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
