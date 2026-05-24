@@ -431,9 +431,17 @@ struct HostInstruction {
   std::vector<int64_t> scatter_dims_to_operand_dims;
   int64_t scatter_index_vector_dim = 0;
   // For HostOp::ReduceWindow*: per-axis window shape and stride. v1
-  // requires same rank as input; no padding, no dilation.
+  // requires same rank as input and no dilation. Padding is supported as
+  // pairs of (low, high) per axis; padded positions contribute the init
+  // value (read from the dedicated init buffer below).
   std::vector<int64_t> window_dimensions;
   std::vector<int64_t> window_strides;
+  std::vector<int64_t> window_padding_low;
+  std::vector<int64_t> window_padding_high;
+  // Init scalar bytes for reduce_window (e.g. 0 for sum, -inf for max).
+  // Stored inline so the executor can read it without keeping the source
+  // operand alive across instructions.
+  std::vector<uint8_t> window_init_data;
   // For HostOp::Convolution. Layout info — physical axis indices in the
   // input/kernel/output. spatial_dims are in canonical order; window_strides
   // is per-spatial-dim.
@@ -3148,27 +3156,54 @@ std::string lowerOp(mlir::Operation &op,
     };
     if (auto e = rejectIfNonDefault("base_dilations", 1); !e.empty()) return e;
     if (auto e = rejectIfNonDefault("window_dilations", 1); !e.empty()) return e;
-    // Padding: reject if present and any value is nonzero. (DenseI64ArrayAttr
-    // for padding is flattened: 2 entries per dim, low/high.)
-    if (auto p = op.getAttrOfType<mlir::DenseI64ArrayAttr>("padding")) {
-      for (int64_t v : p.asArrayRef())
-        if (v != 0)
-          return "@" + funcName + ": 'stablehlo.reduce_window' padding != 0 "
-                 "not supported in v1 at " + locString(&op);
+    // Padding can arrive as either a flat DenseI64ArrayAttr of length 2R
+    // (low0, high0, low1, high1, ...) or as a DenseIntElementsAttr of shape
+    // <R x 2>. JAX emits the latter; our own tests use the former.
+    std::vector<int64_t> pad_low(R, 0), pad_high(R, 0);
+    if (auto pflat = op.getAttrOfType<mlir::DenseI64ArrayAttr>("padding")) {
+      llvm::ArrayRef<int64_t> v = pflat.asArrayRef();
+      if ((int64_t)v.size() != 2 * R)
+        return "@" + funcName + ": 'stablehlo.reduce_window' padding length "
+               "must be 2*rank (" + std::to_string(2 * R) + ") at " +
+               locString(&op);
+      for (int64_t i = 0; i < R; ++i) {
+        pad_low[i]  = v[2 * i];
+        pad_high[i] = v[2 * i + 1];
+      }
+    } else if (auto pdense =
+                   op.getAttrOfType<mlir::DenseIntElementsAttr>("padding")) {
+      auto t = mlir::dyn_cast<mlir::RankedTensorType>(pdense.getType());
+      if (!t || t.getShape() != llvm::ArrayRef<int64_t>{R, 2})
+        return "@" + funcName + ": 'stablehlo.reduce_window' padding tensor "
+               "must have shape <" + std::to_string(R) + "x2> at " +
+               locString(&op);
+      auto it = pdense.getValues<int64_t>().begin();
+      for (int64_t i = 0; i < R; ++i) {
+        pad_low[i]  = *it++;
+        pad_high[i] = *it++;
+      }
     }
-    // Validate strides and expected result shape.
+    for (int64_t i = 0; i < R; ++i) {
+      if (pad_low[i] < 0 || pad_high[i] < 0)
+        return "@" + funcName + ": 'stablehlo.reduce_window' negative "
+               "padding not supported at " + locString(&op);
+    }
+    // Validate strides and expected result shape (with padding applied).
     for (int64_t i = 0; i < R; ++i) {
       if (wd[i] < 1 || strides[i] < 1)
         return "@" + funcName + ": 'stablehlo.reduce_window' window/stride "
                "must be >= 1 at " + locString(&op);
-      // Result extent = floor((in_dim - window) / stride) + 1 for valid pad.
-      int64_t expected = (in_dims[i] - wd[i]) / strides[i] + 1;
+      int64_t padded = in_dims[i] + pad_low[i] + pad_high[i];
+      int64_t expected = (padded - wd[i]) / strides[i] + 1;
       if (expected < 0) expected = 0;
       if (result_dims[i] != expected)
         return "@" + funcName + ": 'stablehlo.reduce_window' result_dim[" +
                std::to_string(i) + "] = " + std::to_string(result_dims[i]) +
                " doesn't match expected " + std::to_string(expected) +
-               " (valid padding, no dilation) at " + locString(&op);
+               " (window=" + std::to_string(wd[i]) + ", stride=" +
+               std::to_string(strides[i]) + ", pad_lo=" +
+               std::to_string(pad_low[i]) + ", pad_hi=" +
+               std::to_string(pad_high[i]) + ") at " + locString(&op);
     }
     // Body: same recognizer as reduce.
     if (op.getNumRegions() != 1 || op.getRegion(0).getBlocks().size() != 1)
@@ -3214,6 +3249,44 @@ std::string lowerOp(mlir::Operation &op,
     ins.input_dims = in_dims;
     ins.window_dimensions.assign(wd.begin(), wd.end());
     ins.window_strides = std::move(strides);
+    ins.window_padding_low = std::move(pad_low);
+    ins.window_padding_high = std::move(pad_high);
+    // Capture the init scalar's bytes for the executor to read at padded
+    // positions. The init operand is operand(1); we can't read its SSA
+    // buffer at lower time, but for a stablehlo.constant feeding the init
+    // we can grab the value directly. JAX emits exactly that pattern, but
+    // we generalize by stashing the bytes only when we can — otherwise
+    // leave empty and let the executor fall back to operand[1] at runtime.
+    if (auto cst = op.getOperand(1).getDefiningOp()) {
+      if (cst->getName().getStringRef() == "stablehlo.constant") {
+        if (auto v = cst->getAttrOfType<mlir::DenseElementsAttr>("value")) {
+          // Scalar; just take the raw bytes.
+          mlir::Type et =
+              mlir::cast<mlir::RankedTensorType>(v.getType()).getElementType();
+          PJRT_Buffer_Type pt = mlirElementToPjrtType(et);
+          size_t bpe = elementBytes(pt);
+          ins.window_init_data.resize(bpe);
+          if (isFloatLike(pt)) {
+            auto ap = *v.getValues<llvm::APFloat>().begin();
+            if (pt == PJRT_Buffer_Type_F32) {
+              float f = ap.convertToFloat();
+              std::memcpy(ins.window_init_data.data(), &f, 4);
+            } else if (pt == PJRT_Buffer_Type_F64) {
+              double d = ap.convertToDouble();
+              std::memcpy(ins.window_init_data.data(), &d, 8);
+            } else {
+              bool lossless;
+              ap.convert(llvm::APFloat::IEEEsingle(),
+                         llvm::APFloat::rmNearestTiesToEven, &lossless);
+              float f = ap.convertToFloat();
+              uint16_t bits = (pt == PJRT_Buffer_Type_F16) ? f32ToF16(f)
+                                                           : f32ToBF16(f);
+              std::memcpy(ins.window_init_data.data(), &bits, 2);
+            }
+          }
+        }
+      }
+    }
     break;
   }
   case OpShape::Convolution: {
@@ -4514,6 +4587,7 @@ void execReduceWindowF32(const BufferImpl &input, const BufferImpl &init,
                          BufferImpl &out,
                          const std::vector<int64_t> &window,
                          const std::vector<int64_t> &strides,
+                         const std::vector<int64_t> &pad_low,
                          HostOp kind) {
   const auto &in_dims = input.dims;
   const auto &out_dims = out.dims;
@@ -4530,19 +4604,25 @@ void execReduceWindowF32(const BufferImpl &input, const BufferImpl &init,
     float acc = init_val;
     std::fill(w_idx.begin(), w_idx.end(), 0);
     while (true) {
-      // input index for this window position.
+      // Logical input index in the padded coordinate space, then peel off
+      // pad_low to map back into the unpadded input. Positions that fall
+      // outside [0, in_dims[j]) contribute the init value, so we skip them.
+      bool inside = true;
       size_t flat_in = 0;
       for (int64_t j = 0; j < R; ++j) {
-        int64_t in_i = out_idx[j] * strides[j] + w_idx[j];
+        int64_t in_i = out_idx[j] * strides[j] + w_idx[j] - pad_low[j];
+        if (in_i < 0 || in_i >= in_dims[j]) { inside = false; break; }
         flat_in = flat_in * in_dims[j] + in_i;
       }
-      float v = pi[flat_in];
-      switch (kind) {
-      case HostOp::ReduceWindowAdd: acc = acc + v; break;
-      case HostOp::ReduceWindowMul: acc = acc * v; break;
-      case HostOp::ReduceWindowMax: acc = std::max(acc, v); break;
-      case HostOp::ReduceWindowMin: acc = std::min(acc, v); break;
-      default: break;
+      if (inside) {
+        float v = pi[flat_in];
+        switch (kind) {
+        case HostOp::ReduceWindowAdd: acc = acc + v; break;
+        case HostOp::ReduceWindowMul: acc = acc * v; break;
+        case HostOp::ReduceWindowMax: acc = std::max(acc, v); break;
+        case HostOp::ReduceWindowMin: acc = std::min(acc, v); break;
+        default: break;
+        }
       }
       // Increment w_idx.
       int d = (int)R - 1;
@@ -5636,7 +5716,8 @@ void runProgram(const ProgramFragment &program,
       const BufferImpl &init = *ssa_view[ins.operand_ssa[1]];
       if (result->element_type == PJRT_Buffer_Type_F32) {
         execReduceWindowF32(in, init, *result, ins.window_dimensions,
-                            ins.window_strides, ins.kind);
+                            ins.window_strides, ins.window_padding_low,
+                            ins.kind);
       } else {
         BufferImpl in_f32 = convertToF32(in);
         BufferImpl init_f32 = convertToF32(init);
@@ -5644,7 +5725,8 @@ void runProgram(const ProgramFragment &program,
         res_f32.dims = result->dims;
         res_f32.element_type = PJRT_Buffer_Type_F32;
         execReduceWindowF32(in_f32, init_f32, res_f32, ins.window_dimensions,
-                            ins.window_strides, ins.kind);
+                            ins.window_strides, ins.window_padding_low,
+                            ins.kind);
         convertFromF32(res_f32, *result);
       }
       break;

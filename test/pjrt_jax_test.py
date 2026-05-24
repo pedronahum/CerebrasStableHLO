@@ -87,6 +87,22 @@ def main() -> int:
     check("argmax", jnp.argmax(w, axis=-1), np_w.argmax(axis=-1).astype(np.int32))
     check("argmin", jnp.argmin(w, axis=-1), np_w.argmin(axis=-1).astype(np.int32))
 
+    # GELU (exact, with erf), softplus, layer_norm via jnp.var, cumsum
+    # (reduce_window with one-sided padding).
+    check("gelu", jax.nn.gelu(w, approximate=False),
+          np_w * 0.5 * (1.0 + np.vectorize(lambda v: __import__('math').erf(v))
+                                  (np_w / np.sqrt(2))),
+          atol=1e-5)
+    check("softplus", jax.nn.softplus(w), np.log1p(np.exp(np_w)))
+    def lnorm(t):
+        m = jnp.mean(t, axis=-1, keepdims=True)
+        v = jnp.var(t, axis=-1, keepdims=True)
+        return (t - m) / jnp.sqrt(v + 1e-5)
+    check("layer_norm(jit, jnp.var)", jax.jit(lnorm)(w),
+          (np_w - np_w.mean(-1, keepdims=True)) /
+              np.sqrt(np_w.var(-1, keepdims=True) + 1e-5))
+    check("cumsum", jnp.cumsum(w, axis=-1), np.cumsum(np_w, axis=-1))
+
     print("ALL OK")
     return 0
 
