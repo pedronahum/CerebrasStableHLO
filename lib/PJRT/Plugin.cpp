@@ -229,6 +229,11 @@ enum class HostOp {
   ReduceMul,
   ReduceMax,
   ReduceMin,
+  // Generic variadic reduce: N inputs + N inits, body returns N values.
+  // Used for JAX's argmax/argmin (paired value + index reduction) and any
+  // other reduce whose body isn't one of the four shapes above. The body
+  // is a stored ProgramFragment with 2N scalar inputs and N outputs.
+  ReduceVariadic,
   // Generate [0, 1, 2, ..., N-1] along iota_dimension; the other axes are
   // broadcast copies.
   Iota,
@@ -451,6 +456,11 @@ struct HostInstruction {
   // inline storage and to keep HostInstruction copyable).
   std::shared_ptr<ProgramFragment> cond_program;
   std::shared_ptr<ProgramFragment> body_program;
+  // For HostOp::ReduceVariadic: per-result dtype + dims (each output is the
+  // input shape with reduce_dimensions removed). The body lives in
+  // body_program; operand_ssa is [N inputs, N inits] (2N entries).
+  std::vector<PJRT_Buffer_Type> per_result_elem;
+  std::vector<std::vector<int64_t>> per_result_dims;
   // For HostOp::Case: one ProgramFragment per branch. Each branch lowers
   // its own captures; `case_captures[i]` is the parallel list of outer SSA
   // indices the i-th branch reads from (block-arg-style: filled into the
@@ -1730,6 +1740,128 @@ std::string lowerCase(mlir::Operation &op,
   return "";
 }
 
+// Variadic reduce — N inputs + N inits, body returns N values. Used for
+// JAX argmax/argmin / paired value+index reductions. The body is stored as
+// a ProgramFragment that takes 2N scalar inputs (the current accumulator
+// state followed by the per-position element from each input tensor) and
+// returns N scalar outputs (the new state).
+std::string lowerReduceVariadic(mlir::Operation &op,
+                                llvm::DenseMap<mlir::Value, int> &ssa,
+                                const std::string &funcName,
+                                ProgramFragment &program) {
+  unsigned NR = op.getNumResults();
+  unsigned NO = op.getNumOperands();
+  if (NO != 2 * NR)
+    return "@" + funcName + ": variadic 'stablehlo.reduce' expects 2N "
+           "operands (N inputs + N inits) for N=" + std::to_string(NR) +
+           " results, got " + std::to_string(NO) + " at " + locString(&op);
+  if (op.getNumRegions() != 1)
+    return "@" + funcName + ": 'stablehlo.reduce' needs 1 body region at " +
+           locString(&op);
+
+  // Per-input dims + elem type. All inputs must share dims.
+  std::vector<std::vector<int64_t>> in_dims(NR);
+  std::vector<PJRT_Buffer_Type> in_elem(NR);
+  for (unsigned k = 0; k < NR; ++k) {
+    std::string err;
+    if (!extractTensor(op.getOperand(k).getType(), in_dims[k], in_elem[k],
+                       err))
+      return "@" + funcName + ": 'stablehlo.reduce' input " +
+             std::to_string(k) + ": " + err + " at " + locString(&op);
+    if (k > 0 && in_dims[k] != in_dims[0])
+      return "@" + funcName + ": 'stablehlo.reduce' all inputs must share "
+             "the same shape at " + locString(&op);
+  }
+  // Each init must be a scalar of the matching input's dtype.
+  for (unsigned k = 0; k < NR; ++k) {
+    std::vector<int64_t> d;
+    PJRT_Buffer_Type t;
+    std::string err;
+    if (!extractTensor(op.getOperand(NR + k).getType(), d, t, err))
+      return "@" + funcName + ": 'stablehlo.reduce' init " +
+             std::to_string(k) + ": " + err + " at " + locString(&op);
+    if (!d.empty() || t != in_elem[k])
+      return "@" + funcName + ": 'stablehlo.reduce' init " +
+             std::to_string(k) + " must be a scalar of input " +
+             std::to_string(k) + "'s dtype at " + locString(&op);
+  }
+  // Reduction dimensions.
+  auto dimsAttr = op.getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
+  if (!dimsAttr)
+    return "@" + funcName + ": 'stablehlo.reduce' missing 'dimensions' "
+           "DenseI64ArrayAttr at " + locString(&op);
+  std::vector<int64_t> red_dims(dimsAttr.asArrayRef().begin(),
+                                dimsAttr.asArrayRef().end());
+  int64_t R = (int64_t)in_dims[0].size();
+  std::vector<bool> is_red(R, false);
+  for (int64_t d : red_dims) {
+    if (d < 0 || d >= R)
+      return "@" + funcName + ": 'stablehlo.reduce' dimension " +
+             std::to_string(d) + " out of range at " + locString(&op);
+    if (is_red[d])
+      return "@" + funcName + ": 'stablehlo.reduce' duplicate reduction "
+             "dim " + std::to_string(d) + " at " + locString(&op);
+    is_red[d] = true;
+  }
+  std::sort(red_dims.begin(), red_dims.end());
+
+  // Expected result shape = input shape minus reduce dims.
+  std::vector<int64_t> exp_out_dims;
+  for (int64_t i = 0; i < R; ++i)
+    if (!is_red[i]) exp_out_dims.push_back(in_dims[0][i]);
+  for (unsigned k = 0; k < NR; ++k) {
+    std::vector<int64_t> rd;
+    PJRT_Buffer_Type re;
+    std::string err;
+    if (!extractTensor(op.getResult(k).getType(), rd, re, err))
+      return "@" + funcName + ": 'stablehlo.reduce' result " +
+             std::to_string(k) + ": " + err + " at " + locString(&op);
+    if (rd != exp_out_dims || re != in_elem[k])
+      return "@" + funcName + ": 'stablehlo.reduce' result " +
+             std::to_string(k) + " shape/dtype mismatch (input has " +
+             std::to_string(in_dims[0].size()) + " dims; reducing " +
+             std::to_string(red_dims.size()) + ") at " + locString(&op);
+  }
+
+  HostInstruction ins;
+  ins.kind = HostOp::ReduceVariadic;
+  // operand_ssa = [N input SSAs, N init SSAs]
+  for (unsigned i = 0; i < NO; ++i) {
+    auto it = ssa.find(op.getOperand(i));
+    if (it == ssa.end())
+      return "@" + funcName + ": 'stablehlo.reduce' operand " +
+             std::to_string(i) + " is not a known SSA value at " +
+             locString(&op);
+    ins.operand_ssa.push_back(it->second);
+  }
+  ins.input_dims = in_dims[0];
+  ins.reduce_dimensions = std::move(red_dims);
+  for (unsigned k = 0; k < NR; ++k) {
+    ins.per_result_elem.push_back(in_elem[k]);
+    ins.per_result_dims.push_back(exp_out_dims);
+  }
+  // Body region — 2N scalar args, returns N scalars.
+  ins.body_program = std::make_shared<ProgramFragment>();
+  if (auto e = lowerRegion(op.getRegion(0), funcName + " reduce body",
+                           *ins.body_program); !e.empty())
+    return e;
+  if (ins.body_program->output_ssa.size() != NR)
+    return "@" + funcName + ": 'stablehlo.reduce' body must return " +
+           std::to_string(NR) + " values at " + locString(&op);
+
+  // Allocate NR output SSAs and bind to op results.
+  for (unsigned k = 0; k < NR; ++k) {
+    int sid = program.num_ssa++;
+    ins.result_ssas.push_back(sid);
+    ssa[op.getResult(k)] = sid;
+  }
+  ins.result_ssa = ins.result_ssas[0];
+  ins.dims = exp_out_dims;
+  ins.elem_type = in_elem[0];
+  program.instructions.push_back(std::move(ins));
+  return "";
+}
+
 std::string lowerOp(mlir::Operation &op,
                     llvm::DenseMap<mlir::Value, int> &ssa,
                     const std::string &funcName,
@@ -1741,6 +1873,11 @@ std::string lowerOp(mlir::Operation &op,
     return lowerWhile(op, ssa, funcName, program);
   if (op_name == "stablehlo.case")
     return lowerCase(op, ssa, funcName, program);
+  // Variadic stablehlo.reduce — N>1 results → paired value+index reduction
+  // (argmax/argmin) or any non-standard body. Single-result reduce still
+  // goes through the recognizer below, which fast-paths add/mul/max/min.
+  if (op_name == "stablehlo.reduce" && op.getNumResults() > 1)
+    return lowerReduceVariadic(op, ssa, funcName, program);
 
   auto recognized = recognizeOp(op_name);
   if (!recognized)
@@ -3328,9 +3465,14 @@ std::string lowerOp(mlir::Operation &op,
     if (!extractTensor(op.getOperand(0).getType(), predDims, predT, err))
       return "@" + funcName + ": 'stablehlo.select' pred: " + err + " at " +
              locString(&op);
-    if (predT != PJRT_Buffer_Type_PRED || predDims != result_dims)
+    // StableHLO allows pred to either match the result shape (per-element
+    // select) or be a scalar (i.e. shape []) — in the scalar case the same
+    // branch is selected for every output element.
+    if (predT != PJRT_Buffer_Type_PRED ||
+        (predDims != result_dims && !predDims.empty()))
       return "@" + funcName + ": 'stablehlo.select' pred must be a PRED "
-             "tensor with the same shape as the result at " + locString(&op);
+             "tensor with the same shape as the result, or a PRED scalar at " +
+             locString(&op);
     // true/false must match the result dtype + shape (any supported dtype).
     for (unsigned arg : {1u, 2u}) {
       std::vector<int64_t> d;
@@ -4124,6 +4266,12 @@ void execSelectF32(const BufferImpl &pred, const BufferImpl &t,
   const uint8_t *pt = t.data.data();
   const uint8_t *pf = f.data.data();
   uint8_t *po = out.data.data();
+  // Scalar predicate (shape []) — same branch chosen for every element.
+  if (pred.dims.empty()) {
+    const uint8_t *src = pp[0] ? pt : pf;
+    std::memcpy(po, src, n * bpe);
+    return;
+  }
   for (size_t i = 0; i < n; ++i)
     std::memcpy(po + i * bpe, (pp[i] ? pt : pf) + i * bpe, bpe);
 }
@@ -5195,6 +5343,137 @@ void runProgram(const ProgramFragment &program,
       }
       continue;
     }
+    if (ins.kind == HostOp::ReduceVariadic) {
+      // N inputs + N inits, body returns N scalars. operand_ssa layout:
+      // [N input SSAs, N init SSAs]. result_ssas has N entries.
+      size_t N = ins.result_ssas.size();
+      const std::vector<int64_t> &in_dims = ins.input_dims;
+      int64_t R = (int64_t)in_dims.size();
+      const std::vector<int64_t> &red_axes = ins.reduce_dimensions;
+      std::vector<bool> is_red(R, false);
+      for (int64_t d : red_axes) is_red[d] = true;
+      std::vector<int64_t> kept_axes;
+      for (int64_t i = 0; i < R; ++i)
+        if (!is_red[i]) kept_axes.push_back(i);
+
+      // Output buffers (N), each with kept-axis dims and per_result_elem dtype.
+      std::vector<std::unique_ptr<BufferImpl>> outs(N);
+      for (size_t k = 0; k < N; ++k) {
+        outs[k] = std::make_unique<BufferImpl>();
+        outs[k]->dims = ins.per_result_dims[k];
+        outs[k]->element_type = ins.per_result_elem[k];
+        outs[k]->device = device_handle;
+        outs[k]->memory = memory_handle;
+        size_t n_out = elementCount(outs[k]->dims);
+        outs[k]->data.assign(n_out * elementBytes(outs[k]->element_type), 0);
+      }
+      size_t n_out = elementCount(outs[0]->dims);
+
+      // Inputs and inits.
+      std::vector<const BufferImpl *> ins_in(N), ins_init(N);
+      for (size_t k = 0; k < N; ++k) {
+        ins_in[k] = ssa_view[ins.operand_ssa[k]];
+        ins_init[k] = ssa_view[ins.operand_ssa[N + k]];
+      }
+
+      // Per-iteration scalar buffers for body inputs (2N) and outputs (N).
+      // We allocate them once per output position and reuse byte storage by
+      // overwriting data each step.
+      std::vector<int64_t> out_idx(kept_axes.size(), 0);
+      std::vector<int64_t> red_idx(red_axes.size(), 0);
+      std::vector<int64_t> in_idx(R, 0);
+      for (size_t flat_out = 0; flat_out < n_out; ++flat_out) {
+        // State scalars (N) — start from inits.
+        std::vector<std::unique_ptr<BufferImpl>> state(N);
+        for (size_t k = 0; k < N; ++k) {
+          state[k] = std::make_unique<BufferImpl>();
+          state[k]->dims = {};
+          state[k]->element_type = ins.per_result_elem[k];
+          state[k]->data = ins_init[k]->data;  // scalar bytes
+          state[k]->device = device_handle;
+          state[k]->memory = memory_handle;
+        }
+        // Walk the reduce dims for this output position.
+        std::fill(red_idx.begin(), red_idx.end(), 0);
+        bool first_iter = true;
+        while (true) {
+          if (first_iter) {
+            first_iter = false;
+          } else {
+            // Increment red_idx after the previous step ran; break when done.
+            if (red_axes.empty()) break;
+            int d = (int)red_axes.size() - 1;
+            while (d >= 0) {
+              if (++red_idx[d] < in_dims[red_axes[d]]) break;
+              red_idx[d] = 0;
+              --d;
+            }
+            if (d < 0) break;
+          }
+          for (size_t i = 0; i < kept_axes.size(); ++i)
+            in_idx[kept_axes[i]] = out_idx[i];
+          for (size_t i = 0; i < red_axes.size(); ++i)
+            in_idx[red_axes[i]] = red_idx[i];
+          size_t flat_in = 0;
+          for (int64_t j = 0; j < R; ++j)
+            flat_in = flat_in * in_dims[j] + in_idx[j];
+
+          // Build body args: [N current elements, N accumulators].
+          std::vector<std::unique_ptr<BufferImpl>> elems(N);
+          for (size_t k = 0; k < N; ++k) {
+            size_t bpe = elementBytes(ins.per_result_elem[k]);
+            elems[k] = std::make_unique<BufferImpl>();
+            elems[k]->dims = {};
+            elems[k]->element_type = ins.per_result_elem[k];
+            elems[k]->data.assign(
+                ins_in[k]->data.begin() + (flat_in * bpe),
+                ins_in[k]->data.begin() + ((flat_in + 1) * bpe));
+            elems[k]->device = device_handle;
+            elems[k]->memory = memory_handle;
+          }
+          std::vector<const BufferImpl *> bv(ins.body_program->num_ssa,
+                                             nullptr);
+          std::vector<std::unique_ptr<BufferImpl>> bo(ins.body_program->num_ssa);
+          for (size_t k = 0; k < N; ++k) bv[k] = elems[k].get();
+          for (size_t k = 0; k < N; ++k) bv[N + k] = state[k].get();
+          runProgram(*ins.body_program, bv, bo, device_handle, memory_handle);
+
+          // New state = body outputs.
+          for (size_t k = 0; k < N; ++k) {
+            int sid = ins.body_program->output_ssa[k];
+            const BufferImpl &nb = *bv[sid];
+            state[k] = std::make_unique<BufferImpl>();
+            state[k]->dims = {};
+            state[k]->element_type = ins.per_result_elem[k];
+            state[k]->data = nb.data;
+            state[k]->device = device_handle;
+            state[k]->memory = memory_handle;
+          }
+        }
+        // Write state[k] into output[k] at this position.
+        for (size_t k = 0; k < N; ++k) {
+          size_t bpe = elementBytes(ins.per_result_elem[k]);
+          std::memcpy(outs[k]->data.data() + flat_out * bpe,
+                      state[k]->data.data(), bpe);
+        }
+        // Increment out_idx (kept dims).
+        if (!kept_axes.empty()) {
+          int d = (int)kept_axes.size() - 1;
+          while (d >= 0) {
+            if (++out_idx[d] < outs[0]->dims[d]) break;
+            out_idx[d] = 0;
+            --d;
+          }
+        }
+      }
+      // Publish N results.
+      for (size_t k = 0; k < N; ++k) {
+        int sid = ins.result_ssas[k];
+        ssa_view[sid] = outs[k].get();
+        ssa_owned[sid] = std::move(outs[k]);
+      }
+      continue;
+    }
     auto result = std::make_unique<BufferImpl>();
     result->dims = ins.dims;
     result->element_type = ins.elem_type;
@@ -5514,6 +5793,7 @@ void runProgram(const ProgramFragment &program,
     }
     case HostOp::While:
     case HostOp::Case:
+    case HostOp::ReduceVariadic:
       // Handled before the switch via the early `continue`; these arms are
       // present to keep -Wswitch happy.
       break;

@@ -191,6 +191,21 @@ def main() -> int:
         return 1
 
     print("ALL OK — transformer forward pass matches numpy reference")
+
+    # Greedy generation — exercise argmax + the full forward pass in one
+    # jit'd function. Take the last-step logits, argmax, return the next
+    # token id. Reference replicates the same recipe with numpy.
+    @jax.jit
+    def next_token(tk, ps):
+        logits = jx_forward(tk, pos, ps, cfg["n_heads"], cfg["n_layers"])
+        return jnp.argmax(logits[-1], axis=-1)
+    got_tok = int(np.asarray(next_token(tokens, params_jax)))
+    want_tok = int(want[-1].argmax())
+    print(f"  next-token argmax: got={got_tok} want={want_tok}")
+    if got_tok != want_tok:
+        print("  BAD: greedy token mismatch")
+        return 1
+    print("ALL OK — greedy next-token sampling matches reference")
     return 0
 
 

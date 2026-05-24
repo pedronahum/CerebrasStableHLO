@@ -81,6 +81,12 @@ def main() -> int:
     np_e = np.exp(np_z - np_m)
     check("softmax", jax.jit(softmax)(z), np_e / np_e.sum(axis=-1, keepdims=True))
 
+    # argmax / argmin — variadic reduce (paired value+index reduction in JAX)
+    w = jnp.array(rng.standard_normal((4, 8)).astype(np.float32))
+    np_w = np.asarray(w)
+    check("argmax", jnp.argmax(w, axis=-1), np_w.argmax(axis=-1).astype(np.int32))
+    check("argmin", jnp.argmin(w, axis=-1), np_w.argmin(axis=-1).astype(np.int32))
+
     print("ALL OK")
     return 0
 
