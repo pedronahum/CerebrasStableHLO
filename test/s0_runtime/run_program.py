@@ -21,8 +21,11 @@ import numpy as np
 _BINARY_OPS = {
     "add": np.add,
     "multiply": np.multiply,
+    "mul": np.multiply,
     "subtract": np.subtract,
+    "sub": np.subtract,
     "divide": np.divide,
+    "div": np.divide,
     "maximum": np.maximum,
     "minimum": np.minimum,
 }
@@ -36,6 +39,11 @@ def main() -> int:
                    help="path to manifest.json (typically alongside the CSL)")
     p.add_argument("--cmaddr", default=None,
                    help="optional CM address for real hardware")
+    p.add_argument("--reference", default=None,
+                   help="for kernel='pipeline' (multi-op chains): a Python "
+                        "expression yielding the expected flat output array "
+                        "with in0, in1, ... bound to numpy arrays reshaped "
+                        "per manifest. e.g. '((in0 + in1) * in2).ravel()'")
     args = p.parse_args()
 
     manifest = json.loads(Path(args.manifest).read_text())
@@ -78,18 +86,55 @@ def main() -> int:
         A = a.reshape(a_spec["shape"])
         B = b.reshape(b_spec["shape"])
         expected = [(A @ B).astype(np.float32).ravel()]
+    elif kernel == "pipeline":
+        # Multi-rect chain — the composer names the launch fn 'main' but
+        # the manifest's `kernel` is the recipe name, not a specific op.
+        # Caller supplies the reference formula explicitly.
+        if not args.reference:
+            print("  WARN: kernel='pipeline' with no --reference; running "
+                  "without numeric verification")
+            expected = None
+        else:
+            ns = {f"in{i}": host_inputs[i][1].reshape(
+                      host_inputs[i][0]["shape"])
+                  for i in range(len(host_inputs))}
+            ns["np"] = np
+            try:
+                ref = eval(args.reference, ns)
+            except Exception as e:
+                print(f"  BAD: --reference '{args.reference}' raised: {e!r}")
+                return 1
+            ref_arr = np.asarray(ref).astype(np.float32)
+            # Match the layout the device returns (1 output per
+            # manifest entry, flattened).
+            expected = [ref_arr.ravel()]
     else:
         print(f"  BAD: unknown kernel '{kernel}' in manifest")
         return 1
 
+    # Read each spec's PE position. For single-rect programs it's [0, 0];
+    # for the composer's multi-rect pipeline the manifest annotates each
+    # symbol with which PE the buffer lives on (e.g. in2 may be at [1, 0]
+    # when it feeds the second rect of a linear chain).
+    def pe(spec):
+        return tuple(spec.get("pe", [0, 0]))
+
     with CerebrasRuntime(args.artifact, cmaddr=args.cmaddr) as rt:
         for spec, arr in host_inputs:
             elems = int(np.prod(spec["shape"]))
-            rt.h2d(spec["name"], arr, 1, 1, elems)
+            x, y = pe(spec)
+            rt.h2d(spec["name"], arr, 1, 1, elems, x=x, y=y)
         rt.launch(manifest["launch"])
-        for out_spec, want in zip(outputs, expected):
+        for idx, out_spec in enumerate(outputs):
             elems = int(np.prod(out_spec["shape"]))
-            got = rt.d2h(out_spec["name"], 1, 1, elems, dtype=np.float32)
+            x, y = pe(out_spec)
+            got = rt.d2h(out_spec["name"], 1, 1, elems,
+                         dtype=np.float32, x=x, y=y)
+            if expected is None:
+                print(f"  ?? {out_spec['name']}: {elems} f32 produced "
+                      f"(no reference)")
+                continue
+            want = expected[idx]
             if not np.allclose(got, want, atol=1e-6, rtol=1e-6):
                 diff = np.abs(got - want).max()
                 print(f"  BAD {out_spec['name']}: max|diff|={diff}")

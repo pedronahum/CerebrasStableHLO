@@ -5,7 +5,7 @@
 // loud-fail. JAX produces this 1-D shape for `jnp.dot(v1, v2)`; until
 // S2 lifts the contraction restriction it has to wait.
 
-// CHECK: error: --stablehlo-to-fabric (S1b): dot_general must be a standard 2-D matmul
+// CHECK: error: --stablehlo-to-fabric (S1b): dot_general operands must both be 2-D
 module {
   func.func @main(%a: tensor<8xf32>, %b: tensor<8xf32>) -> tensor<f32> {
     %0 = "stablehlo.dot_general"(%a, %b)

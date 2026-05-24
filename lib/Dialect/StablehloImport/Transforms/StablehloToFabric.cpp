@@ -135,12 +135,16 @@ struct StablehloToFabricPass
     auto ret = mlir::cast<mlir::func::ReturnOp>(term);
 
     // Recognize stablehlo binary elementwise op name → fabric kernel name.
+    // The short names ("add", "mul", "sub", "div") match the composer's
+    // allow-list (CerebrasHLO Fabric pass), which the chain emitter
+    // checks at route-insertion time; deviating from those exact strings
+    // breaks multi-rect composition.
     auto recognizeBinaryEwise =
         [](llvm::StringRef name) -> std::optional<std::string> {
       if (name == "stablehlo.add")      return std::string("add");
-      if (name == "stablehlo.multiply") return std::string("multiply");
-      if (name == "stablehlo.subtract") return std::string("subtract");
-      if (name == "stablehlo.divide")   return std::string("divide");
+      if (name == "stablehlo.multiply") return std::string("mul");
+      if (name == "stablehlo.subtract") return std::string("sub");
+      if (name == "stablehlo.divide")   return std::string("div");
       if (name == "stablehlo.maximum")  return std::string("maximum");
       if (name == "stablehlo.minimum")  return std::string("minimum");
       return std::nullopt;
@@ -150,8 +154,6 @@ struct StablehloToFabricPass
     //   - top-level DenseI64ArrayAttr (`name = array<i64: 1>`), or
     //   - a value inside a sibling `dot_dimension_numbers` DictionaryAttr
     //     stored as either DenseI64ArrayAttr or ArrayAttr<IntegerAttr>.
-    // Missing fields default to empty (matches JAX's omitted-when-empty
-    // convention inside #stablehlo.dot<…>).
     auto readDdnList = [](mlir::Operation *op, mlir::DictionaryAttr dn,
                           llvm::StringRef name,
                           std::vector<int64_t> &out) -> bool {
@@ -176,85 +178,9 @@ struct StablehloToFabricPass
       return false;
     };
 
-    // Classify the body and validate its shape. `kernelOp` is non-null for
-    // the S1a/S1b kernel cases; null for S0 identity.
-    mlir::Operation *kernelOp = nullptr;
-    std::string kernelName;
-    bool isGemm = false;
-    if (bodyOps.size() == 1) {
-      mlir::Operation &op = *bodyOps.front();
-      llvm::StringRef opName = op.getName().getStringRef();
-      auto kn = recognizeBinaryEwise(opName);
-      if (kn) {
-        kernelName = *kn;
-      } else if (opName == "stablehlo.dot_general") {
-        // S1b: a 2-D × 2-D dot_general with the standard matmul
-        // dot_dimension_numbers maps onto CerebrasHLO's @gemm kernel.
-        kernelName = "gemm";
-        isGemm = true;
-      } else {
-        op.emitError() << "--stablehlo-to-fabric: op '" << opName
-                       << "' not supported yet (S1 accepts "
-                          "stablehlo.{add, multiply, subtract, divide, "
-                          "maximum, minimum, dot_general})";
-        return signalPassFailure();
-      }
-      if (op.getNumOperands() != 2 || op.getNumResults() != 1) {
-        op.emitError() << "--stablehlo-to-fabric: " << opName
-                       << " expected 2 operands + 1 result";
-        return signalPassFailure();
-      }
-      for (unsigned i = 0; i < 2; ++i) {
-        auto ba = mlir::dyn_cast<mlir::BlockArgument>(op.getOperand(i));
-        if (!ba || ba.getOwner() != &body) {
-          op.emitError() << "--stablehlo-to-fabric (S1): " << opName
-                         << " operand " << i
-                         << " must be a function argument (no "
-                            "intermediate values in v1)";
-          return signalPassFailure();
-        }
-      }
-      if (ret.getNumOperands() != 1 ||
-          ret.getOperand(0) != op.getResult(0)) {
-        ret.emitError() << "--stablehlo-to-fabric (S1): the function "
-                           "must return exactly the kernel result";
-        return signalPassFailure();
-      }
-      if (isGemm) {
-        // dot_general must be a standard matmul: 2-D × 2-D operands,
-        // contracting dim 1 of lhs and 0 of rhs, no batching dims.
-        auto dn = op.getAttrOfType<mlir::DictionaryAttr>(
-            "dot_dimension_numbers");
-        std::vector<int64_t> lhs_b, rhs_b, lhs_c, rhs_c;
-        bool ok = readDdnList(&op, dn, "lhs_batching_dimensions", lhs_b) &&
-                  readDdnList(&op, dn, "rhs_batching_dimensions", rhs_b) &&
-                  readDdnList(&op, dn, "lhs_contracting_dimensions", lhs_c) &&
-                  readDdnList(&op, dn, "rhs_contracting_dimensions", rhs_c);
-        if (!ok) {
-          op.emitError() << "--stablehlo-to-fabric (S1b): could not parse "
-                            "dot_dimension_numbers (expected i64-array "
-                            "fields, either top-level or inside a "
-                            "DictionaryAttr)";
-          return signalPassFailure();
-        }
-        if (!lhs_b.empty() || !rhs_b.empty()) {
-          op.emitError() << "--stablehlo-to-fabric (S1b): batched "
-                            "dot_general not supported (got batching "
-                            "dims)";
-          return signalPassFailure();
-        }
-        if (lhs_c != std::vector<int64_t>{1} ||
-            rhs_c != std::vector<int64_t>{0}) {
-          op.emitError() << "--stablehlo-to-fabric (S1b): dot_general "
-                            "must be a standard 2-D matmul "
-                            "(lhs_contracting=[1], rhs_contracting=[0]); "
-                            "general contractions arrive in S2";
-          return signalPassFailure();
-        }
-      }
-      kernelOp = &op;
-    } else if (bodyOps.empty()) {
-      // S0 identity — every return value is its matching block arg.
+    // S0 identity is a degenerate case — no real ops in the body.
+    bool isIdentity = bodyOps.empty();
+    if (isIdentity) {
       if (ret.getNumOperands() != entry.getNumArguments()) {
         ret.emitError() << "--stablehlo-to-fabric (S0): identity expects "
                            "return arity to equal argument arity (got "
@@ -271,12 +197,6 @@ struct StablehloToFabricPass
           return signalPassFailure();
         }
       }
-    } else {
-      bodyOps[0]->emitError()
-          << "--stablehlo-to-fabric: only single-op programs are "
-             "supported (identity or one binary elementwise); got "
-          << bodyOps.size() << " ops";
-      return signalPassFailure();
     }
 
     // Validate every arg's type and collect dims. f32 only.
@@ -290,40 +210,148 @@ struct StablehloToFabricPass
         return signalPassFailure();
       }
     }
-    std::vector<int64_t> resultDims;
-    if (kernelOp) {
-      if (isGemm) {
-        // dot_general: lhs [M, K], rhs [K, N], result [M, N].
-        if (argDims[0].size() != 2 || argDims[1].size() != 2) {
-          kernelOp->emitError()
-              << "--stablehlo-to-fabric (S1b): dot_general operands "
-                 "must both be 2-D (got ranks "
-              << argDims[0].size() << " and " << argDims[1].size() << ")";
+
+    // For each StableHLO op in the body, decide what fabric.kernel it
+    // becomes and (re-)derive its result shape. Multi-op programs become
+    // a chain of fabric.rect — one rect per kernel — and the composer
+    // routes data between them.
+    struct OpPlan {
+      mlir::Operation *op;
+      std::string kernelName;
+      std::vector<int64_t> resultDims;
+    };
+    llvm::SmallVector<OpPlan> plan;
+    auto shapeOfOperand = [&](mlir::Value v) -> std::vector<int64_t> {
+      if (auto ba = mlir::dyn_cast<mlir::BlockArgument>(v))
+        return argDims[ba.getArgNumber()];
+      // A prior op's result — look up via plan (we build in order).
+      for (const OpPlan &p : plan)
+        if (v.getDefiningOp() == p.op) return p.resultDims;
+      return {};
+    };
+    for (mlir::Operation *opPtr : bodyOps) {
+      mlir::Operation &op = *opPtr;
+      llvm::StringRef opName = op.getName().getStringRef();
+      if (op.getNumResults() != 1) {
+        op.emitError() << "--stablehlo-to-fabric: " << opName
+                       << " must produce exactly 1 result";
+        return signalPassFailure();
+      }
+      // Validate every operand is something we can reference: either a
+      // block arg or a prior op's result. Forward refs and non-tensor
+      // operands aren't supported.
+      for (unsigned i = 0; i < op.getNumOperands(); ++i) {
+        mlir::Value v = op.getOperand(i);
+        if (mlir::isa<mlir::BlockArgument>(v)) continue;
+        bool seen = false;
+        for (const OpPlan &p : plan)
+          if (v.getDefiningOp() == p.op) { seen = true; break; }
+        if (!seen) {
+          op.emitError() << "--stablehlo-to-fabric: " << opName
+                         << " operand " << i
+                         << " is not a function arg or a prior op result";
           return signalPassFailure();
         }
-        if (argDims[0][1] != argDims[1][0]) {
-          kernelOp->emitError()
-              << "--stablehlo-to-fabric (S1b): dot_general K dim "
-                 "mismatch — lhs[1]=" << argDims[0][1]
-              << " vs rhs[0]=" << argDims[1][0];
+      }
+      // Validate operand element types are f32. Operand shape comes
+      // from either argDims or a prior plan entry.
+      auto resTy =
+          mlir::dyn_cast<mlir::RankedTensorType>(op.getResult(0).getType());
+      if (!resTy || !resTy.hasStaticShape() || !resTy.getElementType().isF32()) {
+        op.emitError() << "--stablehlo-to-fabric: " << opName
+                       << " result must be a static-shape f32 tensor";
+        return signalPassFailure();
+      }
+
+      OpPlan p;
+      p.op = &op;
+      p.resultDims.assign(resTy.getShape().begin(), resTy.getShape().end());
+
+      if (auto kn = recognizeBinaryEwise(opName)) {
+        if (op.getNumOperands() != 2) {
+          op.emitError() << "--stablehlo-to-fabric: " << opName
+                         << " expects 2 operands";
           return signalPassFailure();
         }
-        resultDims = {argDims[0][0], argDims[1][1]};
+        auto la = shapeOfOperand(op.getOperand(0));
+        auto rb = shapeOfOperand(op.getOperand(1));
+        if (la != rb || la != p.resultDims) {
+          op.emitError() << "--stablehlo-to-fabric (S1a): " << opName
+                         << " operands must share shape with the result "
+                            "(no broadcasting)";
+          return signalPassFailure();
+        }
+        p.kernelName = *kn;
+      } else if (opName == "stablehlo.dot_general") {
+        if (op.getNumOperands() != 2) {
+          op.emitError() << "--stablehlo-to-fabric: stablehlo.dot_general "
+                            "expects 2 operands";
+          return signalPassFailure();
+        }
+        auto la = shapeOfOperand(op.getOperand(0));
+        auto rb = shapeOfOperand(op.getOperand(1));
+        if (la.size() != 2 || rb.size() != 2) {
+          op.emitError() << "--stablehlo-to-fabric (S1b): dot_general "
+                            "operands must both be 2-D";
+          return signalPassFailure();
+        }
+        if (la[1] != rb[0] ||
+            p.resultDims != std::vector<int64_t>{la[0], rb[1]}) {
+          op.emitError() << "--stablehlo-to-fabric (S1b): dot_general "
+                            "shape inconsistency (lhs [M, K], rhs [K, N], "
+                            "result must be [M, N])";
+          return signalPassFailure();
+        }
+        auto dn = op.getAttrOfType<mlir::DictionaryAttr>(
+            "dot_dimension_numbers");
+        std::vector<int64_t> lhs_b, rhs_b, lhs_c, rhs_c;
+        bool ok = readDdnList(&op, dn, "lhs_batching_dimensions", lhs_b) &&
+                  readDdnList(&op, dn, "rhs_batching_dimensions", rhs_b) &&
+                  readDdnList(&op, dn, "lhs_contracting_dimensions", lhs_c) &&
+                  readDdnList(&op, dn, "rhs_contracting_dimensions", rhs_c);
+        if (!ok) {
+          op.emitError() << "--stablehlo-to-fabric (S1b): could not parse "
+                            "dot_dimension_numbers (expected i64-array "
+                            "fields, either top-level or inside a "
+                            "DictionaryAttr)";
+          return signalPassFailure();
+        }
+        if (!lhs_b.empty() || !rhs_b.empty()) {
+          op.emitError() << "--stablehlo-to-fabric (S1b): batched "
+                            "dot_general not supported";
+          return signalPassFailure();
+        }
+        if (lhs_c != std::vector<int64_t>{1} ||
+            rhs_c != std::vector<int64_t>{0}) {
+          op.emitError() << "--stablehlo-to-fabric (S1b): dot_general "
+                            "must be a standard 2-D matmul "
+                            "(lhs_contracting=[1], rhs_contracting=[0]); "
+                            "general contractions arrive in S2";
+          return signalPassFailure();
+        }
+        p.kernelName = "gemm";
       } else {
-        // Binary elementwise: shape-equal operands, result shape == operand.
-        if (argDims[0] != argDims[1]) {
-          kernelOp->emitError()
-              << "--stablehlo-to-fabric (S1a): binary elementwise "
-                 "operands must share shape (no broadcasting); got "
-                 "arg shapes differing";
-          return signalPassFailure();
-        }
-        resultDims = argDims[0];
+        op.emitError() << "--stablehlo-to-fabric: op '" << opName
+                       << "' not supported yet (S1 accepts "
+                          "stablehlo.{add, multiply, subtract, divide, "
+                          "maximum, minimum, dot_general})";
+        return signalPassFailure();
+      }
+      plan.push_back(std::move(p));
+    }
+
+    // The function must return exactly the last op's single result —
+    // multi-output chains are S2+ work.
+    if (!isIdentity) {
+      if (ret.getNumOperands() != 1 ||
+          ret.getOperand(0) != plan.back().op->getResult(0)) {
+        ret.emitError() << "--stablehlo-to-fabric (S1): the function "
+                           "must return exactly the last op's result";
+        return signalPassFailure();
       }
     }
 
-    // Build the fabric.program at module-body level. The IsolatedFromAbove
-    // ProgramOp doesn't nest in the func; we erase the func.func afterward.
+    // Build the fabric.program at module-body level.
     mlir::OpBuilder b(ctx);
     b.setInsertionPointToStart(module.getBody());
 
@@ -331,45 +359,84 @@ struct StablehloToFabricPass
         loc, b.getDenseI64ArrayAttr({fabW, fabH}));
     b.setInsertionPointToStart(&program.getBody().emplaceBlock());
 
-    auto rect = b.create<cerebrashlo::fabric::RectOp>(
-        loc, /*results=*/mlir::TypeRange{},
-        /*shape=*/b.getDenseI64ArrayAttr({1, 1}),
-        /*origin=*/mlir::DenseI64ArrayAttr{});
-    b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
-
-    // Emit one fabric.dist per function argument (named in0, in1, ...).
-    llvm::SmallVector<mlir::Value> distValues;
-    for (unsigned i = 0; i < entry.getNumArguments(); ++i) {
-      const auto &dims = argDims[i];
-      auto dt = cerebrashlo::fabric::DTensorType::get(
-          ctx, b.getF32Type(), dims, /*layout=*/{});
-      std::string inName = "in" + std::to_string(i);
-      auto dist = b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
-      distValues.push_back(dist.getResult());
-    }
-
-    if (kernelOp) {
-      // S1a / S1b: one fabric.kernel that consumes both dists and
-      // produces the single result, collected to host as out0. The
-      // result dtype matches lhs (we've already validated f32 only);
-      // the shape is computed above (equal to operand for elementwise,
-      // [M, N] for dot_general).
-      auto resType = cerebrashlo::fabric::DTensorType::get(
-          ctx, b.getF32Type(), resultDims, /*layout=*/{});
-      auto callee = mlir::SymbolRefAttr::get(ctx, kernelName);
-      auto kernel = b.create<cerebrashlo::fabric::KernelOp>(
-          loc, /*results=*/mlir::TypeRange{resType},
-          callee, /*inputs=*/distValues);
-      b.create<cerebrashlo::fabric::CollectOp>(loc, "out0",
-                                               kernel.getResult(0));
-    } else {
-      // S0: each input flows straight to its matching collect.
+    if (isIdentity) {
+      // S0: single rect with one dist + one collect per arg, no kernel.
+      auto rect = b.create<cerebrashlo::fabric::RectOp>(
+          loc, /*results=*/mlir::TypeRange{},
+          /*shape=*/b.getDenseI64ArrayAttr({1, 1}),
+          /*origin=*/mlir::DenseI64ArrayAttr{});
+      b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
       for (unsigned i = 0; i < entry.getNumArguments(); ++i) {
+        auto dt = cerebrashlo::fabric::DTensorType::get(
+            ctx, b.getF32Type(), argDims[i], /*layout=*/{});
+        std::string inName = "in" + std::to_string(i);
+        auto dist = b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
         std::string outName = "out" + std::to_string(i);
-        b.create<cerebrashlo::fabric::CollectOp>(loc, outName, distValues[i]);
+        b.create<cerebrashlo::fabric::CollectOp>(loc, outName,
+                                                 dist.getResult());
+      }
+      b.create<cerebrashlo::fabric::YieldOp>(loc);
+    } else {
+      // S1: one rect per op. The composer (RouteInsertion pass) handles
+      // cross-rect dataflow; each rect just yields its kernel result
+      // (or, for the final rect, collects it to host and yields nothing).
+      // Block args used inside multiple rects get one fabric.dist per
+      // rect that consumes them (the composer streams the same host
+      // buffer into each PE; matches XernToFabric's convention).
+      llvm::DenseMap<mlir::Operation *, mlir::Value> opToRectResult;
+      b.setInsertionPointToStart(&program.getBody().front());
+      for (size_t i = 0; i < plan.size(); ++i) {
+        const OpPlan &p = plan[i];
+        bool isLast = (i + 1 == plan.size());
+        auto resDt = cerebrashlo::fabric::DTensorType::get(
+            ctx, b.getF32Type(), p.resultDims, /*layout=*/{});
+        // Intermediate rects produce a single dtensor result; the final
+        // rect produces nothing (it collects to host inside its body).
+        mlir::TypeRange rectResults = isLast
+                                          ? mlir::TypeRange{}
+                                          : mlir::TypeRange{resDt};
+        auto rect = b.create<cerebrashlo::fabric::RectOp>(
+            loc, rectResults, b.getDenseI64ArrayAttr({1, 1}),
+            mlir::DenseI64ArrayAttr{});
+        // Save insertion point so we can return here for the next rect.
+        mlir::OpBuilder::InsertionGuard guard(b);
+        b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
+
+        // For each operand, either emit a fabric.dist (if it's a block
+        // arg) or reference the producing rect's result (already in the
+        // outer scope, so it's directly usable inside this rect's body).
+        llvm::SmallVector<mlir::Value> operands;
+        for (unsigned k = 0; k < p.op->getNumOperands(); ++k) {
+          mlir::Value v = p.op->getOperand(k);
+          if (auto ba = mlir::dyn_cast<mlir::BlockArgument>(v)) {
+            unsigned argIdx = ba.getArgNumber();
+            auto dt = cerebrashlo::fabric::DTensorType::get(
+                ctx, b.getF32Type(), argDims[argIdx], /*layout=*/{});
+            std::string inName = "in" + std::to_string(argIdx);
+            auto dist =
+                b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
+            operands.push_back(dist.getResult());
+          } else {
+            operands.push_back(opToRectResult.lookup(v.getDefiningOp()));
+          }
+        }
+        auto callee = mlir::SymbolRefAttr::get(ctx, p.kernelName);
+        auto kernel = b.create<cerebrashlo::fabric::KernelOp>(
+            loc, /*results=*/mlir::TypeRange{resDt}, callee, operands);
+        if (isLast) {
+          b.create<cerebrashlo::fabric::CollectOp>(loc, "out0",
+                                                   kernel.getResult(0));
+          b.create<cerebrashlo::fabric::YieldOp>(loc);
+        } else {
+          b.create<cerebrashlo::fabric::YieldOp>(
+              loc, mlir::ValueRange{kernel.getResult(0)});
+        }
+        // Record this op's outer rect.result so downstream ops can
+        // reference it.
+        if (!isLast)
+          opToRectResult[p.op] = rect.getResult(0);
       }
     }
-    b.create<cerebrashlo::fabric::YieldOp>(loc);
 
     // Remove the original func and any sibling funcs.
     llvm::SmallVector<mlir::Operation *> toErase;

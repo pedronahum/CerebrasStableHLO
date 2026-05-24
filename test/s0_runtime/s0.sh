@@ -18,6 +18,11 @@ TRANSLATE="${THIS_REPO}/build/bin/cerebrasstablehlo-translate"
 VM="${CS_VM:-cs_sdk}"
 INPUT_MLIR="${1:-${THIS_REPO}/test/StablehloToFabric/identity.mlir}"
 OUT_NAME="${2:-s0_identity}"
+# Optional --reference formula for kernel='pipeline' verification —
+# pass as REFERENCE=... in the environment, evaluated inside the
+# cs_python container with in0/in1/... in scope. Example:
+#   REFERENCE='((in0 + in1) * in2).ravel()' bash s0.sh chain.mlir s1_chain
+REFERENCE="${REFERENCE:-}"
 CSL_DIR="${THIS_REPO}/build/s0_csl/${OUT_NAME}"
 
 mkdir -p "${CSL_DIR}"
@@ -42,8 +47,13 @@ limactl shell "${VM}" -- bash -lc "cd '${REPO_PARENT}' && \
     --channels 1"
 
 echo "[s0] step 3/3: run + verify (cs_python inside ${VM})"
+REF_ARG=""
+if [[ -n "${REFERENCE}" ]]; then
+  REF_ARG="--reference '${REFERENCE}'"
+fi
 limactl shell "${VM}" -- bash -lc "cd '${REPO_PARENT}' && \
   cs_python CerebrasStableHLO/test/s0_runtime/run_program.py \
-    --artifact '${CSL_DIR}/out' --manifest '${CSL_DIR}/manifest.json'"
+    --artifact '${CSL_DIR}/out' --manifest '${CSL_DIR}/manifest.json' \
+    ${REF_ARG}"
 
 echo "[s0] done."

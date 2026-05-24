@@ -4,8 +4,8 @@
 // broadcasting yet. The error names the phase + the broadcasting
 // limitation so the user knows whether to wait for a later phase.
 
-// CHECK: error: --stablehlo-to-fabric (S1a): binary elementwise operands
-// CHECK-SAME: must share shape (no broadcasting)
+// CHECK: error: --stablehlo-to-fabric (S1a): stablehlo.add operands must
+// CHECK-SAME: share shape with the result (no broadcasting)
 module {
   func.func @main(%a: tensor<4xf32>, %b: tensor<3x4xf32>) -> tensor<3x4xf32> {
     %0 = "stablehlo.add"(%a, %b)
