@@ -1,0 +1,18 @@
+add_llvm_executable(cerebrasstablehlo-translate cerebrasstablehlo-translate.cpp)
+llvm_update_compile_flags(cerebrasstablehlo-translate)
+
+target_link_libraries(cerebrasstablehlo-translate
+  PRIVATE
+  CerebrasStableHLOStablehloImport
+  CerebrasStableHLOStablehloImportTransforms
+  CerebrasHLOFabric
+  CerebrasHLOFabricTransforms
+  CerebrasHLOEmit
+  MLIRFuncDialect
+  MLIRIR
+  MLIRParser
+  MLIRPass
+  MLIRSupport
+)
+
+mlir_check_all_link_libraries(cerebrasstablehlo-translate)
