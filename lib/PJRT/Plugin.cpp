@@ -38,6 +38,7 @@
 #include <cstring>
 #include <csignal>
 #include <execinfo.h>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -352,6 +353,13 @@ bool kindExpectsPredOperand(HostOp k) {
 bool isFloatLike(PJRT_Buffer_Type t) {
   return t == PJRT_Buffer_Type_F32 || t == PJRT_Buffer_Type_F64 ||
          t == PJRT_Buffer_Type_F16 || t == PJRT_Buffer_Type_BF16;
+}
+
+bool isIntegerLike(PJRT_Buffer_Type t) {
+  return t == PJRT_Buffer_Type_S8  || t == PJRT_Buffer_Type_U8  ||
+         t == PJRT_Buffer_Type_S16 || t == PJRT_Buffer_Type_U16 ||
+         t == PJRT_Buffer_Type_S32 || t == PJRT_Buffer_Type_U32 ||
+         t == PJRT_Buffer_Type_S64 || t == PJRT_Buffer_Type_U64;
 }
 
 // Forward declarations of half-precision packers (defined later, near the
@@ -1768,10 +1776,6 @@ std::string lowerOp(mlir::Operation &op,
       return "@" + funcName + ": 'stablehlo.constant' expects 0 operands, "
              "got " + std::to_string(op.getNumOperands()) + " at " +
              locString(&op);
-    if (!isFloatLike(result_elem))
-      return "@" + funcName + ": 'stablehlo.constant' v1 supports float "
-             "result types only (F32/F64/F16/BF16) — got PJRT id " +
-             std::to_string(result_elem) + " at " + locString(&op);
     auto valueAttr = op.getAttrOfType<mlir::DenseElementsAttr>("value");
     if (!valueAttr)
       return "@" + funcName + ": 'stablehlo.constant' missing required "
@@ -1779,9 +1783,9 @@ std::string lowerOp(mlir::Operation &op,
     if (valueAttr.getType() != op.getResult(0).getType())
       return "@" + funcName + ": 'stablehlo.constant' value attribute type "
              "must match the result type at " + locString(&op);
-    // Materialize bytes per dtype. F32 uses a fast getValues<float> path
-    // (also handles splat storage). F64 uses getValues<double>. F16/BF16 go
-    // via APFloat → f32 → packed bits.
+    // Materialize bytes per dtype. F32 uses getValues<float> (handles splat).
+    // F64 uses getValues<double>. F16/BF16 go via APFloat → f32 → packed
+    // bits. Integer / PRED types iterate APInt → raw bit-cast.
     size_t n = elementCount(result_dims);
     size_t bpe = elementBytes(result_elem);
     ins.constant_data.resize(n * bpe);
@@ -1802,8 +1806,8 @@ std::string lowerOp(mlir::Operation &op,
                           locString(&op);
         out_bytes[i++] = v;
       }
-    } else {
-      // F16 / BF16 — iterate as APFloat (handles splat too) and pack.
+    } else if (result_elem == PJRT_Buffer_Type_F16 ||
+               result_elem == PJRT_Buffer_Type_BF16) {
       uint16_t *out_bytes =
           reinterpret_cast<uint16_t *>(ins.constant_data.data());
       for (llvm::APFloat ap : valueAttr.getValues<llvm::APFloat>()) {
@@ -1819,6 +1823,31 @@ std::string lowerOp(mlir::Operation &op,
                           locString(&op);
         out_bytes[i++] = bits;
       }
+    } else if (result_elem == PJRT_Buffer_Type_PRED ||
+               result_elem == PJRT_Buffer_Type_S8 ||
+               result_elem == PJRT_Buffer_Type_U8 ||
+               result_elem == PJRT_Buffer_Type_S16 ||
+               result_elem == PJRT_Buffer_Type_U16 ||
+               result_elem == PJRT_Buffer_Type_S32 ||
+               result_elem == PJRT_Buffer_Type_U32 ||
+               result_elem == PJRT_Buffer_Type_S64 ||
+               result_elem == PJRT_Buffer_Type_U64) {
+      uint8_t *out_bytes = ins.constant_data.data();
+      for (llvm::APInt ap : valueAttr.getValues<llvm::APInt>()) {
+        if (i >= n) return "@" + funcName + ": 'stablehlo.constant' value "
+                          "has more elements than the tensor at " +
+                          locString(&op);
+        uint64_t raw = ap.getZExtValue();
+        if (bpe == 1)      out_bytes[i] = (uint8_t)raw;
+        else if (bpe == 2) reinterpret_cast<uint16_t *>(out_bytes)[i] = (uint16_t)raw;
+        else if (bpe == 4) reinterpret_cast<uint32_t *>(out_bytes)[i] = (uint32_t)raw;
+        else               reinterpret_cast<uint64_t *>(out_bytes)[i] = raw;
+        ++i;
+      }
+    } else {
+      return "@" + funcName + ": 'stablehlo.constant' unsupported result "
+             "dtype (PJRT id " + std::to_string(result_elem) + ") at " +
+             locString(&op);
     }
     if (i != n)
       return "@" + funcName + ": 'stablehlo.constant' value attribute "
@@ -2556,17 +2585,46 @@ std::string lowerOp(mlir::Operation &op,
       return "@" + funcName + ": 'stablehlo.gather' start_indices must be "
              "i32 or i64 at " + locString(&op);
 
+    // JAX serializes gather's dimension_numbers as a single
+    // #stablehlo.gather<...> struct attribute. After bytecode_to_text.py
+    // rewrites #stablehlo.NAME<INNER> → {INNER}, the rewritten attribute
+    // is a top-level DictionaryAttr named "dimension_numbers" with the
+    // four sub-fields stored as ArrayAttr<IntegerAttr>. Our own host-side
+    // tests pass each sub-field as a separate DenseI64ArrayAttr at the
+    // op level; support both. slice_sizes stays an array<i64: ...> at the
+    // op level in both forms.
+    auto dn_dict =
+        op.getAttrOfType<mlir::DictionaryAttr>("dimension_numbers");
     auto readDims = [&](const char *attr, std::vector<int64_t> &out)
         -> std::string {
-      auto a = op.getAttrOfType<mlir::DenseI64ArrayAttr>(attr);
+      mlir::Attribute a;
+      if (dn_dict) a = dn_dict.get(attr);
+      if (!a) a = op.getAttr(attr);
       if (!a)
-        return "@" + funcName + ": 'stablehlo.gather' missing "
-               "DenseI64ArrayAttr '" + std::string(attr) + "' (v1 expects "
-               "the dimension_numbers sub-fields as separate "
-               "array<i64: ...> attributes) at " + locString(&op);
-      llvm::ArrayRef<int64_t> r = a.asArrayRef();
-      out.assign(r.begin(), r.end());
-      return "";
+        return "@" + funcName + ": 'stablehlo.gather' missing '" +
+               std::string(attr) + "' (expected either a top-level "
+               "array<i64: ...> or a field inside a dimension_numbers={...} "
+               "dict) at " + locString(&op);
+      if (auto da = mlir::dyn_cast<mlir::DenseI64ArrayAttr>(a)) {
+        llvm::ArrayRef<int64_t> r = da.asArrayRef();
+        out.assign(r.begin(), r.end());
+        return "";
+      }
+      if (auto arr = mlir::dyn_cast<mlir::ArrayAttr>(a)) {
+        out.clear();
+        for (mlir::Attribute e : arr) {
+          auto ia = mlir::dyn_cast<mlir::IntegerAttr>(e);
+          if (!ia)
+            return "@" + funcName + ": 'stablehlo.gather' field '" +
+                   std::string(attr) + "' has non-integer element at " +
+                   locString(&op);
+          out.push_back(ia.getInt());
+        }
+        return "";
+      }
+      return "@" + funcName + ": 'stablehlo.gather' field '" +
+             std::string(attr) + "' has unsupported attribute kind at " +
+             locString(&op);
     };
     std::vector<int64_t> offset_dims, collapsed, smap, slice_sz;
     if (auto e = readDims("offset_dims", offset_dims); !e.empty()) return e;
@@ -2574,7 +2632,10 @@ std::string lowerOp(mlir::Operation &op,
       return e;
     if (auto e = readDims("start_index_map", smap); !e.empty()) return e;
     if (auto e = readDims("slice_sizes", slice_sz); !e.empty()) return e;
-    auto ivdAttr = op.getAttrOfType<mlir::IntegerAttr>("index_vector_dim");
+    mlir::Attribute ivd_attr;
+    if (dn_dict) ivd_attr = dn_dict.get("index_vector_dim");
+    if (!ivd_attr) ivd_attr = op.getAttr("index_vector_dim");
+    auto ivdAttr = mlir::dyn_cast_or_null<mlir::IntegerAttr>(ivd_attr);
     if (!ivdAttr)
       return "@" + funcName + ": 'stablehlo.gather' missing 'index_vector_"
              "dim' i64 attribute at " + locString(&op);
@@ -3235,9 +3296,10 @@ std::string lowerOp(mlir::Operation &op,
     if (need_pred && result_elem != PJRT_Buffer_Type_PRED)
       return "@" + funcName + ": '" + op_name.str() +
              "' result dtype must be PRED at " + locString(&op);
-    if (!need_pred && !isFloatLike(result_elem))
+    if (!need_pred && !isFloatLike(result_elem) &&
+        !isIntegerLike(result_elem))
       return "@" + funcName + ": '" + op_name.str() +
-             "' result dtype must be a float type (F32/F64/F16/BF16) at " +
+             "' result dtype must be a numeric type (float or integer) at " +
              locString(&op);
     for (mlir::Value operand : op.getOperands()) {
       std::vector<int64_t> opDims;
@@ -3381,10 +3443,72 @@ std::string analyzeModule(mlir::ModuleOp module, CompileResult &result) {
            std::to_string(entry.getBlocks().size());
   mlir::Block &body = entry.getBlocks().front();
 
-  for (mlir::Operation &op : body.without_terminator()) {
-    std::string err = lowerOp(op, ssa, funcName, result.program);
-    if (!err.empty()) return err;
-  }
+  // Inline-lower @main, recursing into func.call sites so private helpers
+  // (which JAX often emits — main calls @f) get inlined into the host
+  // bytecode rather than needing a real call instruction. The SSA map
+  // grows with the parent function's indices; for each callee we build a
+  // fresh map binding the callee's block args to the caller's operand SSA
+  // indices, walk the callee body, and on return write each callee return
+  // value's SSA index back into the parent map at the call's result Value.
+  std::function<std::string(mlir::Block &, llvm::DenseMap<mlir::Value, int> &,
+                            const std::string &)>
+      walkBlock;
+  walkBlock = [&](mlir::Block &blk,
+                  llvm::DenseMap<mlir::Value, int> &localSsa,
+                  const std::string &fname) -> std::string {
+    for (mlir::Operation &op : blk.without_terminator()) {
+      if (auto call = mlir::dyn_cast<mlir::func::CallOp>(&op)) {
+        auto callee = module.lookupSymbol<mlir::func::FuncOp>(call.getCallee());
+        if (!callee)
+          return "@" + fname + ": func.call to unknown callee '@" +
+                 call.getCallee().str() + "' at " + locString(&op);
+        if (callee.getBlocks().size() != 1)
+          return "@" + fname + ": callee '@" + callee.getName().str() +
+                 "' must have exactly one block at " + locString(&op);
+        if (callee.getNumArguments() != call.getNumOperands())
+          return "@" + fname + ": func.call to '@" +
+                 callee.getName().str() + "' operand count mismatch at " +
+                 locString(&op);
+        llvm::DenseMap<mlir::Value, int> calleeSsa;
+        for (mlir::BlockArgument carg : callee.getArguments()) {
+          mlir::Value v = call.getOperand(carg.getArgNumber());
+          auto it = localSsa.find(v);
+          if (it == localSsa.end())
+            return "@" + fname + ": func.call operand " +
+                   std::to_string(carg.getArgNumber()) +
+                   " is not a known SSA value at " + locString(&op);
+          calleeSsa[carg] = it->second;
+        }
+        mlir::Block &calleeBlk = callee.getBlocks().front();
+        if (auto err = walkBlock(calleeBlk, calleeSsa,
+                                 callee.getName().str()); !err.empty())
+          return err;
+        auto cret = mlir::dyn_cast<mlir::func::ReturnOp>(
+            calleeBlk.getTerminator());
+        if (!cret)
+          return "@" + fname + ": callee '@" + callee.getName().str() +
+                 "' must end in func.return at " + locString(&op);
+        if (cret.getNumOperands() != call.getNumResults())
+          return "@" + fname + ": func.call result count mismatch with "
+                 "callee return at " + locString(&op);
+        for (unsigned r = 0; r < call.getNumResults(); ++r) {
+          mlir::Value rv = cret.getOperand(r);
+          auto it = calleeSsa.find(rv);
+          if (it == calleeSsa.end())
+            return "@" + fname + ": callee return operand " +
+                   std::to_string(r) +
+                   " is not a known SSA value at " + locString(&op);
+          localSsa[call.getResult(r)] = it->second;
+        }
+        continue;
+      }
+      std::string err = lowerOp(op, localSsa, fname, result.program);
+      if (!err.empty()) return err;
+    }
+    return "";
+  };
+
+  if (auto err = walkBlock(body, ssa, funcName); !err.empty()) return err;
 
   mlir::Operation *term = body.getTerminator();
   auto ret = mlir::dyn_cast<mlir::func::ReturnOp>(term);
@@ -4046,10 +4170,22 @@ double readAsDouble(const uint8_t *data, size_t i, PJRT_Buffer_Type t) {
     return f16ToF32(reinterpret_cast<const uint16_t *>(data)[i]);
   case PJRT_Buffer_Type_BF16:
     return bf16ToF32(reinterpret_cast<const uint16_t *>(data)[i]);
+  case PJRT_Buffer_Type_S8:
+    return (double)reinterpret_cast<const int8_t *>(data)[i];
+  case PJRT_Buffer_Type_U8:
+    return (double)data[i];
+  case PJRT_Buffer_Type_S16:
+    return (double)reinterpret_cast<const int16_t *>(data)[i];
+  case PJRT_Buffer_Type_U16:
+    return (double)reinterpret_cast<const uint16_t *>(data)[i];
   case PJRT_Buffer_Type_S32:
     return (double)reinterpret_cast<const int32_t *>(data)[i];
+  case PJRT_Buffer_Type_U32:
+    return (double)reinterpret_cast<const uint32_t *>(data)[i];
   case PJRT_Buffer_Type_S64:
     return (double)reinterpret_cast<const int64_t *>(data)[i];
+  case PJRT_Buffer_Type_U64:
+    return (double)reinterpret_cast<const uint64_t *>(data)[i];
   case PJRT_Buffer_Type_PRED:
     return data[i] ? 1.0 : 0.0;
   default:
@@ -4071,12 +4207,30 @@ void writeFromDouble(uint8_t *data, size_t i, double v, PJRT_Buffer_Type t) {
   case PJRT_Buffer_Type_BF16:
     reinterpret_cast<uint16_t *>(data)[i] = f32ToBF16((float)v);
     break;
+  case PJRT_Buffer_Type_S8:
+    reinterpret_cast<int8_t *>(data)[i] = (int8_t)v;
+    break;
+  case PJRT_Buffer_Type_U8:
+    data[i] = (uint8_t)v;
+    break;
+  case PJRT_Buffer_Type_S16:
+    reinterpret_cast<int16_t *>(data)[i] = (int16_t)v;
+    break;
+  case PJRT_Buffer_Type_U16:
+    reinterpret_cast<uint16_t *>(data)[i] = (uint16_t)v;
+    break;
   case PJRT_Buffer_Type_S32:
     // Truncating cast — matches StableHLO float→int semantics (round to zero).
     reinterpret_cast<int32_t *>(data)[i] = (int32_t)v;
     break;
+  case PJRT_Buffer_Type_U32:
+    reinterpret_cast<uint32_t *>(data)[i] = (uint32_t)v;
+    break;
   case PJRT_Buffer_Type_S64:
     reinterpret_cast<int64_t *>(data)[i] = (int64_t)v;
+    break;
+  case PJRT_Buffer_Type_U64:
+    reinterpret_cast<uint64_t *>(data)[i] = (uint64_t)v;
     break;
   case PJRT_Buffer_Type_PRED:
     data[i] = v != 0.0 ? 1 : 0;
@@ -5258,8 +5412,9 @@ void runProgram(const ProgramFragment &program,
     case HostOp::Minimum:
     case HostOp::Power:
     case HostOp::Atan2:
-      // Fast path for f32; generic path for f16/bf16/f64. The validator
-      // enforces operand+result share a single float type.
+      // Fast path for f32; generic path (double-routed) for f16/bf16/f64
+      // and for integer dtypes (S8…U64). The validator enforces operand
+      // and result share the same numeric type.
       if (result->element_type == PJRT_Buffer_Type_F32)
         execBinaryF32(*ssa_view[ins.operand_ssa[0]],
                       *ssa_view[ins.operand_ssa[1]], *result, ins.kind);
