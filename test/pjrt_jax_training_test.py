@@ -100,9 +100,9 @@ def main() -> int:
         params = step(params, tokens, targets, jnp.float32(0.1))
     final_loss = float(loss_fn(params, tokens, targets))
     print(f"final loss:   {final_loss:.4f}")
-    if final_loss > initial_loss * 0.75:
+    if final_loss > initial_loss * 0.1:
         print(f"  BAD: loss didn't decrease enough "
-              f"(want <= {initial_loss * 0.75:.4f})")
+              f"(want <= {initial_loss * 0.1:.4f})")
         return 1
     print("ALL OK — 2-layer transformer trained end-to-end via grad+jit")
     return 0

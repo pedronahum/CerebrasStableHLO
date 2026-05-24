@@ -463,6 +463,13 @@ struct HostInstruction {
   std::vector<int64_t> inserted_window_dims;
   std::vector<int64_t> scatter_dims_to_operand_dims;
   int64_t scatter_index_vector_dim = 0;
+  // Batched scatter (StableHLO ≥ 1.0): operand dims in
+  // `input_batching_dims` are matched 1:1 with scatter_indices dims in
+  // `scatter_indices_batching_dims`. The executor copies the batching
+  // position from scatter_indices into the operand index instead of
+  // reading it from the index vector. Empty in the non-batched case.
+  std::vector<int64_t> input_batching_dims;
+  std::vector<int64_t> scatter_indices_batching_dims;
   // For HostOp::ReduceWindow*: per-axis window shape and stride. v1
   // requires same rank as input and no dilation. Padding is supported as
   // pairs of (low, high) per axis; padded positions contribute the init
@@ -3589,6 +3596,8 @@ std::string lowerOp(mlir::Operation &op,
     ins.inserted_window_dims = iwd;
     ins.scatter_dims_to_operand_dims = sdtod;
     ins.scatter_index_vector_dim = ivd;
+    ins.input_batching_dims = std::move(input_batching_dims);
+    ins.scatter_indices_batching_dims = std::move(sci_batching_dims);
     ins.slice_sizes = up_dims;  // reused field; we need updates shape at runtime
     break;
   }
@@ -5228,7 +5237,10 @@ void execScatterF32(const BufferImpl &input, const BufferImpl &scatter_indices,
                     const std::vector<int64_t> &update_window_dims,
                     const std::vector<int64_t> &inserted_window_dims,
                     const std::vector<int64_t> &scatter_dims_to_operand_dims,
-                    int64_t index_vector_dim, bool accumulate) {
+                    int64_t index_vector_dim,
+                    const std::vector<int64_t> &input_batching_dims,
+                    const std::vector<int64_t> &scatter_indices_batching_dims,
+                    bool accumulate) {
   out.data = input.data;
   float *pout = reinterpret_cast<float *>(out.data.data());
   const float *pup = reinterpret_cast<const float *>(updates.data.data());
@@ -5290,9 +5302,17 @@ void execScatterF32(const BufferImpl &input, const BufferImpl &scatter_indices,
         idx_vec[k] = readIndex(flat_si);
       }
     }
-    // Build op_idx: scattered dims come from idx_vec (clamped), inserted dims
-    // get 0 (their up_dim was 1 in the window), and non-inserted non-
-    // scattered dims come from the window position via update_window_dims.
+    // Build op_idx: scattered dims come from idx_vec (clamped), inserted
+    // dims get 0 (their up_dim was 1 in the window), batching dims come
+    // from the matched scatter_indices batching position, and other dims
+    // come from the corresponding update window dim.
+    std::vector<bool> isOpBatch(Rop, false);
+    for (size_t k = 0; k < input_batching_dims.size(); ++k) {
+      int64_t d_op = input_batching_dims[k];
+      int64_t d_si = scatter_indices_batching_dims[k];
+      op_idx[d_op] = si_idx[d_si];
+      isOpBatch[d_op] = true;
+    }
     for (size_t k = 0; k < scatter_dims_to_operand_dims.size(); ++k) {
       int64_t d = scatter_dims_to_operand_dims[k];
       int64_t v = idx_vec[k];
@@ -5303,12 +5323,13 @@ void execScatterF32(const BufferImpl &input, const BufferImpl &scatter_indices,
     {
       size_t w_i = 0;
       for (int64_t i = 0; i < Rop; ++i) {
-        if (isScattered[i] || isInsertedWin[i]) {
-          if (isInsertedWin[i] && !isScattered[i]) op_idx[i] = 0;
+        if (isScattered[i] || isInsertedWin[i] || isOpBatch[i]) {
+          if (isInsertedWin[i] && !isScattered[i] && !isOpBatch[i])
+            op_idx[i] = 0;
           continue;
         }
-        // Non-scattered, non-inserted operand dim — comes from a window dim
-        // of updates (the w_i-th update_window_dim in order).
+        // Non-scattered, non-inserted, non-batching operand dim — comes
+        // from a window dim of updates (the w_i-th update_window_dim).
         if (w_i >= update_window_dims.size()) {
           op_idx[i] = 0;
         } else {
@@ -6525,7 +6546,9 @@ void runProgram(const ProgramFragment &program,
         execScatterF32(in, si, up, *result, ins.update_window_dims,
                        ins.inserted_window_dims,
                        ins.scatter_dims_to_operand_dims,
-                       ins.scatter_index_vector_dim, acc);
+                       ins.scatter_index_vector_dim,
+                       ins.input_batching_dims,
+                       ins.scatter_indices_batching_dims, acc);
       } else {
         BufferImpl in_f32 = convertToF32(in);
         BufferImpl up_f32 = convertToF32(up);
@@ -6535,7 +6558,9 @@ void runProgram(const ProgramFragment &program,
         execScatterF32(in_f32, si, up_f32, res_f32, ins.update_window_dims,
                        ins.inserted_window_dims,
                        ins.scatter_dims_to_operand_dims,
-                       ins.scatter_index_vector_dim, acc);
+                       ins.scatter_index_vector_dim,
+                       ins.input_batching_dims,
+                       ins.scatter_indices_batching_dims, acc);
         convertFromF32(res_f32, *result);
       }
       break;

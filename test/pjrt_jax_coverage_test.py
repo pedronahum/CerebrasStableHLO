@@ -271,6 +271,22 @@ def main() -> int:
     h_fn = jax.jit(jax.hessian(lambda v: jnp.sum(v ** 2)))
     check("hessian", h_fn(jnp.array([1., 2, 3])), 2 * np.eye(3, dtype=np.float32))
 
+    # --- Cross-entropy gradient via take_along_axis → scatter with batching
+    # dims (the form JAX produces for label-indexed losses). This was the
+    # primary failure mode that broke transformer training.
+    def xent_loss(logits, labels):
+        log_probs = jax.nn.log_softmax(logits)
+        return -jnp.mean(
+            jnp.take_along_axis(log_probs, labels[:, None], axis=-1))
+    xent_logits = jnp.array([[2., 1, 0], [0, 1, 2]])
+    xent_labels = jnp.array([0, 2], dtype=jnp.int32)
+    xent_grad = jax.grad(xent_loss)(xent_logits, xent_labels)
+    xent_sm = np.asarray(jax.nn.softmax(xent_logits))
+    xent_oh = np.zeros_like(xent_sm)
+    xent_oh[0, 0] = 1
+    xent_oh[1, 2] = 1
+    check("xent_grad", xent_grad, (xent_sm - xent_oh) / 2)
+
     print()
     if _FAILED:
         print(f"FAILED ({len(_FAILED)}): {_FAILED}")
