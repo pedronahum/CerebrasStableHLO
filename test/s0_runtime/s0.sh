@@ -43,7 +43,7 @@ limactl shell "${VM}" -- bash -lc "cd '${REPO_PARENT}' && \
 
 echo "[s0] step 3/3: run + verify (cs_python inside ${VM})"
 limactl shell "${VM}" -- bash -lc "cd '${REPO_PARENT}' && \
-  cs_python CerebrasStableHLO/test/s0_runtime/run_identity.py \
+  cs_python CerebrasStableHLO/test/s0_runtime/run_program.py \
     --artifact '${CSL_DIR}/out' --manifest '${CSL_DIR}/manifest.json'"
 
 echo "[s0] done."
