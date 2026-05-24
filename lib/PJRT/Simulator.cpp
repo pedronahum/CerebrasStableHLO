@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string>
 #include <sys/wait.h>
@@ -212,7 +213,15 @@ std::string compile(const std::string &mlirSource,
   std::string translateBin =
       getEnvOr("CEREBRASSTABLEHLO_TRANSLATE",
                buildRoot + "/bin/cerebrasstablehlo-translate");
-  int rc = runSubprocess({translateBin, mlirPath, "-o", cslDir}, log);
+  // Default fabric_dims chosen so a ~12-rect transformer block fits with
+  // its routes; override per-test via CEREBRASSTABLEHLO_FABRIC_DIMS for
+  // bigger graphs. The host I/O reserves the first four columns, so the
+  // effective usable width is W-4.
+  std::string fabricDims =
+      getEnvOr("CEREBRASSTABLEHLO_FABRIC_DIMS", "32,12");
+  int rc = runSubprocess(
+      {translateBin, mlirPath, "-o", cslDir, "--fabric-dims", fabricDims},
+      log);
   if (rc != 0)
     return "simulator: cerebrasstablehlo-translate failed (exit " +
            std::to_string(rc) + "):\n" + log;
@@ -289,11 +298,22 @@ std::string compile(const std::string &mlirSource,
 std::string execute(const Artifact &art,
                     const std::vector<std::vector<uint8_t>> &inputs,
                     std::vector<std::vector<uint8_t>> &outputs) {
-  if (inputs.size() != art.inputs.size())
+  // The graph composer emits one manifest entry per (rect, host input);
+  // when a single JAX block-arg feeds multiple rects (e.g. the residual
+  // input that's read at both the LayerNorm and the trailing @add), the
+  // same `inN` name appears more than once. Dedup by name so PJRT
+  // Execute sees the JAX-arity count.
+  std::vector<std::string> uniqueNames;
+  {
+    std::set<std::string> seen;
+    for (const auto &b : art.inputs)
+      if (seen.insert(b.name).second) uniqueNames.push_back(b.name);
+  }
+  if (inputs.size() != uniqueNames.size())
     return "simulator execute: argument count " +
            std::to_string(inputs.size()) +
            " mismatches manifest input count " +
-           std::to_string(art.inputs.size());
+           std::to_string(uniqueNames.size());
   // Build directory: sibling of artifactDir.
   fs::path artPath(art.artifactDir);
   std::string workDir =
@@ -302,10 +322,13 @@ std::string execute(const Artifact &art,
   std::string outputDir = workDir + "/outputs";
   fs::create_directories(inputDir);
   fs::create_directories(outputDir);
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    std::ofstream f(inputDir + "/" + art.inputs[i].name + ".bin",
+  // Write one .bin per unique input name. The simulator-side runner
+  // h2d's each manifest entry separately but uses the same .bin file
+  // for repeated names (matching by name on disk).
+  for (size_t i = 0; i < uniqueNames.size(); ++i) {
+    std::ofstream f(inputDir + "/" + uniqueNames[i] + ".bin",
                     std::ios::binary);
-    if (!f) return "simulator: could not write input " + art.inputs[i].name;
+    if (!f) return "simulator: could not write input " + uniqueNames[i];
     f.write(reinterpret_cast<const char *>(inputs[i].data()),
             (std::streamsize)inputs[i].size());
   }

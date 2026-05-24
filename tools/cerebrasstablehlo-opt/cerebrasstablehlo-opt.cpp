@@ -9,9 +9,11 @@
 // parsed StableHLO to a placed-and-colored fabric.program.
 //
 //===----------------------------------------------------------------------===//
+#include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
+#include "mlir/Transforms/Passes.h"
 
 #include "cerebrashlo/Dialect/Fabric/IR/FabricDialect.h"
 #include "cerebrashlo/Dialect/Fabric/Transforms/Passes.h"
@@ -23,9 +25,13 @@ int main(int argc, char **argv) {
   registry.insert<cerebrashlo::fabric::FabricDialect>();
   registry.insert<cerebrasstablehlo::stablehloimport::StablehloImportDialect>();
   registry.insert<mlir::func::FuncDialect>();
+  // Match the translate pipeline so `--inline` works in opt too.
+  mlir::func::registerInlinerExtension(registry);
 
   cerebrashlo::fabric::registerFabricPasses();
   cerebrasstablehlo::stablehloimport::registerStablehloImportPasses();
+  // --inline is part of the standard MLIR transforms pass family.
+  mlir::registerTransformsPasses();
 
   return mlir::asMainReturnCode(mlir::MlirOptMain(
       argc, argv, "CerebrasStableHLO optimizer driver\n", registry));

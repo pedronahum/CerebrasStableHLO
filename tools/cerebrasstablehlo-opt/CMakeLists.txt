@@ -8,6 +8,8 @@ target_link_libraries(cerebrasstablehlo-opt
   CerebrasHLOFabric
   CerebrasHLOFabricTransforms
   MLIRFuncDialect
+  MLIRFuncInlinerExtension
+  MLIRTransforms
   MLIRIR
   MLIRParser
   MLIRSupport
