@@ -287,6 +287,31 @@ def main() -> int:
     xent_oh[1, 2] = 1
     check("xent_grad", xent_grad, (xent_sm - xent_oh) / 2)
 
+    # --- More end-to-end patterns ---
+    # value_and_grad with has_aux
+    def f_aux(v):
+        return jnp.sum(v ** 2), v.shape
+    val, g_va = jax.value_and_grad(f_aux, has_aux=True)(jnp.array([1., 2, 3]))
+    check("value_and_grad_has_aux_val", val[0], np.float32(14.0))
+    check("value_and_grad_has_aux_grad", g_va, np.array([2., 4, 6]))
+    # Cumulative max via reduce_window with -inf init.
+    check("cummax",
+          jax.lax.cummax(jnp.array([3., 1, 4, 1, 5, 9, 2, 6])),
+          np.array([3., 3, 4, 4, 5, 9, 9, 9]))
+    # Batched matmul through einsum (uses dot_general with batching dims).
+    A3 = jnp.array(rng.standard_normal((2, 3, 4)).astype(np.float32))
+    B3 = jnp.array(rng.standard_normal((2, 4, 3)).astype(np.float32))
+    check("batched_matmul",
+          jnp.einsum('bij,bjk->bik', A3, B3),
+          np.einsum('bij,bjk->bik', np.asarray(A3), np.asarray(B3)))
+    # vmap with multiple in_axes
+    def per_ex_loss(xb, wb):
+        return jnp.sum((xb @ wb) ** 2)
+    xb = jnp.array(rng.standard_normal((3, 2, 4)).astype(np.float32))
+    wb = jnp.array(rng.standard_normal((3, 4, 1)).astype(np.float32))
+    per_ex = jax.vmap(per_ex_loss)(xb, wb)
+    check("vmap_multi_in_axes", per_ex.shape, (3,))
+
     print()
     if _FAILED:
         print(f"FAILED ({len(_FAILED)}): {_FAILED}")
