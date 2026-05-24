@@ -264,6 +264,17 @@ enum class HostOp {
   // + return. Direction baked into HostOp variant.
   SortAsc,
   SortDesc,
+  // Sort along an axis with an arbitrary body. The body is stored as a
+  // ProgramFragment that takes 2 scalar operands and returns a PRED
+  // scalar; the executor runs it for every pairwise comparison. Used
+  // when the body has more than a single stablehlo.compare (e.g. JAX's
+  // NaN-canonicalizing total-order sort body).
+  SortByBody,
+  // Variadic sort: N inputs, N outputs, body takes 2N scalar args (a_0,
+  // b_0, a_1, b_1, …) returning a PRED. Used by jnp.argsort (sorts
+  // values + carries indices) and other multi-key sorts. The body is
+  // stored in body_program; result_ssas has N entries.
+  SortVariadic,
   // Variadic-state loop: while cond(state) { state = body(state) }. Both
   // regions execute as nested ProgramFragments. v1 supports any state arity.
   While,
@@ -2068,6 +2079,83 @@ std::string lowerOp(mlir::Operation &op,
   // goes through the recognizer below, which fast-paths add/mul/max/min.
   if (op_name == "stablehlo.reduce" && op.getNumResults() > 1)
     return lowerReduceVariadic(op, ssa, funcName, program);
+  // Variadic stablehlo.sort — N>1 results → multi-tensor co-sort
+  // (argsort lowers to this, sorting an iota alongside the values).
+  if (op_name == "stablehlo.sort" && op.getNumResults() > 1) {
+    unsigned NR = op.getNumResults();
+    if (op.getNumOperands() != NR)
+      return "@" + funcName + ": 'stablehlo.sort' variadic expects N "
+             "operands matching N results at " + locString(&op);
+    if (op.getNumRegions() != 1)
+      return "@" + funcName + ": 'stablehlo.sort' needs 1 body region at " +
+             locString(&op);
+    // Each operand must have the same shape; result shapes match operand
+    // shapes; dtypes may differ across slots.
+    std::vector<int64_t> sh0;
+    std::vector<PJRT_Buffer_Type> elems(NR);
+    for (unsigned k = 0; k < NR; ++k) {
+      std::vector<int64_t> d;
+      PJRT_Buffer_Type t;
+      std::string e;
+      if (!extractTensor(op.getOperand(k).getType(), d, t, e))
+        return "@" + funcName + ": 'stablehlo.sort' operand " +
+               std::to_string(k) + ": " + e + " at " + locString(&op);
+      if (k == 0) sh0 = d;
+      else if (d != sh0)
+        return "@" + funcName + ": 'stablehlo.sort' all inputs must share "
+               "the same shape at " + locString(&op);
+      std::vector<int64_t> rd;
+      PJRT_Buffer_Type rt;
+      if (!extractTensor(op.getResult(k).getType(), rd, rt, e))
+        return "@" + funcName + ": 'stablehlo.sort' result " +
+               std::to_string(k) + ": " + e + " at " + locString(&op);
+      if (rd != d || rt != t)
+        return "@" + funcName + ": 'stablehlo.sort' result " +
+               std::to_string(k) + " shape/dtype must match its operand at " +
+               locString(&op);
+      elems[k] = t;
+    }
+    int64_t R = (int64_t)sh0.size();
+    auto dimAttr = op.getAttrOfType<mlir::IntegerAttr>("dimension");
+    int64_t axis = dimAttr ? dimAttr.getInt() : R - 1;
+    if (axis < 0) axis = R + axis;
+    if (axis < 0 || axis >= R)
+      return "@" + funcName + ": 'stablehlo.sort' dimension out of range at "
+             + locString(&op);
+
+    HostInstruction ins;
+    ins.kind = HostOp::SortVariadic;
+    for (unsigned k = 0; k < NR; ++k) {
+      auto it = ssa.find(op.getOperand(k));
+      if (it == ssa.end())
+        return "@" + funcName + ": 'stablehlo.sort' operand " +
+               std::to_string(k) + " is not a known SSA value at " +
+               locString(&op);
+      ins.operand_ssa.push_back(it->second);
+    }
+    ins.input_dims = sh0;
+    ins.per_result_elem = elems;
+    for (unsigned k = 0; k < NR; ++k) ins.per_result_dims.push_back(sh0);
+    ins.sort_dimension = axis;
+    ins.body_program = std::make_shared<ProgramFragment>();
+    if (auto e = lowerRegionWithCaptures(
+            op.getRegion(0), funcName + " sort body", ssa,
+            *ins.body_program, ins.while_body_captures); !e.empty())
+      return e;
+    if (ins.body_program->output_ssa.size() != 1)
+      return "@" + funcName + ": 'stablehlo.sort' body must return 1 PRED "
+             "scalar at " + locString(&op);
+    for (unsigned k = 0; k < NR; ++k) {
+      int sid = program.num_ssa++;
+      ins.result_ssas.push_back(sid);
+      ssa[op.getResult(k)] = sid;
+    }
+    ins.result_ssa = ins.result_ssas[0];
+    ins.dims = sh0;
+    ins.elem_type = elems[0];
+    program.instructions.push_back(std::move(ins));
+    return "";
+  }
   // Layout / sharding annotations that JAX sometimes leaks into the
   // module (sdy.sharding_constraint, stablehlo.optimization_barrier).
   // For single-device execution they're identity passthroughs — record
@@ -2085,6 +2173,76 @@ std::string lowerOp(mlir::Operation &op,
                "' operand " + std::to_string(i) +
                " is not a known SSA value at " + locString(&op);
       ssa[op.getResult(i)] = it->second;
+    }
+    return "";
+  }
+  // stablehlo.composite wraps a high-level op (e.g. chlo.top_k) and
+  // names a `decomposition` function with the explicit implementation.
+  // Treat it as a func.call into that decomposition.
+  if (op_name == "stablehlo.composite") {
+    auto sym = op.getAttrOfType<mlir::FlatSymbolRefAttr>("decomposition");
+    if (!sym)
+      return "@" + funcName + ": 'stablehlo.composite' missing 'decomposition' "
+             "symbol at " + locString(&op);
+    mlir::Operation *parent = &op;
+    while (parent && !mlir::isa<mlir::ModuleOp>(parent))
+      parent = parent->getParentOp();
+    if (!parent)
+      return "@" + funcName + ": composite has no enclosing module at " +
+             locString(&op);
+    auto module = mlir::cast<mlir::ModuleOp>(parent);
+    auto callee = module.lookupSymbol<mlir::func::FuncOp>(sym.getValue());
+    if (!callee)
+      return "@" + funcName + ": composite decomposition '@" +
+             sym.getValue().str() + "' not found at " + locString(&op);
+    // Build a synthetic func.call by mapping callee block args to
+    // composite operands and running the callee body; this reuses the
+    // existing inliner via a hand-rolled loop (we can't easily construct
+    // a func::CallOp here without builders).
+    if (callee.getBlocks().size() != 1)
+      return "@" + funcName + ": composite decomposition must have one "
+             "block at " + locString(&op);
+    if (callee.getNumArguments() != op.getNumOperands())
+      return "@" + funcName + ": composite decomposition arity mismatch at " +
+             locString(&op);
+    llvm::DenseMap<mlir::Value, int> calleeSsa;
+    for (mlir::BlockArgument carg : callee.getArguments()) {
+      mlir::Value v = op.getOperand(carg.getArgNumber());
+      auto it = ssa.find(v);
+      if (it == ssa.end())
+        return "@" + funcName + ": composite operand " +
+               std::to_string(carg.getArgNumber()) +
+               " is not a known SSA value at " + locString(&op);
+      calleeSsa[carg] = it->second;
+    }
+    mlir::Block &calleeBlk = callee.getBlocks().front();
+    mlir::Operation *term = nullptr;
+    for (mlir::Operation &cop : calleeBlk.getOperations()) {
+      if (mlir::isa<mlir::func::ReturnOp>(&cop)) { term = &cop; break; }
+      if (auto nested = mlir::dyn_cast<mlir::func::CallOp>(&cop)) {
+        if (auto e = inlineFuncCall(nested, calleeSsa,
+                                    callee.getName().str(), program);
+            !e.empty()) return e;
+        continue;
+      }
+      if (auto e = lowerOp(cop, calleeSsa, callee.getName().str(), program);
+          !e.empty()) return e;
+    }
+    if (!term)
+      return "@" + funcName + ": composite decomposition missing "
+             "func.return at " + locString(&op);
+    auto cret = mlir::cast<mlir::func::ReturnOp>(term);
+    if (cret.getNumOperands() != op.getNumResults())
+      return "@" + funcName + ": composite result count mismatch with "
+             "decomposition return at " + locString(&op);
+    for (unsigned r = 0; r < op.getNumResults(); ++r) {
+      mlir::Value rv = cret.getOperand(r);
+      auto it = calleeSsa.find(rv);
+      if (it == calleeSsa.end())
+        return "@" + funcName + ": composite decomposition return " +
+               std::to_string(r) + " is not a known SSA value at " +
+               locString(&op);
+      ssa[op.getResult(r)] = it->second;
     }
     return "";
   }
@@ -3183,33 +3341,59 @@ std::string lowerOp(mlir::Operation &op,
         return "@" + funcName + ": 'stablehlo.sort' body arg dtype must "
                "match input dtype at " + locString(&op);
     }
-    if (body.getOperations().size() != 2)
-      return "@" + funcName + ": 'stablehlo.sort' body must contain exactly "
-             "one stablehlo.compare + return (v1) at " + locString(&op);
-    mlir::Operation &inner = body.front();
-    mlir::Operation *term = body.getTerminator();
-    if (inner.getName().getStringRef() != "stablehlo.compare")
-      return "@" + funcName + ": 'stablehlo.sort' body inner op must be "
-             "stablehlo.compare at " + locString(&inner);
-    if (term->getName().getStringRef() != "stablehlo.return" ||
-        term->getNumOperands() != 1 ||
-        term->getOperand(0) != inner.getResult(0))
-      return "@" + funcName + ": 'stablehlo.sort' body return must hand back "
-             "the compare result at " + locString(term);
-    auto dirAttr = inner.getAttrOfType<mlir::StringAttr>(
-        "comparison_direction");
-    if (!dirAttr)
-      return "@" + funcName + ": 'stablehlo.sort' compare missing "
-             "'comparison_direction' StringAttr at " + locString(&inner);
-    llvm::StringRef d = dirAttr.getValue();
-    if (d == "LT")
-      ins.kind = HostOp::SortAsc;
-    else if (d == "GT")
-      ins.kind = HostOp::SortDesc;
-    else
-      return "@" + funcName + ": 'stablehlo.sort' v1 only recognizes LT "
-             "(ascending) / GT (descending) compares (got '" + d.str() +
-             "') at " + locString(&inner);
+    // Two paths: the fast direct-compare body, and the generic
+    // "run body as comparator" path for the multi-op bodies JAX produces
+    // (NaN canonicalization, total-order tie-breaking, …).
+    mlir::Operation *term = nullptr;
+    int op_count = 0;
+    mlir::Operation *inner_only = nullptr;
+    for (mlir::Operation &b : body.getOperations()) {
+      if (b.getName().getStringRef() == "stablehlo.return") {
+        term = &b;
+      } else {
+        ++op_count;
+        if (op_count == 1) inner_only = &b;
+      }
+    }
+    if (!term)
+      return "@" + funcName + ": 'stablehlo.sort' body missing "
+             "stablehlo.return at " + locString(&op);
+    bool simple_body = op_count == 1 &&
+                       inner_only->getName().getStringRef() ==
+                           "stablehlo.compare" &&
+                       term->getNumOperands() == 1 &&
+                       term->getOperand(0) == inner_only->getResult(0);
+    if (simple_body) {
+      auto dirAttr = inner_only->getAttrOfType<mlir::StringAttr>(
+          "comparison_direction");
+      if (!dirAttr)
+        return "@" + funcName + ": 'stablehlo.sort' compare missing "
+               "'comparison_direction' StringAttr at " + locString(inner_only);
+      llvm::StringRef d = dirAttr.getValue();
+      if (d == "LT")
+        ins.kind = HostOp::SortAsc;
+      else if (d == "GT")
+        ins.kind = HostOp::SortDesc;
+      else
+        simple_body = false;  // fall through to generic path
+    }
+    if (!simple_body) {
+      // Generic comparator: lower the body region into a ProgramFragment
+      // and use it at runtime as a pairwise comparator. The body may
+      // implicitly capture outer constants (JAX's NaN-canonicalizing
+      // sort body does), so use lowerRegionWithCaptures and stash the
+      // capture indices in while_body_captures (re-used here — the
+      // executor reads it via that name).
+      ins.kind = HostOp::SortByBody;
+      ins.body_program = std::make_shared<ProgramFragment>();
+      if (auto e = lowerRegionWithCaptures(
+              op.getRegion(0), funcName + " sort body", ssa,
+              *ins.body_program, ins.while_body_captures); !e.empty())
+        return e;
+      if (ins.body_program->output_ssa.size() != 1)
+        return "@" + funcName + ": 'stablehlo.sort' body must return exactly "
+               "1 PRED scalar at " + locString(&op);
+    }
     ins.sort_dimension = axis;
     break;
   }
@@ -5885,6 +6069,134 @@ void runProgram(const ProgramFragment &program,
       }
       continue;
     }
+    if (ins.kind == HostOp::SortVariadic) {
+      // Variadic sort: sort the indices once via the body comparator
+      // (which reads from every input), then permute every input tensor
+      // accordingly along `sort_dimension`. The body's args are
+      // interleaved (a_0, b_0, a_1, b_1, …), preceded by any implicit
+      // captures stored in while_body_captures.
+      size_t N = ins.result_ssas.size();
+      const std::vector<int64_t> &dims = ins.input_dims;
+      int64_t R = (int64_t)dims.size();
+      int64_t axis = ins.sort_dimension;
+      size_t axis_len = (size_t)dims[axis];
+      // Per-axis stride in element units.
+      auto stride_of = [&](int64_t d) {
+        size_t s = 1;
+        for (int64_t i = d + 1; i < R; ++i) s *= (size_t)dims[i];
+        return s;
+      };
+      size_t stride = stride_of(axis);
+      // Each input has a different bpe.
+      std::vector<size_t> bpe_per(N);
+      for (size_t k = 0; k < N; ++k)
+        bpe_per[k] = elementBytes(ins.per_result_elem[k]);
+
+      // Allocate N outputs (initialized from inputs; we'll permute in-place).
+      std::vector<std::unique_ptr<BufferImpl>> outs(N);
+      for (size_t k = 0; k < N; ++k) {
+        outs[k] = std::make_unique<BufferImpl>();
+        outs[k]->dims = dims;
+        outs[k]->element_type = ins.per_result_elem[k];
+        outs[k]->data = ssa_view[ins.operand_ssa[k]]->data;
+        outs[k]->device = device_handle;
+        outs[k]->memory = memory_handle;
+      }
+
+      // Scratch scalar buffers for body args: one (a, b) pair per input.
+      std::vector<std::unique_ptr<BufferImpl>> ascr(N), bscr(N);
+      for (size_t k = 0; k < N; ++k) {
+        ascr[k] = std::make_unique<BufferImpl>();
+        ascr[k]->dims = {};
+        ascr[k]->element_type = ins.per_result_elem[k];
+        ascr[k]->data.assign(bpe_per[k], 0);
+        ascr[k]->device = device_handle;
+        ascr[k]->memory = memory_handle;
+        bscr[k] = std::make_unique<BufferImpl>();
+        bscr[k]->dims = {};
+        bscr[k]->element_type = ins.per_result_elem[k];
+        bscr[k]->data.assign(bpe_per[k], 0);
+        bscr[k]->device = device_handle;
+        bscr[k]->memory = memory_handle;
+      }
+
+      size_t Kc = ins.while_body_captures.size();
+      std::vector<int64_t> kept_dims;
+      for (int64_t i = 0; i < R; ++i)
+        if (i != axis) kept_dims.push_back(dims[i]);
+      size_t n_kept = 1;
+      for (int64_t d : kept_dims) n_kept *= (size_t)d;
+      std::vector<int64_t> out_idx(kept_dims.size(), 0);
+      for (size_t prefix = 0; prefix < n_kept; ++prefix) {
+        // Base offset (element units, indexed at axis=0 along the sort axis).
+        size_t base = 0;
+        {
+          size_t s = 1;
+          size_t kept_pos = kept_dims.size();
+          for (int64_t i = R - 1; i >= 0; --i) {
+            if (i == axis) { s *= (size_t)dims[i]; continue; }
+            --kept_pos;
+            base += (size_t)out_idx[kept_pos] * s;
+            s *= (size_t)dims[i];
+          }
+        }
+        std::vector<size_t> order(axis_len);
+        for (size_t i = 0; i < axis_len; ++i) order[i] = i;
+        std::stable_sort(order.begin(), order.end(),
+                         [&](size_t a, size_t b) {
+          // Load scalars from each input.
+          for (size_t k = 0; k < N; ++k) {
+            std::memcpy(ascr[k]->data.data(),
+                        outs[k]->data.data() + (base + a * stride) * bpe_per[k],
+                        bpe_per[k]);
+            std::memcpy(bscr[k]->data.data(),
+                        outs[k]->data.data() + (base + b * stride) * bpe_per[k],
+                        bpe_per[k]);
+          }
+          std::vector<const BufferImpl *> bv(
+              ins.body_program->num_ssa, nullptr);
+          std::vector<std::unique_ptr<BufferImpl>> bo(
+              ins.body_program->num_ssa);
+          for (size_t kc = 0; kc < Kc; ++kc)
+            bv[kc] = ssa_view[ins.while_body_captures[kc]];
+          // StableHLO body args are interleaved: (a_0, b_0, a_1, b_1, …).
+          for (size_t k = 0; k < N; ++k) {
+            bv[Kc + 2 * k    ] = ascr[k].get();
+            bv[Kc + 2 * k + 1] = bscr[k].get();
+          }
+          runProgram(*ins.body_program, bv, bo, device_handle, memory_handle);
+          const BufferImpl &pred = *bv[ins.body_program->output_ssa[0]];
+          return !pred.data.empty() && pred.data[0];
+        });
+        // Permute each input's slice by `order` into a temp, then copy back.
+        for (size_t k = 0; k < N; ++k) {
+          std::vector<uint8_t> sorted_axis(axis_len * bpe_per[k]);
+          for (size_t i = 0; i < axis_len; ++i)
+            std::memcpy(sorted_axis.data() + i * bpe_per[k],
+                        outs[k]->data.data() +
+                            (base + order[i] * stride) * bpe_per[k],
+                        bpe_per[k]);
+          for (size_t i = 0; i < axis_len; ++i)
+            std::memcpy(outs[k]->data.data() +
+                            (base + i * stride) * bpe_per[k],
+                        sorted_axis.data() + i * bpe_per[k], bpe_per[k]);
+        }
+        if (!kept_dims.empty()) {
+          int d = (int)kept_dims.size() - 1;
+          while (d >= 0) {
+            if (++out_idx[d] < kept_dims[d]) break;
+            out_idx[d] = 0;
+            --d;
+          }
+        }
+      }
+      for (size_t k = 0; k < N; ++k) {
+        int sid = ins.result_ssas[k];
+        ssa_view[sid] = outs[k].get();
+        ssa_owned[sid] = std::move(outs[k]);
+      }
+      continue;
+    }
     auto result = std::make_unique<BufferImpl>();
     result->dims = ins.dims;
     result->element_type = ins.elem_type;
@@ -6013,6 +6325,104 @@ void runProgram(const ProgramFragment &program,
         res_f32.element_type = PJRT_Buffer_Type_F32;
         execSortF32(in_f32, res_f32, ins.sort_dimension, asc);
         convertFromF32(res_f32, *result);
+      }
+      break;
+    }
+    case HostOp::SortByBody: {
+      // Generic sort: run the body as a pairwise comparator. Slow O(n²
+      // body invocations) for now — fine for the small tensors a host
+      // interpreter handles.
+      const BufferImpl &in = *ssa_view[ins.operand_ssa[0]];
+      const auto &dims = in.dims;
+      int64_t R = (int64_t)dims.size();
+      int64_t axis = ins.sort_dimension;
+      size_t bpe = elementBytes(in.element_type);
+      result->data = in.data;
+      uint8_t *p = result->data.data();
+      // Stride product helpers (row-major).
+      auto strideOf = [&](int64_t d) {
+        size_t s = 1;
+        for (int64_t i = d + 1; i < R; ++i) s *= (size_t)dims[i];
+        return s;
+      };
+      size_t stride = strideOf(axis);
+      size_t axis_len = (size_t)dims[axis];
+      // Iterate over all (kept) prefixes: every combination of indices
+      // for the non-axis dimensions. For each prefix, sort the axis_len
+      // elements along `axis` using the body as comparator.
+      std::vector<int64_t> kept_dims;
+      for (int64_t i = 0; i < R; ++i)
+        if (i != axis) kept_dims.push_back(dims[i]);
+      size_t n_kept = 1;
+      for (int64_t d : kept_dims) n_kept *= (size_t)d;
+      // Helper: scratch buffer for a/b scalar inputs and PRED result.
+      auto scalarBuf = [&]() {
+        auto b = std::make_unique<BufferImpl>();
+        b->dims = {};
+        b->element_type = in.element_type;
+        b->data.assign(bpe, 0);
+        b->device = device_handle;
+        b->memory = memory_handle;
+        return b;
+      };
+      auto buf_a = scalarBuf();
+      auto buf_b = scalarBuf();
+      // Compute the base byte offset for each prefix (= flat index into
+      // the axis-coordinate-0 slice). The base is the dot product of
+      // out-axis indices with their corresponding strides.
+      std::vector<int64_t> out_idx(kept_dims.size(), 0);
+      for (size_t prefix = 0; prefix < n_kept; ++prefix) {
+        size_t base = 0;
+        {
+          size_t s = 1;
+          // Build base from out_idx walking from the last kept axis
+          // backward, accumulating stride.
+          size_t kept_pos = kept_dims.size();
+          for (int64_t i = R - 1; i >= 0; --i) {
+            if (i == axis) { s *= (size_t)dims[i]; continue; }
+            --kept_pos;
+            base += (size_t)out_idx[kept_pos] * s;
+            s *= (size_t)dims[i];
+          }
+        }
+        // Indirect sort via index array; the body comparator returns
+        // PRED = "a sorts before b".
+        std::vector<size_t> order(axis_len);
+        for (size_t i = 0; i < axis_len; ++i) order[i] = i;
+        size_t Kc = ins.while_body_captures.size();
+        std::stable_sort(order.begin(), order.end(),
+                         [&](size_t a, size_t b) {
+          std::memcpy(buf_a->data.data(), p + (base + a * stride) * bpe, bpe);
+          std::memcpy(buf_b->data.data(), p + (base + b * stride) * bpe, bpe);
+          std::vector<const BufferImpl *> bv(
+              ins.body_program->num_ssa, nullptr);
+          std::vector<std::unique_ptr<BufferImpl>> bo(
+              ins.body_program->num_ssa);
+          for (size_t k = 0; k < Kc; ++k)
+            bv[k] = ssa_view[ins.while_body_captures[k]];
+          bv[Kc + 0] = buf_a.get();
+          bv[Kc + 1] = buf_b.get();
+          runProgram(*ins.body_program, bv, bo, device_handle, memory_handle);
+          const BufferImpl &pred = *bv[ins.body_program->output_ssa[0]];
+          return !pred.data.empty() && pred.data[0];
+        });
+        // Materialize sorted data into a temp, then copy back.
+        std::vector<uint8_t> sorted_axis(axis_len * bpe);
+        for (size_t i = 0; i < axis_len; ++i)
+          std::memcpy(sorted_axis.data() + i * bpe,
+                      p + (base + order[i] * stride) * bpe, bpe);
+        for (size_t i = 0; i < axis_len; ++i)
+          std::memcpy(p + (base + i * stride) * bpe,
+                      sorted_axis.data() + i * bpe, bpe);
+        // Increment out_idx (kept dims).
+        if (!kept_dims.empty()) {
+          int d = (int)kept_dims.size() - 1;
+          while (d >= 0) {
+            if (++out_idx[d] < kept_dims[d]) break;
+            out_idx[d] = 0;
+            --d;
+          }
+        }
       }
       break;
     }
@@ -6290,6 +6700,7 @@ void runProgram(const ProgramFragment &program,
     case HostOp::While:
     case HostOp::Case:
     case HostOp::ReduceVariadic:
+    case HostOp::SortVariadic:
       // Handled before the switch via the early `continue`; these arms are
       // present to keep -Wswitch happy.
       break;

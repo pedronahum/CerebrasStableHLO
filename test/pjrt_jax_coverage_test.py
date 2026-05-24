@@ -191,6 +191,28 @@ def main() -> int:
     check("grad", jax.grad(grad_loss)(w_init, xs_in), g_ref)
     check("jit(grad)", jax.jit(jax.grad(grad_loss))(w_init, xs_in), g_ref)
 
+    # --- sort / argsort / top_k ---
+    arr = jnp.array([3., 1, 4, 1, 5, 9, 2, 6])
+    arr_np = np.asarray(arr)
+    check("sort", jnp.sort(arr), np.sort(arr_np))
+    check("argsort", jnp.argsort(arr).astype(np.int32),
+          np.argsort(arr_np).astype(np.int32))
+    vals, idx = jax.lax.top_k(arr, 3)
+    check("top_k_vals", vals, np.array([9., 6, 5], np.float32))
+    check("top_k_idx", idx, np.array([5, 7, 4], np.int32))
+
+    # --- linear-algebra extras ---
+    check("eye", jnp.eye(3), np.eye(3, dtype=np.float32))
+    check("trace", jnp.trace(jnp.array([[1., 2], [3, 4]])), np.float32(5.))
+    check("norm_l2", jnp.linalg.norm(jnp.array([3., 4.])), np.float32(5.))
+    check("norm_l1", jnp.linalg.norm(jnp.array([3., 4.]), ord=1),
+          np.float32(7.))
+
+    # --- jax.random ---
+    key = jax.random.PRNGKey(0)
+    n = jax.random.normal(key, (4,))
+    check("random_normal_shape", n.shape, (4,))
+
     print()
     if _FAILED:
         print(f"FAILED ({len(_FAILED)}): {_FAILED}")
