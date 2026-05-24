@@ -66,6 +66,18 @@ def main() -> int:
             return 1
         a, b = host_inputs[0][1], host_inputs[1][1]
         expected = [_BINARY_OPS[kernel](a, b).astype(np.float32)]
+    elif kernel == "gemm":
+        # A @ B = C, with the manifest carrying the original 2-D shapes.
+        # The flat 1-D arrays we h2d'd represent row-major elements.
+        if len(host_inputs) != 2 or len(outputs) != 1:
+            print(f"  BAD: @gemm expected 2 inputs / 1 output, got "
+                  f"{len(host_inputs)} / {len(outputs)}")
+            return 1
+        a_spec, a = host_inputs[0]
+        b_spec, b = host_inputs[1]
+        A = a.reshape(a_spec["shape"])
+        B = b.reshape(b_spec["shape"])
+        expected = [(A @ B).astype(np.float32).ravel()]
     else:
         print(f"  BAD: unknown kernel '{kernel}' in manifest")
         return 1
