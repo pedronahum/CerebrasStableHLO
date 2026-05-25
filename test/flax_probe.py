@@ -23,6 +23,11 @@ from __future__ import annotations
 import os
 os.environ.setdefault("JAX_PLATFORMS", "cpu,cerebrasstablehlo")
 os.environ.setdefault("CEREBRASSTABLEHLO_BACKEND", "simulator")
+# Multi-block transformer + larger MHA flows have ~30+ rects after the
+# composer pipeline expansion (one rect per stage); the PJRT default
+# fabric of 32x12 isn't enough. Bump to a comfortable size so the probe
+# exercises real model shapes without needing the env var.
+os.environ.setdefault("CEREBRASSTABLEHLO_FABRIC_DIMS", "200,40")
 
 import sys
 import jax
@@ -127,6 +132,98 @@ class TinyBlock(nn.Module):
         return x + h
 probe("TinyBlock (LN + attn + LN + MLP)", TinyBlock(),
       jnp.zeros((1, 4, 8), jnp.float32))
+
+
+# Larger MHA shapes — multi-head, multi-dim per head.
+class MHA2(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        return nn.MultiHeadDotProductAttention(num_heads=2, qkv_features=8)(x)
+probe("MHA H=2 D=4", MHA2(), jnp.zeros((1, 4, 8), jnp.float32))
+
+class MHA4(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        return nn.MultiHeadDotProductAttention(num_heads=4, qkv_features=16)(x)
+probe("MHA H=4 D=4", MHA4(), jnp.zeros((1, 4, 16), jnp.float32))
+
+
+# Two stacked TinyBlocks — a real (mini) transformer encoder. Stresses
+# composer routing across many rects + LN-in-pipeline + bias adds + MHA.
+class TwoBlock(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        for _ in range(2):
+            h = nn.LayerNorm()(x)
+            h = nn.MultiHeadDotProductAttention(num_heads=1, qkv_features=8)(h)
+            x = x + h
+            h = nn.LayerNorm()(x)
+            h = nn.Dense(8)(h)
+            h = nn.gelu(h, approximate=True)
+            h = nn.Dense(8)(h)
+            x = x + h
+        return x
+probe("Two-Block Transformer", TwoBlock(), jnp.zeros((1, 4, 8), jnp.float32))
+
+
+# Batch > 1 — most of the suite uses B=1; this checks the 3-D rank
+# path with a real leading dim.
+class DenseB(nn.Module):
+    @nn.compact
+    def __call__(self, x): return nn.Dense(8)(x)
+probe("Dense B=2 T=4 D=8", DenseB(), jnp.zeros((2, 4, 8), jnp.float32))
+
+
+# Activation functions invoked as ops in their own right (vs. as part
+# of a chain that may be absorbed into a fused matcher).
+class SiLU(nn.Module):
+    @nn.compact
+    def __call__(self, x): return jax.nn.silu(nn.Dense(8)(x))
+probe("Dense → silu", SiLU(), x)
+
+class Tanh(nn.Module):
+    @nn.compact
+    def __call__(self, x): return jax.nn.tanh(nn.Dense(8)(x))
+probe("Dense → tanh", Tanh(), x)
+
+class ELU(nn.Module):
+    @nn.compact
+    def __call__(self, x): return jax.nn.elu(nn.Dense(8)(x))
+probe("Dense → elu", ELU(), x)
+
+class Softplus(nn.Module):
+    @nn.compact
+    def __call__(self, x): return jax.nn.softplus(nn.Dense(8)(x))
+probe("Dense → softplus", Softplus(), x)
+
+
+# Embed → gather → Dense
+class EmbedDense(nn.Module):
+    @nn.compact
+    def __call__(self, ids):
+        h = nn.Embed(num_embeddings=16, features=8)(ids)
+        return nn.Dense(8)(h)
+probe("Embed → Dense", EmbedDense(),
+      jnp.array([[1, 2, 3, 4]], jnp.int32))
+
+
+# Dropout (deterministic) — should be a no-op forward.
+class DenseDropout(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        x = nn.Dense(8)(x)
+        return nn.Dropout(rate=0.5, deterministic=True)(x)
+probe("Dense → Dropout(det)", DenseDropout(), x)
+
+
+# GroupNorm with the default num_groups=32; for D=8 features the
+# group size is min(D, num_groups). The Flax IR is reduce/mean/var over
+# group axes — likely needs new matchers.
+class GroupNorm(nn.Module):
+    @nn.compact
+    def __call__(self, x): return nn.GroupNorm(num_groups=2)(x)
+probe("GroupNorm(g=2)", GroupNorm(),
+      jnp.zeros((4, 8), jnp.float32))
 
 
 # -------------------- Flax NNX --------------------

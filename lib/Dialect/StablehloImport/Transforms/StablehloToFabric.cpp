@@ -721,9 +721,21 @@ struct StablehloToFabricPass
       absorbedOut.insert(maxFold);
       absorbedOut.insert(maxReduce);
       absorbedOut.insert(infInit);
+      // Absorb the `-inf` constant itself and the specific broadcast
+      // in this chain (the one feeding maxFold). Don't walk *all* users
+      // of the constant — JAX CSEs `-inf` across the whole function, so
+      // a `for (u : infBd->getUsers()) ...` would steal other softmax
+      // chains' broadcasts and (worse) their max-reduces, breaking
+      // matching for stacked transformer blocks.
       absorbedOut.insert(infBd);
-      for (mlir::Operation *u : infBd->getUsers())
-        absorbedOut.insert(u);
+      for (int s = 0; s < 2; ++s) {
+        mlir::Operation *bd = maxFold->getOperand(s).getDefiningOp();
+        if (isOp(bd, "stablehlo.broadcast_in_dim") &&
+            bd->getOperand(0).getDefiningOp() == infBd) {
+          absorbedOut.insert(bd);
+          break;
+        }
+      }
       return true;
     };
 
@@ -1942,6 +1954,90 @@ struct StablehloToFabricPass
       return std::nullopt;
     };
 
+    // JAX `jax.nn.elu(x)` (alpha=1) lowers to a 14-op chain rooted at
+    // a `stablehlo.select(mask_gt, x, bd(1)*exp_minus_one(select_neg))`.
+    // Match the whole shape so we can emit a single `@activation(x)
+    // {op_kind = "elu"}` rect. We accept the structure conservatively;
+    // alpha != 1 isn't yet plumbed through (the CSL elu kind hard-codes
+    // alpha=1, matching JAX's default).
+    auto tryMatchElu =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      if (!isOpName(root, "stablehlo.select")) return std::nullopt;
+      if (root->getNumOperands() != 3) return std::nullopt;
+      mlir::Operation *maskGt = root->getOperand(0).getDefiningOp();
+      mlir::Value xV         = root->getOperand(1);
+      mlir::Operation *mulOp = root->getOperand(2).getDefiningOp();
+      if (!isOpName(maskGt, "stablehlo.compare")) return std::nullopt;
+      if (maskGt->getNumOperands() != 2) return std::nullopt;
+      if (maskGt->getOperand(0) != xV) return std::nullopt;
+      // alpha-multiply: alpha is the broadcast of a 1.0 constant; the
+      // other operand is exp_minus_one(...).
+      if (!isOpName(mulOp, "stablehlo.multiply")) return std::nullopt;
+      mlir::Operation *bdAlpha = nullptr;
+      mlir::Operation *em1Op   = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *a = mulOp->getOperand(sw).getDefiningOp();
+        mlir::Operation *b = mulOp->getOperand(1 - sw).getDefiningOp();
+        if (isOpName(a, "stablehlo.broadcast_in_dim") &&
+            isOpName(b, "stablehlo.exponential_minus_one")) {
+          bdAlpha = a;
+          em1Op   = b;
+          break;
+        }
+      }
+      if (!bdAlpha || !em1Op) return std::nullopt;
+      mlir::Operation *alphaConst = bdAlpha->getOperand(0).getDefiningOp();
+      if (!isOpName(alphaConst, "stablehlo.constant")) return std::nullopt;
+      // Numerical-stability clamp: select(x>0, 0, x) feeds the
+      // exp_minus_one (so negative-x stays negative, positive-x is
+      // forced to 0 to keep exp finite). Either with a convert in the
+      // path or not.
+      mlir::Operation *clampSel = em1Op->getOperand(0).getDefiningOp();
+      if (!isOpName(clampSel, "stablehlo.select")) return std::nullopt;
+      if (clampSel->getNumOperands() != 3) return std::nullopt;
+      if (clampSel->getOperand(2) != xV) return std::nullopt;
+      mlir::Operation *innerCmp = clampSel->getOperand(0).getDefiningOp();
+      if (!isOpName(innerCmp, "stablehlo.compare")) return std::nullopt;
+      if (innerCmp->getOperand(0) != xV) return std::nullopt;
+      auto t = rankedF32(xV);
+      if (!t) return std::nullopt;
+      PatternMatch m;
+      m.kernelName = "activation";
+      m.opKind     = "elu";
+      m.operands   = {xV};
+      m.resultDims.assign(t.getShape().begin(), t.getShape().end());
+      m.rootOp     = root;
+      m.absorbed.insert(root);
+      m.absorbed.insert(maskGt);
+      m.absorbed.insert(mulOp);
+      m.absorbed.insert(em1Op);
+      m.absorbed.insert(clampSel);
+      m.absorbed.insert(innerCmp);
+      m.absorbed.insert(bdAlpha);
+      m.absorbed.insert(alphaConst);
+      // Absorb the two broadcast_in_dim(0.0) ops feeding maskGt and
+      // innerCmp, and the zero constant they wrap.
+      for (mlir::Operation *cmp : {maskGt, innerCmp}) {
+        mlir::Operation *bdZero = cmp->getOperand(1).getDefiningOp();
+        if (isOpName(bdZero, "stablehlo.broadcast_in_dim")) {
+          m.absorbed.insert(bdZero);
+          mlir::Operation *zeroConst = bdZero->getOperand(0).getDefiningOp();
+          if (zeroConst) m.absorbed.insert(zeroConst);
+        }
+      }
+      // Absorb the bd(convert(zero)) feeding clampSel's `on_true` slot.
+      if (mlir::Operation *bdConvZero =
+              clampSel->getOperand(1).getDefiningOp()) {
+        m.absorbed.insert(bdConvZero);
+        if (mlir::Operation *cvt = bdConvZero->getOperand(0).getDefiningOp()) {
+          m.absorbed.insert(cvt);
+          if (mlir::Operation *zc = cvt->getOperand(0).getDefiningOp())
+            m.absorbed.insert(zc);
+        }
+      }
+      return m;
+    };
+
     // Pass 1: find pattern matches over the body. Each matched op-root
     // gets recorded; every intermediate op is added to `absorbed` so the
     // S1 walk skips them.
@@ -1991,6 +2087,7 @@ struct StablehloToFabricPass
         tryMatchGeluTanh,
         tryMatchSilu,      // wraps sigmoid — run before tryMatchSigmoid
         tryMatchSigmoid,
+        tryMatchElu,
         tryMatchRelu,      // claims max(bd(0), x) before scalar matcher
         tryMatchSoftmax,
         // Simple-unary and scalar-binop run LAST: they match individual
@@ -2447,10 +2544,10 @@ struct StablehloToFabricPass
         }
         auto inT = mlir::dyn_cast<mlir::RankedTensorType>(
             op.getOperand(0).getType());
-        if (!inT || inT.getShape().size() != 2 ||
+        if (!inT || inT.getShape().size() < 2 ||
             dims[0] != (int64_t)inT.getShape().size() - 1) {
           op.emitError() << "--stablehlo-to-fabric: reduce only supports "
-                            "rank-2 input over the last axis (got rank "
+                            "rank-≥2 input over the last axis (got rank "
                          << (inT ? (int)inT.getShape().size() : -1) << ")";
           return signalPassFailure();
         }
@@ -2650,15 +2747,28 @@ struct StablehloToFabricPass
         else
           for (mlir::Value v : p.kernelOperands)
             walkOperands.push_back(v);
+        // Same source feeding multiple kernel operands (e.g. `x * x`)
+        // would otherwise emit two fabric.dist ops with the same name,
+        // which the CSL emitter declares as duplicate `var inN` lines —
+        // a compile error that silently hangs the simulator. Dedupe via
+        // an intra-rect cache keyed by argIdx for block-args and by the
+        // captured-const synthetic index for hoisted constants.
+        llvm::DenseMap<unsigned, mlir::Value> distByArgIdx;
         llvm::SmallVector<mlir::Value> operands;
         for (mlir::Value v : walkOperands) {
           if (auto ba = mlir::dyn_cast<mlir::BlockArgument>(v)) {
             unsigned argIdx = ba.getArgNumber();
+            auto it = distByArgIdx.find(argIdx);
+            if (it != distByArgIdx.end()) {
+              operands.push_back(it->second);
+              continue;
+            }
             auto dt = cerebrashlo::fabric::DTensorType::get(
                 ctx, b.getF32Type(), argDims[argIdx], /*layout=*/{});
             std::string inName = "in" + std::to_string(argIdx);
             auto dist =
                 b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
+            distByArgIdx[argIdx] = dist.getResult();
             operands.push_back(dist.getResult());
             continue;
           }
@@ -2668,11 +2778,17 @@ struct StablehloToFabricPass
           auto capIt = capturedConstIdx.find(def);
           if (capIt != capturedConstIdx.end()) {
             unsigned synIdx = capIt->second;
+            auto it = distByArgIdx.find(synIdx);
+            if (it != distByArgIdx.end()) {
+              operands.push_back(it->second);
+              continue;
+            }
             auto dt = cerebrashlo::fabric::DTensorType::get(
                 ctx, b.getF32Type(), argDims[synIdx], /*layout=*/{});
             std::string inName = "in" + std::to_string(synIdx);
             auto dist =
                 b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
+            distByArgIdx[synIdx] = dist.getResult();
             operands.push_back(dist.getResult());
             continue;
           }
