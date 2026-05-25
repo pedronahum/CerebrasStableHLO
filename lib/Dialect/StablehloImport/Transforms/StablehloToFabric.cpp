@@ -1891,6 +1891,7 @@ struct StablehloToFabricPass
       std::optional<llvm::SmallVector<int64_t>> sliceWindow;
       std::optional<int64_t> concatAxis;
       std::optional<std::string> reduceKind;
+      std::optional<int64_t> gemmM, gemmK, gemmN;
       std::vector<int64_t> resultDims;
       // Empty for a plain S1 op (kernel operands == op operands).
       // Non-empty for an S2 pattern match (kernel operands picked by
@@ -2009,6 +2010,18 @@ struct StablehloToFabricPass
         }
         p.kernelName = *kn;
       } else if (opName == "stablehlo.dot_general") {
+        // Option C: compute effective M/K/N for any batching + contracting
+        // shape, including the multi-axis forms Flax MHA emits.
+        //
+        //   B = product of batching dim sizes      (1 if no batching)
+        //   M = product of LHS non-contracting non-batching dim sizes
+        //   K = product of contracting dim sizes
+        //   N = product of RHS non-contracting non-batching dim sizes
+        //
+        // The kernel sees flat memory of size B*M*K (LHS), B*K*N (RHS),
+        // B*M*N (result), with the original N-D shape carried in the
+        // dtensor type for the manifest. For B>1 the kernel needs to
+        // iterate per batch — not yet supported, so we require B==1.
         if (op.getNumOperands() != 2) {
           op.emitError() << "--stablehlo-to-fabric: stablehlo.dot_general "
                             "expects 2 operands";
@@ -2016,46 +2029,55 @@ struct StablehloToFabricPass
         }
         auto la = shapeOfOperand(op.getOperand(0));
         auto rb = shapeOfOperand(op.getOperand(1));
-        if (la.size() != 2 || rb.size() != 2) {
-          op.emitError() << "--stablehlo-to-fabric (S1b): dot_general "
-                            "operands must both be 2-D";
-          return signalPassFailure();
-        }
-        if (la[1] != rb[0] ||
-            p.resultDims != std::vector<int64_t>{la[0], rb[1]}) {
-          op.emitError() << "--stablehlo-to-fabric (S1b): dot_general "
-                            "shape inconsistency (lhs [M, K], rhs [K, N], "
-                            "result must be [M, N])";
+        if (la.size() < 2 || rb.size() < 2) {
+          op.emitError() << "--stablehlo-to-fabric: dot_general operands "
+                            "must be rank ≥ 2";
           return signalPassFailure();
         }
         auto dn = op.getAttrOfType<mlir::DictionaryAttr>(
             "dot_dimension_numbers");
         std::vector<int64_t> lhs_b, rhs_b, lhs_c, rhs_c;
-        bool ok = readDdnList(&op, dn, "lhs_batching_dimensions", lhs_b) &&
-                  readDdnList(&op, dn, "rhs_batching_dimensions", rhs_b) &&
-                  readDdnList(&op, dn, "lhs_contracting_dimensions", lhs_c) &&
-                  readDdnList(&op, dn, "rhs_contracting_dimensions", rhs_c);
-        if (!ok) {
-          op.emitError() << "--stablehlo-to-fabric (S1b): could not parse "
-                            "dot_dimension_numbers (expected i64-array "
-                            "fields, either top-level or inside a "
-                            "DictionaryAttr)";
+        if (!readDdnList(&op, dn, "lhs_batching_dimensions", lhs_b) ||
+            !readDdnList(&op, dn, "rhs_batching_dimensions", rhs_b) ||
+            !readDdnList(&op, dn, "lhs_contracting_dimensions", lhs_c) ||
+            !readDdnList(&op, dn, "rhs_contracting_dimensions", rhs_c)) {
+          op.emitError() << "--stablehlo-to-fabric: could not parse "
+                            "dot_dimension_numbers";
           return signalPassFailure();
         }
-        if (!lhs_b.empty() || !rhs_b.empty()) {
-          op.emitError() << "--stablehlo-to-fabric (S1b): batched "
-                            "dot_general not supported";
+        auto isIn = [](int64_t v, const std::vector<int64_t> &s) {
+          for (int64_t x : s) if (x == v) return true;
+          return false;
+        };
+        int64_t B = 1, M = 1, K = 1, N = 1;
+        for (int64_t d : lhs_b) B *= la[d];
+        for (int64_t d : lhs_c) K *= la[d];
+        for (size_t d = 0; d < la.size(); ++d)
+          if (!isIn((int64_t)d, lhs_b) && !isIn((int64_t)d, lhs_c))
+            M *= la[d];
+        for (size_t d = 0; d < rb.size(); ++d)
+          if (!isIn((int64_t)d, rhs_b) && !isIn((int64_t)d, rhs_c))
+            N *= rb[d];
+        // Validate RHS contracting product matches K.
+        int64_t Kr = 1;
+        for (int64_t d : rhs_c) Kr *= rb[d];
+        if (Kr != K) {
+          op.emitError() << "--stablehlo-to-fabric: dot_general contracting "
+                            "dim products don't match (lhs=" << K
+                         << ", rhs=" << Kr << ")";
           return signalPassFailure();
         }
-        if (lhs_c != std::vector<int64_t>{1} ||
-            rhs_c != std::vector<int64_t>{0}) {
-          op.emitError() << "--stablehlo-to-fabric (S1b): dot_general "
-                            "must be a standard 2-D matmul "
-                            "(lhs_contracting=[1], rhs_contracting=[0]); "
-                            "general contractions arrive in S2";
+        if (B != 1) {
+          op.emitError() << "--stablehlo-to-fabric: dot_general with "
+                            "non-trivial batching (B="
+                         << B << ") not yet supported. Workaround: "
+                            "use B=1 (or all-size-1 batching dims).";
           return signalPassFailure();
         }
         p.kernelName = "gemm";
+        p.gemmM = M;
+        p.gemmK = K;
+        p.gemmN = N;
       } else if (opName == "stablehlo.reshape") {
         // S4: reshape is a no-op on the flat element layout — the
         // shape change is purely metadata. CerebrasHLO's @reshape
@@ -2470,6 +2492,12 @@ struct StablehloToFabricPass
         if (p.concatAxis.has_value())
           kernel->setAttr("concat_axis",
                           b.getI64IntegerAttr(*p.concatAxis));
+        if (p.gemmM.has_value())
+          kernel->setAttr("gemm_m", b.getI64IntegerAttr(*p.gemmM));
+        if (p.gemmK.has_value())
+          kernel->setAttr("gemm_k", b.getI64IntegerAttr(*p.gemmK));
+        if (p.gemmN.has_value())
+          kernel->setAttr("gemm_n", b.getI64IntegerAttr(*p.gemmN));
         // Emit a fabric.collect for each return-index this op feeds.
         for (unsigned ri : returnIdx) {
           std::string outName = "out" + std::to_string(ri);

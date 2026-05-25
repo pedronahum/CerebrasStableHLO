@@ -1,11 +1,11 @@
 // RUN: not cerebrasstablehlo-opt --stablehlo-to-fabric %s 2>&1 | FileCheck %s
 //
-// S1b only handles the standard 2-D matmul shape — anything else
-// (1-D dot product, batched matmul, transposed contraction) is a
-// loud-fail. JAX produces this 1-D shape for `jnp.dot(v1, v2)`; until
-// S2 lifts the contraction restriction it has to wait.
+// 1-D vector-vector dot product (`jnp.dot(v1, v2)`) emits a rank-1
+// dot_general. Option C lifted the rank-2 restriction, but rank-1
+// operands still fail because the importer needs at least 2-D shape
+// information to flatten into the [M, K] / [K, N] memory model.
 
-// CHECK: error: --stablehlo-to-fabric (S1b): dot_general operands must both be 2-D
+// CHECK: error: --stablehlo-to-fabric: dot_general operands must be rank ≥ 2
 module {
   func.func @main(%a: tensor<8xf32>, %b: tensor<8xf32>) -> tensor<f32> {
     %0 = "stablehlo.dot_general"(%a, %b)
