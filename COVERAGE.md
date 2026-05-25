@@ -108,7 +108,7 @@ constants reach `scalar_max` / `scalar_min`.
 | `stablehlo.slice` / `stablehlo.concatenate` | sequence splitting, attention-head extraction | loud-fail |
 | `stablehlo.iota` | range, mask construction | loud-fail |
 | `stablehlo.erf` | exact GELU | loud-fail |
-| multi-output return | `f(x) → (y1, y2)` | loud-fail; split into multiple `jax.jit`s |
+| multi-output return | `f(x) → (y1, y2)` | importer builds the fabric IR (one `fabric.collect` per return); CerebrasHLO's graph composer only emits one host output today. Loud-fail with workaround. |
 
 ## Dtype / shape limitations
 

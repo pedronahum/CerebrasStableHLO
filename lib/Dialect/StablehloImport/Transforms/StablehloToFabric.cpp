@@ -1575,29 +1575,60 @@ struct StablehloToFabricPass
       plan.push_back(std::move(p));
     }
 
-    // The function must return exactly the last op's single result —
-    // multi-output chains are S2+ work.
+    // Each return value must be defined by an op that survived the
+    // matcher passes (i.e. has a plan entry). Block-arg returns and
+    // matched-but-absorbed intermediates are rejected with a typed
+    // error.
+    //
+    // CerebrasHLO's graph composer (lib/Emit/CslEmitter.cpp,
+    // emitGraphPipeline) only emits one `outName` today: it walks all
+    // CollectOps and keeps the last one. Until that's lifted, fail
+    // loudly on multi-output rather than silently dropping return
+    // values. The fabric-IR multi-output emit below is already correct
+    // and will start working as soon as the composer supports it.
+    llvm::DenseMap<mlir::Operation *, llvm::SmallVector<unsigned>>
+        opToReturnIdx;
     if (!isIdentity) {
-      if (ret.getNumOperands() != 1 ||
-          ret.getOperand(0) != plan.back().op->getResult(0)) {
-        if (ret.getNumOperands() != 1) {
-          ret.emitError()
-              << "--stablehlo-to-fabric: multi-result functions are not "
-                 "supported yet — got " << ret.getNumOperands()
-              << " return values, expected 1. Workaround: split into "
-                 "separate `jax.jit`s, or pack outputs into a single "
-                 "tensor host-side. Multi-output is on the S4 coverage "
-                 "push (see DESIGN.md §6, CerebrasStableHLO/COVERAGE.md).";
-        } else {
-          ret.emitError()
-              << "--stablehlo-to-fabric: the function must return the "
-                 "last op's result. Got a return value defined by an "
-                 "intermediate op — likely the matchers absorbed the "
-                 "intended root and the return refers to something "
-                 "inside the matched pattern. See COVERAGE.md for "
-                 "diagnostics.";
-        }
+      if (ret.getNumOperands() == 0) {
+        ret.emitError() << "--stablehlo-to-fabric: function returns "
+                           "nothing — expected at least one tensor";
         return signalPassFailure();
+      }
+      if (ret.getNumOperands() > 1) {
+        ret.emitError()
+            << "--stablehlo-to-fabric: multi-result functions are not "
+               "yet supported end-to-end — got " << ret.getNumOperands()
+            << " return values. The importer builds the right fabric "
+               "IR (one fabric.collect per return), but CerebrasHLO's "
+               "graph composer currently emits a single host output. "
+               "Workaround: split into separate `jax.jit`s, or pack "
+               "outputs into a tuple host-side after invocation. "
+               "Tracked under S4 (see CerebrasStableHLO/COVERAGE.md).";
+        return signalPassFailure();
+      }
+      llvm::DenseSet<mlir::Operation *> planSet;
+      for (const OpPlan &p : plan) planSet.insert(p.op);
+      for (unsigned i = 0; i < ret.getNumOperands(); ++i) {
+        mlir::Value v = ret.getOperand(i);
+        if (mlir::isa<mlir::BlockArgument>(v)) {
+          ret.emitError()
+              << "--stablehlo-to-fabric: returning a block arg directly "
+                 "from a non-identity function is not supported (got "
+                 "arg as return value " << i << "). Wrap it in a "
+                 "no-op (e.g. add 0) or use a separate identity path.";
+          return signalPassFailure();
+        }
+        mlir::Operation *defOp = v.getDefiningOp();
+        if (!planSet.contains(defOp)) {
+          ret.emitError()
+              << "--stablehlo-to-fabric: return value " << i
+              << " is defined by an op that has no plan entry — likely "
+                 "absorbed by a higher-level pattern matcher. The "
+                 "return must reference a pattern's root, not an "
+                 "intermediate. See CerebrasStableHLO/COVERAGE.md.";
+          return signalPassFailure();
+        }
+        opToReturnIdx[defOp].push_back(i);
       }
     }
 
@@ -1628,23 +1659,42 @@ struct StablehloToFabricPass
       b.create<cerebrashlo::fabric::YieldOp>(loc);
     } else {
       // S1: one rect per op. The composer (RouteInsertion pass) handles
-      // cross-rect dataflow; each rect just yields its kernel result
-      // (or, for the final rect, collects it to host and yields nothing).
+      // cross-rect dataflow; each rect yields its kernel result if any
+      // later rect needs it, and emits one `fabric.collect "out<idx>"`
+      // for each return value position it produces.
+      //
       // Block args used inside multiple rects get one fabric.dist per
       // rect that consumes them (the composer streams the same host
       // buffer into each PE; matches XernToFabric's convention).
+      //
+      // Pre-compute, for every plan op, whether any subsequent plan
+      // entry references its result (`neededByLater`). An op that is
+      // both returned AND consumed gets both a collect and a yield.
+      llvm::DenseSet<mlir::Operation *> neededByLater;
+      for (size_t i = 0; i < plan.size(); ++i) {
+        const OpPlan &p = plan[i];
+        llvm::SmallVector<mlir::Value> ops;
+        if (p.kernelOperands.empty())
+          for (mlir::Value v : p.op->getOperands()) ops.push_back(v);
+        else
+          for (mlir::Value v : p.kernelOperands) ops.push_back(v);
+        for (mlir::Value v : ops) {
+          if (auto *def = v.getDefiningOp()) neededByLater.insert(def);
+        }
+      }
+
       llvm::DenseMap<mlir::Operation *, mlir::Value> opToRectResult;
       b.setInsertionPointToStart(&program.getBody().front());
       for (size_t i = 0; i < plan.size(); ++i) {
         const OpPlan &p = plan[i];
-        bool isLast = (i + 1 == plan.size());
+        bool yieldResult = neededByLater.contains(p.op);
+        auto returnIdx = opToReturnIdx.lookup(p.op);
         auto resDt = cerebrashlo::fabric::DTensorType::get(
             ctx, b.getF32Type(), p.resultDims, /*layout=*/{});
-        // Intermediate rects produce a single dtensor result; the final
-        // rect produces nothing (it collects to host inside its body).
-        mlir::TypeRange rectResults = isLast
-                                          ? mlir::TypeRange{}
-                                          : mlir::TypeRange{resDt};
+        // Yield iff some later rect consumes the result.
+        mlir::TypeRange rectResults = yieldResult
+                                          ? mlir::TypeRange{resDt}
+                                          : mlir::TypeRange{};
         auto rect = b.create<cerebrashlo::fabric::RectOp>(
             loc, rectResults, b.getDenseI64ArrayAttr({1, 1}),
             mlir::DenseI64ArrayAttr{});
@@ -1689,17 +1739,19 @@ struct StablehloToFabricPass
         if (p.scalarVal.has_value())
           kernel->setAttr("scalar_val",
                           b.getF32FloatAttr((float)*p.scalarVal));
-        if (isLast) {
-          b.create<cerebrashlo::fabric::CollectOp>(loc, "out0",
+        // Emit a fabric.collect for each return-index this op feeds.
+        for (unsigned ri : returnIdx) {
+          std::string outName = "out" + std::to_string(ri);
+          b.create<cerebrashlo::fabric::CollectOp>(loc, outName,
                                                    kernel.getResult(0));
-          b.create<cerebrashlo::fabric::YieldOp>(loc);
-        } else {
+        }
+        // Yield iff a later rect needs this result.
+        if (yieldResult)
           b.create<cerebrashlo::fabric::YieldOp>(
               loc, mlir::ValueRange{kernel.getResult(0)});
-        }
-        // Record this op's outer rect.result so downstream ops can
-        // reference it.
-        if (!isLast)
+        else
+          b.create<cerebrashlo::fabric::YieldOp>(loc);
+        if (yieldResult)
           opToRectResult[p.op] = rect.getResult(0);
       }
     }
