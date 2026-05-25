@@ -136,6 +136,162 @@ struct StablehloToFabricPass
     }
     auto ret = mlir::cast<mlir::func::ReturnOp>(term);
 
+    // Pre-pass: canonicalize dot_general operand layouts.
+    //
+    // The @gemm kernel expects LHS as [batches..., M, K] (contracting on
+    // the last axis) and RHS as [batches..., K, N] (contracting on the
+    // first non-batching axis). Flax MHA's batched dot_generals don't
+    // satisfy this — QK^T has rhs_contracting on the last axis, and the
+    // softmax @ V dot has lhs_contracting in the middle. Insert
+    // stablehlo.transpose ops to permute operands into canonical layout
+    // and rewrite the dot_general's dimension numbers to match. This
+    // keeps the kernel side simple (one layout convention) and lets
+    // bodyOps stay as a flat ordered list — the new transpose ops are
+    // inserted just before the dot_general and added to bodyOps in place.
+    {
+      mlir::OpBuilder b(&getContext());
+      auto canonicalPerm =
+          [](size_t rank, llvm::ArrayRef<int64_t> batching,
+             llvm::ArrayRef<int64_t> middle,
+             llvm::ArrayRef<int64_t> trailing)
+              -> llvm::SmallVector<int64_t> {
+        llvm::SmallVector<int64_t> perm;
+        perm.reserve(rank);
+        for (int64_t d : batching) perm.push_back(d);
+        for (int64_t d : middle)   perm.push_back(d);
+        for (int64_t d : trailing) perm.push_back(d);
+        return perm;
+      };
+      auto isIdentityPerm = [](llvm::ArrayRef<int64_t> p) {
+        for (size_t i = 0; i < p.size(); ++i)
+          if (p[i] != (int64_t)i) return false;
+        return true;
+      };
+      llvm::SmallVector<mlir::Operation *> newBodyOps;
+      newBodyOps.reserve(bodyOps.size() * 2);
+      auto readList = [](mlir::DictionaryAttr dn, llvm::StringRef key)
+          -> std::vector<int64_t> {
+        std::vector<int64_t> out;
+        if (!dn) return out;
+        auto a = dn.get(key);
+        if (auto da = mlir::dyn_cast_or_null<mlir::DenseI64ArrayAttr>(a))
+          for (int64_t v : da.asArrayRef()) out.push_back(v);
+        else if (auto ia =
+                     mlir::dyn_cast_or_null<mlir::DenseIntElementsAttr>(a))
+          for (auto v : ia.getValues<int64_t>()) out.push_back(v);
+        else if (auto arr = mlir::dyn_cast_or_null<mlir::ArrayAttr>(a))
+          for (auto e : arr)
+            if (auto ie = mlir::dyn_cast<mlir::IntegerAttr>(e))
+              out.push_back(ie.getInt());
+        return out;
+      };
+      for (mlir::Operation *opPtr : bodyOps) {
+        if (opPtr->getName().getStringRef() != "stablehlo.dot_general") {
+          newBodyOps.push_back(opPtr);
+          continue;
+        }
+        if (opPtr->getNumOperands() != 2) {
+          newBodyOps.push_back(opPtr);
+          continue;
+        }
+        auto dn = opPtr->getAttrOfType<mlir::DictionaryAttr>(
+            "dot_dimension_numbers");
+        if (!dn) {
+          newBodyOps.push_back(opPtr);
+          continue;
+        }
+        std::vector<int64_t> lhs_b = readList(dn, "lhs_batching_dimensions");
+        std::vector<int64_t> rhs_b = readList(dn, "rhs_batching_dimensions");
+        std::vector<int64_t> lhs_c =
+            readList(dn, "lhs_contracting_dimensions");
+        std::vector<int64_t> rhs_c =
+            readList(dn, "rhs_contracting_dimensions");
+        auto lhsTy = mlir::dyn_cast<mlir::RankedTensorType>(
+            opPtr->getOperand(0).getType());
+        auto rhsTy = mlir::dyn_cast<mlir::RankedTensorType>(
+            opPtr->getOperand(1).getType());
+        if (!lhsTy || !rhsTy) {
+          newBodyOps.push_back(opPtr);
+          continue;
+        }
+        auto inSet = [](int64_t v, const std::vector<int64_t> &s) {
+          for (int64_t x : s) if (x == v) return true;
+          return false;
+        };
+        // LHS canonical: batching, non-contracting (M), contracting (K).
+        std::vector<int64_t> lhs_m;
+        for (size_t d = 0; d < lhsTy.getShape().size(); ++d)
+          if (!inSet((int64_t)d, lhs_b) && !inSet((int64_t)d, lhs_c))
+            lhs_m.push_back((int64_t)d);
+        auto lhsPerm =
+            canonicalPerm(lhsTy.getShape().size(), lhs_b, lhs_m, lhs_c);
+        // RHS canonical: batching, contracting (K), non-contracting (N).
+        std::vector<int64_t> rhs_n;
+        for (size_t d = 0; d < rhsTy.getShape().size(); ++d)
+          if (!inSet((int64_t)d, rhs_b) && !inSet((int64_t)d, rhs_c))
+            rhs_n.push_back((int64_t)d);
+        auto rhsPerm =
+            canonicalPerm(rhsTy.getShape().size(), rhs_b, rhs_c, rhs_n);
+        auto applyPerm =
+            [&](mlir::Value v, mlir::RankedTensorType ty,
+                llvm::ArrayRef<int64_t> perm) -> mlir::Value {
+          llvm::SmallVector<int64_t> newShape;
+          for (int64_t p : perm) newShape.push_back(ty.getShape()[p]);
+          auto newTy = mlir::RankedTensorType::get(newShape,
+                                                    ty.getElementType());
+          b.setInsertionPoint(opPtr);
+          mlir::OperationState state(opPtr->getLoc(), "stablehlo.transpose");
+          state.addOperands(v);
+          state.addTypes(newTy);
+          state.addAttribute("permutation", b.getDenseI64ArrayAttr(perm));
+          mlir::Operation *t = b.create(state);
+          newBodyOps.push_back(t);
+          return t->getResult(0);
+        };
+        auto remap = [&](const std::vector<int64_t> &orig,
+                         llvm::ArrayRef<int64_t> perm)
+            -> std::vector<int64_t> {
+          std::vector<int64_t> out;
+          for (int64_t d : orig) {
+            for (size_t i = 0; i < perm.size(); ++i)
+              if (perm[i] == d) { out.push_back((int64_t)i); break; }
+          }
+          return out;
+        };
+        bool lhsNeed = !isIdentityPerm(lhsPerm);
+        bool rhsNeed = !isIdentityPerm(rhsPerm);
+        if (lhsNeed) {
+          mlir::Value newLhs =
+              applyPerm(opPtr->getOperand(0), lhsTy, lhsPerm);
+          opPtr->setOperand(0, newLhs);
+          lhs_b = remap(lhs_b, lhsPerm);
+          lhs_c = remap(lhs_c, lhsPerm);
+        }
+        if (rhsNeed) {
+          mlir::Value newRhs =
+              applyPerm(opPtr->getOperand(1), rhsTy, rhsPerm);
+          opPtr->setOperand(1, newRhs);
+          rhs_b = remap(rhs_b, rhsPerm);
+          rhs_c = remap(rhs_c, rhsPerm);
+        }
+        if (lhsNeed || rhsNeed) {
+          mlir::NamedAttrList attrs;
+          attrs.append("lhs_batching_dimensions",
+                       b.getDenseI64ArrayAttr(lhs_b));
+          attrs.append("rhs_batching_dimensions",
+                       b.getDenseI64ArrayAttr(rhs_b));
+          attrs.append("lhs_contracting_dimensions",
+                       b.getDenseI64ArrayAttr(lhs_c));
+          attrs.append("rhs_contracting_dimensions",
+                       b.getDenseI64ArrayAttr(rhs_c));
+          opPtr->setAttr("dot_dimension_numbers",
+                         b.getDictionaryAttr(attrs));
+        }
+        newBodyOps.push_back(opPtr);
+      }
+      bodyOps = std::move(newBodyOps);
+    }
+
     // Recognize stablehlo binary elementwise op name → fabric kernel name.
     // The short names ("add", "mul", "sub", "div") match the composer's
     // allow-list (CerebrasHLO Fabric pass), which the chain emitter
@@ -510,7 +666,18 @@ struct StablehloToFabricPass
       if (!isOp(zeroConst, "stablehlo.constant")) return false;
       auto sumDims =
           sumReduce->getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
-      if (!sumDims || sumDims.size() != 1 || sumDims[0] != 1) return false;
+      // Accept softmax over the last axis at any rank — Flax MHA's
+      // softmax is over dim 3 of a [B, H, T, T] tensor; JAX's
+      // hand-written softmax is over dim 1 of a [N, D] tensor. Compute
+      // the expected last-axis index from the input rank.
+      auto rankOfReduceInput = [&](mlir::Operation *r) -> int {
+        auto t = mlir::dyn_cast<mlir::RankedTensorType>(
+            r->getOperand(0).getType());
+        return t ? (int)t.getShape().size() : -1;
+      };
+      int sumRank = rankOfReduceInput(sumReduce);
+      if (!sumDims || sumDims.size() != 1 || sumRank < 2 ||
+          sumDims[0] != sumRank - 1) return false;
       mlir::Operation *subOp = expOp->getOperand(0).getDefiningOp();
       if (!isOp(subOp, "stablehlo.subtract")) return false;
       mlir::Value xV = subOp->getOperand(0);
@@ -533,7 +700,9 @@ struct StablehloToFabricPass
       if (!isOp(infInit, "stablehlo.constant")) return false;
       auto maxDims =
           maxReduce->getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
-      if (!maxDims || maxDims.size() != 1 || maxDims[0] != 1) return false;
+      int maxRank = rankOfReduceInput(maxReduce);
+      if (!maxDims || maxDims.size() != 1 || maxRank < 2 ||
+          maxDims[0] != maxRank - 1) return false;
       inputOut = xV;
       auto absorb2bd = [&](mlir::Value v) {
         if (mlir::Operation *bd1 = v.getDefiningOp()) {
@@ -564,7 +733,7 @@ struct StablehloToFabricPass
       llvm::DenseSet<mlir::Operation *> ab;
       if (!recognizeSoftmaxChain(root, xV, ab)) return std::nullopt;
       auto xType = mlir::dyn_cast<mlir::RankedTensorType>(xV.getType());
-      if (!xType || xType.getShape().size() != 2) return std::nullopt;
+      if (!xType || xType.getShape().size() < 2) return std::nullopt;
       PatternMatch m;
       m.kernelName = "softmax";
       m.operands = {xV};
@@ -1471,25 +1640,55 @@ struct StablehloToFabricPass
       return t;
     };
 
-    // Helper: if `v` is `broadcast_in_dim(constant<scalar_f32>)`,
-    // returns the scalar value and the absorbable broadcast + const
-    // ops. The constant must be a 0-D or 1-element f32 scalar.
+    // Helper: if `v` is `broadcast_in_dim(...)` of a scalar constant
+    // (possibly wrapped in `sqrt(...)` and/or `convert(...)`), return
+    // the *folded* scalar value and the chain of absorbable ops.
+    // Lets `divide(x, broadcast(sqrt(D)))` (Flax MHA attention scale)
+    // collapse to one `@scalar_div_rhs(x, c=sqrt(D))` rect.
+    //
+    // `absorbed_extra_out` receives any folded ops (sqrt / convert) the
+    // caller should mark absorbed alongside the bd + const.
     auto unwrapScalarBd =
         [&](mlir::Value v, double &outVal,
             mlir::Operation **bd_out,
-            mlir::Operation **c_out) -> bool {
+            mlir::Operation **c_out,
+            llvm::SmallVectorImpl<mlir::Operation *> *absorbed_extra_out =
+                nullptr) -> bool {
       mlir::Operation *bd = v.getDefiningOp();
       if (!isOpName(bd, "stablehlo.broadcast_in_dim")) return false;
-      mlir::Operation *c = bd->getOperand(0).getDefiningOp();
-      if (!isOpName(c, "stablehlo.constant")) return false;
-      auto val = c->getAttrOfType<mlir::DenseElementsAttr>("value");
+      mlir::Operation *inner = bd->getOperand(0).getDefiningOp();
+      // Walk through `sqrt(...)` and `convert(...)` wrappers (Flax MHA
+      // emits `divide(QK, broadcast(convert(sqrt(D))))` for the scale).
+      double opTransform = 0.0;
+      enum { kIdentity, kSqrt } transform = kIdentity;
+      llvm::SmallVector<mlir::Operation *> extraAbsorbed;
+      while (inner) {
+        if (isOpName(inner, "stablehlo.sqrt")) {
+          transform = kSqrt;
+          extraAbsorbed.push_back(inner);
+          inner = inner->getOperand(0).getDefiningOp();
+        } else if (isOpName(inner, "stablehlo.convert")) {
+          // f32→f32 convert is a no-op for scalar folding; skip it.
+          extraAbsorbed.push_back(inner);
+          inner = inner->getOperand(0).getDefiningOp();
+        } else {
+          break;
+        }
+      }
+      if (!isOpName(inner, "stablehlo.constant")) return false;
+      auto val = inner->getAttrOfType<mlir::DenseElementsAttr>("value");
       if (!val) return false;
       if (!mlir::isa<mlir::FloatType>(val.getElementType())) return false;
       if (val.getNumElements() != 1) return false;
       auto f = *val.getValues<llvm::APFloat>().begin();
-      outVal = f.convertToFloat();
+      double raw = f.convertToFloat();
+      if (transform == kSqrt) raw = std::sqrt(raw);
+      (void)opTransform;
+      outVal = raw;
       *bd_out = bd;
-      *c_out = c;
+      *c_out = inner;
+      if (absorbed_extra_out)
+        *absorbed_extra_out = std::move(extraAbsorbed);
       return true;
     };
 
@@ -1529,13 +1728,16 @@ struct StablehloToFabricPass
 
       double cVal = 0.0;
       mlir::Operation *bdOp = nullptr, *constOp = nullptr;
+      llvm::SmallVector<mlir::Operation *> extraAbsorbed;
       mlir::Value xVal;
       llvm::StringRef kind;
-      if (unwrapScalarBd(root->getOperand(1), cVal, &bdOp, &constOp)) {
+      if (unwrapScalarBd(root->getOperand(1), cVal, &bdOp, &constOp,
+                          &extraAbsorbed)) {
         // x op c
         xVal = root->getOperand(0);
         kind = info->kindXopC;
-      } else if (unwrapScalarBd(root->getOperand(0), cVal, &bdOp, &constOp)) {
+      } else if (unwrapScalarBd(root->getOperand(0), cVal, &bdOp, &constOp,
+                                  &extraAbsorbed)) {
         // c op x
         xVal = root->getOperand(1);
         kind = info->kindCopX;
@@ -1561,6 +1763,7 @@ struct StablehloToFabricPass
       m.absorbed.insert(root);
       m.absorbed.insert(bdOp);
       m.absorbed.insert(constOp);
+      for (mlir::Operation *e : extraAbsorbed) m.absorbed.insert(e);
       return m;
     };
 
@@ -1888,6 +2091,7 @@ struct StablehloToFabricPass
       std::optional<double> scalarVal;   // forwarded as `scalar_val` (f32 attr)
       std::optional<int64_t> bcastMode;  // forwarded as `bcast_mode` (i64 attr)
       std::optional<llvm::SmallVector<int64_t>> transposePerm;
+      std::optional<llvm::SmallVector<int64_t>> transposeInShape;
       std::optional<llvm::SmallVector<int64_t>> sliceWindow;
       std::optional<int64_t> concatAxis;
       std::optional<std::string> reduceKind;
@@ -2145,6 +2349,15 @@ struct StablehloToFabricPass
         llvm::SmallVector<int64_t> perms(perm.asArrayRef().begin(),
                                           perm.asArrayRef().end());
         p.transposePerm = std::move(perms);
+        auto inType = mlir::dyn_cast<mlir::RankedTensorType>(
+            op.getOperand(0).getType());
+        if (!inType) {
+          op.emitError() << "--stablehlo-to-fabric: stablehlo.transpose "
+                            "expects ranked tensor input";
+          return signalPassFailure();
+        }
+        p.transposeInShape = llvm::SmallVector<int64_t>(
+            inType.getShape().begin(), inType.getShape().end());
       } else if (opName == "stablehlo.concatenate") {
         // S4: standalone concat → @concat with `concat_axis` attribute.
         // CerebrasHLO's single-rect emitter handles 2 or 3 inputs.
@@ -2484,6 +2697,9 @@ struct StablehloToFabricPass
         if (p.transposePerm.has_value())
           kernel->setAttr("transpose_perm",
                           b.getDenseI64ArrayAttr(*p.transposePerm));
+        if (p.transposeInShape.has_value())
+          kernel->setAttr("transpose_in_shape",
+                          b.getDenseI64ArrayAttr(*p.transposeInShape));
         if (p.reduceKind.has_value())
           kernel->setAttr("reduce_kind", b.getStringAttr(*p.reduceKind));
         if (p.sliceWindow.has_value())
