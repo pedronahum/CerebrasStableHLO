@@ -36,6 +36,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <set>
 #include <cstring>
 #include <csignal>
@@ -4405,15 +4406,23 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
       return makeError(PJRT_Error_Code_UNIMPLEMENTED, err);
     // Surface input/output shapes via the regular ExecutableImpl so the
     // rest of the PJRT vtable (NumOutputs, etc.) sees them. Dedup by
-    // name first: a multi-rect program (e.g. a residual add that reads
-    // the function's `x` input both in the first kernel and in the
-    // trailing add) lists the same `in<N>` more than once in the
-    // manifest, but JAX only feeds each unique block-arg once.
+    // name and order by the trailing integer of the `in<N>` name —
+    // this is the JAX-arg index, which is the order JAX hands us
+    // input buffers. The manifest may list `in<N>` entries in operand
+    // order rather than name order (e.g. `@linear(X, W, bias)` puts
+    // `in2, in1, in0` even though JAX feeds bias first), so manifest
+    // iteration order would produce shapes JAX disagrees with.
     loaded->executable = std::make_unique<ExecutableImpl>();
-    std::set<std::string> seenInput;
+    std::map<int, std::vector<int64_t>> shapeByIdx;
     for (const auto &b : loaded->sim_artifact.inputs) {
-      if (!seenInput.insert(b.name).second) continue;
-      loaded->executable->input_dims.push_back(b.shape);
+      if (b.name.rfind("in", 0) != 0) continue;
+      try {
+        int idx = std::stoi(b.name.substr(2));
+        shapeByIdx.emplace(idx, b.shape);
+      } catch (...) { /* skip non-conforming names */ }
+    }
+    for (auto &kv : shapeByIdx) {
+      loaded->executable->input_dims.push_back(kv.second);
       loaded->executable->input_types.push_back(PJRT_Buffer_Type_F32);
     }
     for (const auto &b : loaded->sim_artifact.outputs) {

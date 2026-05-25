@@ -299,21 +299,21 @@ std::string execute(const Artifact &art,
                     const std::vector<std::vector<uint8_t>> &inputs,
                     std::vector<std::vector<uint8_t>> &outputs) {
   // The graph composer emits one manifest entry per (rect, host input);
-  // when a single JAX block-arg feeds multiple rects (e.g. the residual
-  // input that's read at both the LayerNorm and the trailing @add), the
-  // same `inN` name appears more than once. Dedup by name so PJRT
-  // Execute sees the JAX-arity count.
-  std::vector<std::string> uniqueNames;
-  {
-    std::set<std::string> seen;
-    for (const auto &b : art.inputs)
-      if (seen.insert(b.name).second) uniqueNames.push_back(b.name);
-  }
-  if (inputs.size() != uniqueNames.size())
+  // when a single JAX block-arg feeds multiple rects, the same `inN`
+  // name appears more than once. The PJRT side gets one buffer per
+  // unique JAX arg. We dedup the manifest for the count check, then
+  // write each PJRT input under its by-JAX-index name (`in<i>.bin`)
+  // — manifest names are `in<argIdx>`, NOT positional in manifest
+  // order, so a kernel that's reordered the operands (e.g. @linear
+  // takes X, W, bias whereas the JAX function has bias at arg 0)
+  // would otherwise see scrambled inputs.
+  std::set<std::string> uniqueNamesSeen;
+  for (const auto &b : art.inputs) uniqueNamesSeen.insert(b.name);
+  if (inputs.size() != uniqueNamesSeen.size())
     return "simulator execute: argument count " +
            std::to_string(inputs.size()) +
            " mismatches manifest input count " +
-           std::to_string(uniqueNames.size());
+           std::to_string(uniqueNamesSeen.size());
   // Build directory: sibling of artifactDir.
   fs::path artPath(art.artifactDir);
   std::string workDir =
@@ -322,13 +322,12 @@ std::string execute(const Artifact &art,
   std::string outputDir = workDir + "/outputs";
   fs::create_directories(inputDir);
   fs::create_directories(outputDir);
-  // Write one .bin per unique input name. The simulator-side runner
-  // h2d's each manifest entry separately but uses the same .bin file
-  // for repeated names (matching by name on disk).
-  for (size_t i = 0; i < uniqueNames.size(); ++i) {
-    std::ofstream f(inputDir + "/" + uniqueNames[i] + ".bin",
-                    std::ios::binary);
-    if (!f) return "simulator: could not write input " + uniqueNames[i];
+  // Write each PJRT input under its JAX-arg-index name. Manifest names
+  // follow the `in<argIdx>` convention the importer emits.
+  for (size_t i = 0; i < inputs.size(); ++i) {
+    std::string name = "in" + std::to_string(i);
+    std::ofstream f(inputDir + "/" + name + ".bin", std::ios::binary);
+    if (!f) return "simulator: could not write input " + name;
     f.write(reinterpret_cast<const char *>(inputs[i].data()),
             (std::streamsize)inputs[i].size());
   }

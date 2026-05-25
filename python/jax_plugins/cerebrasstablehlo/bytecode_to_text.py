@@ -34,11 +34,26 @@ def main():
     # with one entry per function result — replace each `{jax.* = "..."}`
     # with an empty `{}` so the entry count survives.
     text = re.sub(r'\{jax\.\w+\s*=\s*"[^"]*"\}', "{}", text)
-    # Strip SDY sharding mesh declarations and annotations (v1: single device)
+    # Strip SDY sharding mesh declarations and annotations (v1: single device).
+    # JAX 0.10+ emits these even for single-device single-replica programs.
+    # We accept the generic-op form (`"sdy.mesh"() <{...}> : () -> ()`) and
+    # the parsed form (`sdy.mesh @name = <...>`) as separate regexes.
+    text = re.sub(
+        r'^\s*"sdy\.mesh"\(\)\s*<\{[^}]*\}>\s*:\s*\(\)\s*->\s*\(\)\s*$',
+        "", text, flags=re.MULTILINE
+    )
     text = re.sub(
         r"^\s*sdy\.mesh\s+@\S+\s*=\s*<[^>]*>\s*$", "", text, flags=re.MULTILINE
     )
-    text = re.sub(r"\{sdy\.sharding\s*=\s*#sdy\.sharding<[^>]*>\}", "", text)
+    # `{sdy.sharding = #sdy.sharding<...>}` standalone (e.g. as a list entry
+    # in arg_attrs/res_attrs) → `{}` so the list arity is preserved. Empty
+    # string would leave `[, , ]` which fails the MLIR parser.
+    text = re.sub(r"\{sdy\.sharding\s*=\s*#sdy\.sharding<[^>]*>\}", "{}", text)
+    # Same attribute as a key inside a larger dict — drop the entry along
+    # with any leading or trailing comma.
+    text = re.sub(r",\s*sdy\.sharding\s*=\s*#sdy\.sharding<[^>]*>", "", text)
+    text = re.sub(
+        r"sdy\.sharding\s*=\s*#sdy\.sharding<[^>]*>\s*,?\s*", "", text)
     # Strip precision_config (not relevant for our compile path)
     text = re.sub(r",\s*precision_config\s*=\s*\[[^\]]*\]", "", text)
     text = re.sub(r",\s*precision\s*=\s*\[[^\]]*\]", "", text)

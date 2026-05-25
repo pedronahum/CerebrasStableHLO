@@ -16,7 +16,7 @@ error message points back here.
 - **Unknown**: not exercised, no test on file. Likely loud-fail.
 - All dtypes are `f32` unless stated; non-f32 is a loud-fail today.
 
-## Elementwise ops (S1, op-by-op)
+## Elementwise & shape ops (S1, op-by-op)
 
 | op | lowering | notes |
 |---|---|---|
@@ -27,9 +27,12 @@ error message points back here.
 | `stablehlo.maximum` | `@max` | same |
 | `stablehlo.minimum` | `@min` | same |
 | `stablehlo.dot_general` | `@gemm` | standard matmul only (no batching) |
+| `stablehlo.reshape` | `@reshape` | metadata-only (no element-count change); composer streams bytes through |
+| `stablehlo.broadcast_in_dim` | `@broadcast` + `bcast_mode` | `bcast_mode` derived from `broadcast_dimensions` — `last(bd) == out_rank-1` → mode 0 (tile/leading), else mode 1 (repeat/trailing). Covers Flax bias broadcasts. |
 
-Operand-shape mismatches (`a [N] + b [M, N]`) fail; JAX inserts an
-explicit `broadcast_in_dim` for these and that op isn't standalone yet.
+Operand-shape mismatches (`a [N] + b [M, N]`) trigger a JAX-side
+`broadcast_in_dim` which now decomposes; the binop downstream still
+needs both operands at the result shape.
 
 ## Fused patterns (S3)
 
@@ -94,12 +97,29 @@ float attribute on the `@activation` kernel.
 `max(x, 0)` is claimed first by the `relu` matcher above; only non-zero
 constants reach `scalar_max` / `scalar_min`.
 
+## Flax / Flax NNX coverage
+
+Mirrors MetalHLO's `Examples/FlaxExample/flax_metalhlo_example.py` for
+the subset we support. Run `python test/flax_probe.py` to refresh.
+
+| module | status | notes |
+|---|---|---|
+| `nn.Dense` | ✓ pass | `@gemm + @reshape + @broadcast + @add` chain |
+| `nn.Dense → relu → nn.Dense` (MLP) | ✓ pass | 9 rects; chains through composer |
+| `nn.Dense → softmax` | ✓ pass | bias add + softmax pattern |
+| `nn.LayerNorm` | ✗ fail | reduce-init constant survives matcher; Flax LayerNorm IR shape differs from raw JAX (slightly different reduce setup). Hand-written `(x - mean)/sqrt(var+eps) * gamma + beta` from JAX matches; Flax's doesn't. |
+| `nn.RMSNorm` | ✗ fail | same shape mismatch |
+| `nn.MultiHeadDotProductAttention` | ✗ fail | uses captured constants and reshape/transpose for head dim |
+| Flax `nnx.Linear`/`nnx.MLP` | ✗ fail | NNX traces with weights captured as inline `stablehlo.constant`s rather than function args — captured-constant lowering is missing |
+
+Workaround for NNX: use `nnx.split` / `nnx.merge` to surface weights as
+explicit jit args.
+
 ## Still on the S4 push (known loud-fail)
 
 | op | typical source | status |
 |---|---|---|
-| `stablehlo.broadcast_in_dim` (standalone) | scalar-to-tensor when not consumed by a scalar matcher, vector-to-tensor shape promotion | loud-fail |
-| `stablehlo.reshape` | `.reshape()`, multi-head attention | loud-fail |
+| `stablehlo.constant` (standalone, large) | NNX weight capture, intermediate constants | loud-fail; would need a "captured-constant input" lowering (synthesize a host buffer at compile time) |
 | `stablehlo.transpose` (standalone) | `.T`, weight transpose | loud-fail (only matched inside attention) |
 | `stablehlo.reduce` (standalone) | `.sum()`, `.mean()`, `.max()` along axis | loud-fail (only matched inside RMSNorm/LayerNorm/softmax) |
 | `stablehlo.cosine` / `stablehlo.sine` | RoPE | loud-fail |

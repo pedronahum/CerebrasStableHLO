@@ -1415,6 +1415,7 @@ struct StablehloToFabricPass
       std::string kernelName;
       std::string opKind;                // forwarded to fabric.kernel as `op_kind`
       std::optional<double> scalarVal;   // forwarded as `scalar_val` (f32 attr)
+      std::optional<int64_t> bcastMode;  // forwarded as `bcast_mode` (i64 attr)
       std::vector<int64_t> resultDims;
       // Empty for a plain S1 op (kernel operands == op operands).
       // Non-empty for an S2 pattern match (kernel operands picked by
@@ -1548,6 +1549,55 @@ struct StablehloToFabricPass
           return signalPassFailure();
         }
         p.kernelName = "gemm";
+      } else if (opName == "stablehlo.reshape") {
+        // S4: reshape is a no-op on the flat element layout — the
+        // shape change is purely metadata. CerebrasHLO's @reshape
+        // kernel just streams the input buffer through and the
+        // composer treats it as a 1-input, 1-output rect.
+        if (op.getNumOperands() != 1) {
+          op.emitError() << "--stablehlo-to-fabric: stablehlo.reshape "
+                            "expects 1 operand";
+          return signalPassFailure();
+        }
+        auto la = shapeOfOperand(op.getOperand(0));
+        int64_t inEls = 1, outEls = 1;
+        for (int64_t d : la) inEls *= d;
+        for (int64_t d : p.resultDims) outEls *= d;
+        if (inEls != outEls) {
+          op.emitError() << "--stablehlo-to-fabric: reshape changes "
+                            "element count (" << inEls << " → " << outEls
+                         << "); only metadata-only reshapes supported";
+          return signalPassFailure();
+        }
+        p.kernelName = "reshape";
+      } else if (opName == "stablehlo.broadcast_in_dim") {
+        // S4: broadcast_in_dim → @broadcast with bcast_mode derived
+        // from `broadcast_dimensions`. CerebrasHLO supports two
+        // modes:
+        //   mode 0 (tile, leading new axes): O[i] = X[i % inCount]
+        //   mode 1 (repeat, trailing new axes): O[i] = X[i / repeat]
+        // Heuristic: if the input's last dim maps to the output's
+        // last dim (i.e. `broadcast_dimensions.back() == out_rank-1`),
+        // any new axes are leading → mode 0. Otherwise mode 1. This
+        // covers Flax bias broadcasts and the common cases JAX emits.
+        if (op.getNumOperands() != 1) {
+          op.emitError() << "--stablehlo-to-fabric: broadcast_in_dim "
+                            "expects 1 operand";
+          return signalPassFailure();
+        }
+        auto bds = op.getAttrOfType<mlir::DenseI64ArrayAttr>(
+            "broadcast_dimensions");
+        if (!bds) {
+          op.emitError() << "--stablehlo-to-fabric: broadcast_in_dim "
+                            "missing broadcast_dimensions";
+          return signalPassFailure();
+        }
+        int outRank = (int)p.resultDims.size();
+        int64_t bcastMode = 0;
+        if (bds.size() > 0 && bds[bds.size() - 1] != outRank - 1)
+          bcastMode = 1;
+        p.kernelName = "broadcast";
+        p.bcastMode = bcastMode;
       } else {
         // The op survived all pattern matchers (it wasn't absorbed) and
         // isn't on the op-by-op S1 list. Print an actionable message
@@ -1561,7 +1611,8 @@ struct StablehloToFabricPass
             << "--stablehlo-to-fabric: op '" << opName
             << "' has no lowering. Supported today:\n"
             << "  - elementwise (op-by-op, S1): stablehlo.{add, multiply, "
-               "subtract, divide, maximum, minimum, dot_general}\n"
+               "subtract, divide, maximum, minimum, dot_general, "
+               "reshape, broadcast_in_dim}\n"
             << "  - fused patterns (S3): RMSNorm, LayerNorm, GELU(tanh), "
                "softmax, scaled-dot-product attention, SwiGLU\n"
             << "If this op is part of a higher-level pattern that's "
@@ -1739,6 +1790,8 @@ struct StablehloToFabricPass
         if (p.scalarVal.has_value())
           kernel->setAttr("scalar_val",
                           b.getF32FloatAttr((float)*p.scalarVal));
+        if (p.bcastMode.has_value())
+          kernel->setAttr("bcast_mode", b.getI64IntegerAttr(*p.bcastMode));
         // Emit a fabric.collect for each return-index this op feeds.
         for (unsigned ri : returnIdx) {
           std::string outName = "out" + std::to_string(ri);
