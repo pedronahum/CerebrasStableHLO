@@ -2095,7 +2095,7 @@ struct StablehloToFabricPass
       std::optional<llvm::SmallVector<int64_t>> sliceWindow;
       std::optional<int64_t> concatAxis;
       std::optional<std::string> reduceKind;
-      std::optional<int64_t> gemmM, gemmK, gemmN;
+      std::optional<int64_t> gemmM, gemmK, gemmN, gemmB;
       std::vector<int64_t> resultDims;
       // Empty for a plain S1 op (kernel operands == op operands).
       // Non-empty for an S2 pattern match (kernel operands picked by
@@ -2271,17 +2271,11 @@ struct StablehloToFabricPass
                          << ", rhs=" << Kr << ")";
           return signalPassFailure();
         }
-        if (B != 1) {
-          op.emitError() << "--stablehlo-to-fabric: dot_general with "
-                            "non-trivial batching (B="
-                         << B << ") not yet supported. Workaround: "
-                            "use B=1 (or all-size-1 batching dims).";
-          return signalPassFailure();
-        }
         p.kernelName = "gemm";
         p.gemmM = M;
         p.gemmK = K;
         p.gemmN = N;
+        if (B != 1) p.gemmB = B;
       } else if (opName == "stablehlo.reshape") {
         // S4: reshape is a no-op on the flat element layout — the
         // shape change is purely metadata. CerebrasHLO's @reshape
@@ -2714,6 +2708,8 @@ struct StablehloToFabricPass
           kernel->setAttr("gemm_k", b.getI64IntegerAttr(*p.gemmK));
         if (p.gemmN.has_value())
           kernel->setAttr("gemm_n", b.getI64IntegerAttr(*p.gemmN));
+        if (p.gemmB.has_value())
+          kernel->setAttr("gemm_b", b.getI64IntegerAttr(*p.gemmB));
         // Emit a fabric.collect for each return-index this op feeds.
         for (unsigned ri : returnIdx) {
           std::string outName = "out" + std::to_string(ri);
