@@ -1418,6 +1418,7 @@ struct StablehloToFabricPass
       std::optional<int64_t> bcastMode;  // forwarded as `bcast_mode` (i64 attr)
       std::optional<llvm::SmallVector<int64_t>> transposePerm;
       std::optional<llvm::SmallVector<int64_t>> sliceWindow;
+      std::optional<int64_t> concatAxis;
       std::optional<std::string> reduceKind;
       std::vector<int64_t> resultDims;
       // Empty for a plain S1 op (kernel operands == op operands).
@@ -1646,6 +1647,23 @@ struct StablehloToFabricPass
         llvm::SmallVector<int64_t> perms(perm.asArrayRef().begin(),
                                           perm.asArrayRef().end());
         p.transposePerm = std::move(perms);
+      } else if (opName == "stablehlo.concatenate") {
+        // S4: standalone concat → @concat with `concat_axis` attribute.
+        // CerebrasHLO's single-rect emitter handles 2 or 3 inputs.
+        if (op.getNumOperands() < 2 || op.getNumOperands() > 3) {
+          op.emitError() << "--stablehlo-to-fabric: stablehlo.concatenate "
+                            "supports 2 or 3 inputs (got "
+                         << op.getNumOperands() << ")";
+          return signalPassFailure();
+        }
+        auto dim = op.getAttrOfType<mlir::IntegerAttr>("dimension");
+        if (!dim) {
+          op.emitError() << "--stablehlo-to-fabric: stablehlo.concatenate "
+                            "missing dimension attribute";
+          return signalPassFailure();
+        }
+        p.kernelName = "concat";
+        p.concatAxis = dim.getInt();
       } else if (opName == "stablehlo.slice") {
         // S4: standalone slice → @slice with `slice_window` attribute
         // matching CerebrasHLO's contract (5 entries:
@@ -1749,7 +1767,8 @@ struct StablehloToFabricPass
             << "' has no lowering. Supported today:\n"
             << "  - elementwise / shape (op-by-op, S1): stablehlo.{add, "
                "multiply, subtract, divide, maximum, minimum, dot_general, "
-               "reshape, broadcast_in_dim, transpose, reduce, slice}\n"
+               "reshape, broadcast_in_dim, transpose, reduce, slice, "
+               "concatenate}\n"
             << "  - fused patterns (S3): RMSNorm, LayerNorm, GELU(tanh), "
                "softmax, scaled-dot-product attention, SwiGLU\n"
             << "If this op is part of a higher-level pattern that's "
@@ -1937,6 +1956,9 @@ struct StablehloToFabricPass
         if (p.sliceWindow.has_value())
           kernel->setAttr("slice_window",
                           b.getDenseI64ArrayAttr(*p.sliceWindow));
+        if (p.concatAxis.has_value())
+          kernel->setAttr("concat_axis",
+                          b.getI64IntegerAttr(*p.concatAxis));
         // Emit a fabric.collect for each return-index this op feeds.
         for (unsigned ri : returnIdx) {
           std::string outName = "out" + std::to_string(ri);
