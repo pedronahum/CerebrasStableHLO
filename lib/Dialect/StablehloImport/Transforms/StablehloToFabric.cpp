@@ -879,6 +879,257 @@ struct StablehloToFabricPass
       return m;
     };
 
+    // Flax LayerNorm decomposition (different shape from the JAX hand-
+    // written form above). Flax computes:
+    //   E[x]    = reduce_sum(x, axis=-1) / D
+    //   E[x²]   = reduce_sum(x², axis=-1) / D            (uses chlo.square)
+    //   var     = max(0, E[x²] - E[x]²)                  (clamp negatives)
+    //   y       = (x - E[x]) * rsqrt(var + eps) * gamma + beta
+    //
+    // Root is the final add (with the beta affine). Operands of root:
+    // multiply(centered, mulRsqrtGamma)  and  bd(bd(beta_arg)).
+    //
+    // ~25 stablehlo ops collapse to one @layernorm(x, gamma, beta).
+    auto tryMatchFlaxLayerNorm =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      auto isOp = [](mlir::Operation *op, llvm::StringRef name) {
+        return op && op->getName().getStringRef() == name;
+      };
+      auto unwrap2bdToArg = [&](mlir::Value v) -> mlir::BlockArgument {
+        mlir::Operation *bd1 = v.getDefiningOp();
+        if (!isOp(bd1, "stablehlo.broadcast_in_dim"))
+          return mlir::BlockArgument();
+        mlir::Operation *bd0 = bd1->getOperand(0).getDefiningOp();
+        if (!isOp(bd0, "stablehlo.reshape")) return mlir::BlockArgument();
+        return mlir::dyn_cast<mlir::BlockArgument>(bd0->getOperand(0));
+      };
+      auto unwrap1bdToConst = [&](mlir::Value v) -> mlir::Operation * {
+        mlir::Operation *bd = v.getDefiningOp();
+        if (!isOp(bd, "stablehlo.broadcast_in_dim")) return nullptr;
+        mlir::Operation *c = bd->getOperand(0).getDefiningOp();
+        if (!isOp(c, "stablehlo.constant")) return nullptr;
+        return c;
+      };
+
+      if (!isOp(root, "stablehlo.add")) return std::nullopt;
+      if (root->getNumOperands() != 2) return std::nullopt;
+
+      // Find betaArg side: bd(reshape(beta_1d)). The other side is the
+      // multiply.
+      mlir::Operation *mulOuter = nullptr;
+      mlir::BlockArgument betaArg;
+      mlir::Operation *betaBd = nullptr, *betaReshape = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *m = root->getOperand(sw).getDefiningOp();
+        mlir::Value other = root->getOperand(1 - sw);
+        mlir::Operation *bd1 = other.getDefiningOp();
+        if (!isOp(m, "stablehlo.multiply")) continue;
+        if (!isOp(bd1, "stablehlo.broadcast_in_dim")) continue;
+        mlir::Operation *rsh = bd1->getOperand(0).getDefiningOp();
+        if (!isOp(rsh, "stablehlo.reshape")) continue;
+        auto arg = mlir::dyn_cast<mlir::BlockArgument>(rsh->getOperand(0));
+        if (!arg || arg.getOwner() != &body) continue;
+        mulOuter = m;
+        betaArg = arg;
+        betaBd = bd1;
+        betaReshape = rsh;
+        break;
+      }
+      if (!mulOuter || !betaArg) return std::nullopt;
+
+      // mulOuter = multiply(centered, rsqrtGamma)  (commutative).
+      mlir::Operation *centered = nullptr;
+      mlir::Operation *rsqrtGamma = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *a = mulOuter->getOperand(sw).getDefiningOp();
+        mlir::Operation *b = mulOuter->getOperand(1 - sw).getDefiningOp();
+        if (isOp(a, "stablehlo.subtract") && isOp(b, "stablehlo.multiply")) {
+          centered = a;
+          rsqrtGamma = b;
+          break;
+        }
+      }
+      if (!centered || !rsqrtGamma) return std::nullopt;
+
+      // rsqrtGamma = multiply(bd(rsqrt(...)), bd(reshape(gamma_arg))).
+      mlir::Operation *rsqrtBd = nullptr;
+      mlir::BlockArgument gammaArg;
+      mlir::Operation *gammaBd = nullptr, *gammaReshape = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *a = rsqrtGamma->getOperand(sw).getDefiningOp();
+        mlir::Operation *b = rsqrtGamma->getOperand(1 - sw).getDefiningOp();
+        if (!isOp(a, "stablehlo.broadcast_in_dim")) continue;
+        if (!isOp(b, "stablehlo.broadcast_in_dim")) continue;
+        mlir::Operation *aInner = a->getOperand(0).getDefiningOp();
+        mlir::Operation *bInner = b->getOperand(0).getDefiningOp();
+        if (isOp(aInner, "stablehlo.rsqrt") &&
+            isOp(bInner, "stablehlo.reshape")) {
+          rsqrtBd = a;
+          gammaBd = b;
+          gammaReshape = bInner;
+          break;
+        }
+        if (isOp(bInner, "stablehlo.rsqrt") &&
+            isOp(aInner, "stablehlo.reshape")) {
+          rsqrtBd = b;
+          gammaBd = a;
+          gammaReshape = aInner;
+          break;
+        }
+      }
+      if (!rsqrtBd || !gammaReshape) return std::nullopt;
+      auto gArg = mlir::dyn_cast<mlir::BlockArgument>(
+          gammaReshape->getOperand(0));
+      if (!gArg || gArg.getOwner() != &body) return std::nullopt;
+      gammaArg = gArg;
+
+      // rsqrtBd's operand is rsqrt(varAddEps). varAddEps = add(varBd, epsBd).
+      mlir::Operation *rsqrtOp = rsqrtBd->getOperand(0).getDefiningOp();
+      mlir::Operation *varAddEps = rsqrtOp->getOperand(0).getDefiningOp();
+      if (!isOp(varAddEps, "stablehlo.add")) return std::nullopt;
+      mlir::Operation *varBdInner = nullptr;
+      mlir::Operation *epsConst = nullptr;
+      mlir::Operation *epsBd = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *bd = varAddEps->getOperand(sw).getDefiningOp();
+        mlir::Operation *c = unwrap1bdToConst(varAddEps->getOperand(1 - sw));
+        if (isOp(bd, "stablehlo.broadcast_in_dim") && c) {
+          varBdInner = bd;
+          epsConst = c;
+          epsBd = varAddEps->getOperand(1 - sw).getDefiningOp();
+          break;
+        }
+      }
+      if (!varBdInner || !epsConst) return std::nullopt;
+
+      // varBdInner = broadcast_in_dim of var_clamped ([D] → [D,1])
+      mlir::Operation *varClamped = varBdInner->getOperand(0).getDefiningOp();
+      if (!isOp(varClamped, "stablehlo.maximum")) return std::nullopt;
+      // var_clamped = maximum(bd(zero_const), var_raw)
+      mlir::Operation *zeroBd = nullptr, *zeroConst = nullptr;
+      mlir::Operation *varRaw = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *c = unwrap1bdToConst(varClamped->getOperand(sw));
+        mlir::Operation *o = varClamped->getOperand(1 - sw).getDefiningOp();
+        if (c && isOp(o, "stablehlo.subtract")) {
+          zeroBd = varClamped->getOperand(sw).getDefiningOp();
+          zeroConst = c;
+          varRaw = o;
+          break;
+        }
+      }
+      if (!varRaw) return std::nullopt;
+
+      // var_raw = subtract(meanOfSq, mean_squared)
+      mlir::Operation *meanOfSq = varRaw->getOperand(0).getDefiningOp();
+      mlir::Operation *meanSquared = varRaw->getOperand(1).getDefiningOp();
+      if (!isOp(meanOfSq, "stablehlo.divide")) return std::nullopt;
+      // `chlo.square(x)` is decomposed to `stablehlo.multiply(x, x)` by
+      // JAX's bytecode pipeline before we see it. Accept either form.
+      if (!isOp(meanSquared, "chlo.square") &&
+          !(isOp(meanSquared, "stablehlo.multiply") &&
+            meanSquared->getOperand(0) == meanSquared->getOperand(1)))
+        return std::nullopt;
+
+      // meanSquared = square(mean) where mean = divide(sumX_or_bd(sumX), bd(D)).
+      // Flax emits the reduce result directly (1-D); JAX's hand-written
+      // form wraps it in a broadcast. Accept either.
+      mlir::Operation *mean = meanSquared->getOperand(0).getDefiningOp();
+      if (!isOp(mean, "stablehlo.divide")) return std::nullopt;
+      mlir::Operation *sumXBd = nullptr;  // optional bd wrapping sumX
+      mlir::Operation *sumX = mean->getOperand(0).getDefiningOp();
+      if (isOp(sumX, "stablehlo.broadcast_in_dim")) {
+        sumXBd = sumX;
+        sumX = sumXBd->getOperand(0).getDefiningOp();
+      }
+      if (!isOp(sumX, "stablehlo.reduce")) return std::nullopt;
+      mlir::Operation *dBdMean = mean->getOperand(1).getDefiningOp();
+      mlir::Operation *dConstMean = unwrap1bdToConst(mean->getOperand(1));
+      if (!dConstMean) return std::nullopt;
+
+      // meanOfSq = divide(sumSq_or_bd(sumSq), bd(D)).
+      mlir::Operation *sumSqBd = nullptr;
+      mlir::Operation *sumSq = meanOfSq->getOperand(0).getDefiningOp();
+      if (isOp(sumSq, "stablehlo.broadcast_in_dim")) {
+        sumSqBd = sumSq;
+        sumSq = sumSqBd->getOperand(0).getDefiningOp();
+      }
+      if (!isOp(sumSq, "stablehlo.reduce")) return std::nullopt;
+      mlir::Operation *dBdSq = meanOfSq->getOperand(1).getDefiningOp();
+      mlir::Operation *dConstSq = unwrap1bdToConst(meanOfSq->getOperand(1));
+      if (!dConstSq) return std::nullopt;
+
+      // sumX = reduce(x_arg, init0, add, dim=last).
+      mlir::Value xVal = sumX->getOperand(0);
+      mlir::Operation *sumXInit = sumX->getOperand(1).getDefiningOp();
+      if (!isOp(sumXInit, "stablehlo.constant")) return std::nullopt;
+      auto sumXDims =
+          sumX->getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
+      if (!sumXDims || sumXDims.size() != 1) return std::nullopt;
+
+      // sumSq = reduce(square(x_arg), init0, add, dim=last). Accept the
+      // chlo.square form OR its `multiply(x, x)` decomposition.
+      mlir::Operation *sqOp = sumSq->getOperand(0).getDefiningOp();
+      bool isChlo = isOp(sqOp, "chlo.square");
+      bool isMulSelf = isOp(sqOp, "stablehlo.multiply") &&
+                       sqOp->getOperand(0) == sqOp->getOperand(1);
+      if (!isChlo && !isMulSelf) return std::nullopt;
+      if (sqOp->getOperand(0) != xVal) return std::nullopt;
+      mlir::Operation *sumSqInit = sumSq->getOperand(1).getDefiningOp();
+      if (!isOp(sumSqInit, "stablehlo.constant")) return std::nullopt;
+      auto sumSqDims =
+          sumSq->getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
+      if (!sumSqDims || sumSqDims.size() != 1) return std::nullopt;
+
+      // centered = subtract(x_arg, bd(bd(mean))).  Mean is [N];
+      // broadcast to [N,1] then [N,D].
+      if (centered->getOperand(0) != xVal) return std::nullopt;
+      mlir::Operation *meanBd2 = centered->getOperand(1).getDefiningOp();
+      if (!isOp(meanBd2, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      mlir::Operation *meanBd1 = meanBd2->getOperand(0).getDefiningOp();
+      if (!isOp(meanBd1, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      // The inner broadcast should be of the same `mean` divide.
+      if (meanBd1->getOperand(0).getDefiningOp() != mean)
+        return std::nullopt;
+
+      // Shape validation: x [N, D], gamma [D], beta [D].
+      auto xType = mlir::dyn_cast<mlir::RankedTensorType>(xVal.getType());
+      auto gType = mlir::dyn_cast<mlir::RankedTensorType>(gammaArg.getType());
+      auto bType = mlir::dyn_cast<mlir::RankedTensorType>(betaArg.getType());
+      if (!xType || xType.getShape().size() != 2) return std::nullopt;
+      if (!gType || gType.getShape().size() != 1) return std::nullopt;
+      if (!bType || bType.getShape().size() != 1) return std::nullopt;
+      int64_t N = xType.getShape()[0], D = xType.getShape()[1];
+      if (gType.getShape()[0] != D || bType.getShape()[0] != D)
+        return std::nullopt;
+
+      // Both D consts equal D.
+      auto checkD = [&](mlir::Operation *c) -> bool {
+        auto v = c->getAttrOfType<mlir::DenseElementsAttr>("value");
+        if (!v) return false;
+        if (!mlir::isa<mlir::FloatType>(v.getElementType())) return false;
+        auto f = *v.getValues<llvm::APFloat>().begin();
+        return std::fabs(f.convertToFloat() - (float)D) < 1e-4f;
+      };
+      if (!checkD(dConstMean) || !checkD(dConstSq)) return std::nullopt;
+
+      PatternMatch m;
+      m.kernelName = "layernorm";
+      m.operands = {xVal, gammaArg, betaArg};
+      m.resultDims = {N, D};
+      m.rootOp = root;
+      for (auto *op : {root, mulOuter, centered, rsqrtGamma,
+                       rsqrtBd, rsqrtOp, varAddEps, varBdInner,
+                       varClamped, varRaw, meanOfSq, meanSquared,
+                       mean, sumXBd, sumX, sumSqBd, sumSq, sqOp,
+                       betaBd, betaReshape, gammaBd, gammaReshape,
+                       dBdMean, dBdSq, dConstMean, dConstSq,
+                       epsBd, epsConst, sumXInit, sumSqInit,
+                       zeroBd, zeroConst, meanBd1, meanBd2})
+        if (op) m.absorbed.insert(op);
+      return m;
+    };
+
     // JAX SwiGLU FFN — `Y = (silu(X @ W_gate) * (X @ W_up)) @ W_down`.
     // After inlining, JAX emits silu(z) = z * (1 / (1 + exp(-z))). Root is
     // the outermost dot_general; the matcher walks back through the multiply
@@ -1347,7 +1598,8 @@ struct StablehloToFabricPass
     std::vector<Matcher> matcherPasses = {
         tryMatchSwiglu,
         tryMatchAttention,
-        tryMatchLayerNorm,
+        tryMatchFlaxLayerNorm,    // Flax's E[x²]-E[x]² shape
+        tryMatchLayerNorm,        // JAX's hand-written (x-mean)² shape
         tryMatchRmsNorm,
         tryMatchGeluTanh,
         tryMatchSilu,      // wraps sigmoid — run before tryMatchSigmoid
