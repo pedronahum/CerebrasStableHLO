@@ -1092,14 +1092,15 @@ struct StablehloToFabricPass
       if (meanBd1->getOperand(0).getDefiningOp() != mean)
         return std::nullopt;
 
-      // Shape validation: x [N, D], gamma [D], beta [D].
+      // Shape validation: x [..., D], gamma [D], beta [D]. Rank ≥ 2
+      // for x. Leading dims are "rows"; only the last dim is D.
       auto xType = mlir::dyn_cast<mlir::RankedTensorType>(xVal.getType());
       auto gType = mlir::dyn_cast<mlir::RankedTensorType>(gammaArg.getType());
       auto bType = mlir::dyn_cast<mlir::RankedTensorType>(betaArg.getType());
-      if (!xType || xType.getShape().size() != 2) return std::nullopt;
+      if (!xType || xType.getShape().size() < 2) return std::nullopt;
       if (!gType || gType.getShape().size() != 1) return std::nullopt;
       if (!bType || bType.getShape().size() != 1) return std::nullopt;
-      int64_t N = xType.getShape()[0], D = xType.getShape()[1];
+      int64_t D = xType.getShape().back();
       if (gType.getShape()[0] != D || bType.getShape()[0] != D)
         return std::nullopt;
 
@@ -1116,7 +1117,7 @@ struct StablehloToFabricPass
       PatternMatch m;
       m.kernelName = "layernorm";
       m.operands = {xVal, gammaArg, betaArg};
-      m.resultDims = {N, D};
+      m.resultDims.assign(xType.getShape().begin(), xType.getShape().end());
       m.rootOp = root;
       for (auto *op : {root, mulOuter, centered, rsqrtGamma,
                        rsqrtBd, rsqrtOp, varAddEps, varBdInner,
@@ -1283,12 +1284,12 @@ struct StablehloToFabricPass
         if (xMaybeCentered != xVal) return std::nullopt;
       }
 
-      // Shape validation: x [N, D], gamma [D].
+      // Shape validation: x [..., D], gamma [D]. Rank ≥ 2 for x.
       auto xType = mlir::dyn_cast<mlir::RankedTensorType>(xVal.getType());
       auto gType = mlir::dyn_cast<mlir::RankedTensorType>(gammaArg.getType());
-      if (!xType || xType.getShape().size() != 2) return std::nullopt;
+      if (!xType || xType.getShape().size() < 2) return std::nullopt;
       if (!gType || gType.getShape().size() != 1) return std::nullopt;
-      int64_t N = xType.getShape()[0], D = xType.getShape()[1];
+      int64_t D = xType.getShape().back();
       if (gType.getShape()[0] != D) return std::nullopt;
 
       // D const equals D.
@@ -1300,7 +1301,7 @@ struct StablehloToFabricPass
       PatternMatch m;
       m.kernelName = "rmsnorm";
       m.operands = {xVal, gammaArg};
-      m.resultDims = {N, D};
+      m.resultDims.assign(xType.getShape().begin(), xType.getShape().end());
       m.rootOp = root;
       for (auto *op : {root, rsqrtGamma, rsqrtBd, rsqrtOp,
                        meanAddEps, meanBdInner, meanOfSq, sumSqBd, sumSq,
