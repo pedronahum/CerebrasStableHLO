@@ -159,6 +159,27 @@ def main() -> int:
             return 1
         print(f"  OK  {name}: max|diff|={diff:.2e}")
 
+    # S4 standalone shape ops (Tier 1): @transpose, @reshape, @reduce.
+    # `mean(axis=-1)` is intentionally omitted — reduce + scalar_div is
+    # a 2-rect chain whose 1-D route the composer doesn't yet accept.
+    print("\n--- standalone shape ops through @transpose/@reshape/@reduce ---")
+    sh_x = jnp.array(rng.standard_normal((4, 8)).astype(np.float32))
+    sh_xn = np.asarray(sh_x)
+    shape_cases = [
+        ("x.T",            lambda z: z.T,                 sh_xn.T),
+        ("reshape(2, 16)", lambda z: z.reshape(2, 16),    sh_xn.reshape(2, 16)),
+        ("sum(axis=-1)",   lambda z: z.sum(axis=-1),      sh_xn.sum(axis=-1)),
+        ("max(axis=-1)",   lambda z: z.max(axis=-1),      sh_xn.max(axis=-1)),
+        ("min(axis=-1)",   lambda z: z.min(axis=-1),      sh_xn.min(axis=-1)),
+    ]
+    for name, fn, want in shape_cases:
+        got = jax.jit(fn)(sh_x)
+        diff = np.abs(np.asarray(got) - want).max()
+        if not np.allclose(np.asarray(got), want, atol=1e-5):
+            print(f"  BAD {name}: max|diff|={diff}")
+            return 1
+        print(f"  OK  {name}: max|diff|={diff:.2e}")
+
     # S2 LayerNorm pattern: JAX's ~24-op LayerNorm decomposition
     # collapses to a single fabric.kernel @layernorm.
     print("\n--- LayerNorm through fused @layernorm on simulator ---")

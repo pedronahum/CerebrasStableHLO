@@ -1416,6 +1416,8 @@ struct StablehloToFabricPass
       std::string opKind;                // forwarded to fabric.kernel as `op_kind`
       std::optional<double> scalarVal;   // forwarded as `scalar_val` (f32 attr)
       std::optional<int64_t> bcastMode;  // forwarded as `bcast_mode` (i64 attr)
+      std::optional<llvm::SmallVector<int64_t>> transposePerm;
+      std::optional<std::string> reduceKind;
       std::vector<int64_t> resultDims;
       // Empty for a plain S1 op (kernel operands == op operands).
       // Non-empty for an S2 pattern match (kernel operands picked by
@@ -1423,7 +1425,7 @@ struct StablehloToFabricPass
       // that get skipped via `absorbed`).
       llvm::SmallVector<mlir::Value> kernelOperands;
     };
-    llvm::SmallVector<OpPlan> plan;
+    std::vector<OpPlan> plan;
     auto shapeOfOperand = [&](mlir::Value v) -> std::vector<int64_t> {
       if (auto ba = mlir::dyn_cast<mlir::BlockArgument>(v))
         return argDims[ba.getArgNumber()];
@@ -1432,6 +1434,30 @@ struct StablehloToFabricPass
         if (v.getDefiningOp() == p.op) return p.resultDims;
       return {};
     };
+    // Pre-walk: reduce-init constants are folded by the reduce kernel
+    // (it uses the per-kind identity, so the init value isn't actually
+    // forwarded). Skip them in the body walk to avoid the
+    // unsupported-op error.
+    for (mlir::Operation *opPtr : bodyOps) {
+      if (opPtr->getName().getStringRef() != "stablehlo.constant") continue;
+      bool onlyReduceInit = true;
+      bool anyUser = false;
+      for (mlir::Operation *user : opPtr->getUsers()) {
+        anyUser = true;
+        if (user->getName().getStringRef() != "stablehlo.reduce") {
+          onlyReduceInit = false;
+          break;
+        }
+        // The init operand of a reduce is operand 1; if our constant
+        // is the data operand 0, we DO need to lower it (and we don't).
+        if (user->getOperand(1).getDefiningOp() != opPtr) {
+          onlyReduceInit = false;
+          break;
+        }
+      }
+      if (anyUser && onlyReduceInit) absorbed.insert(opPtr);
+    }
+
     for (mlir::Operation *opPtr : bodyOps) {
       // Skip intermediate ops absorbed by a higher-level pattern unless
       // this op IS the pattern's root.
@@ -1457,14 +1483,17 @@ struct StablehloToFabricPass
         return signalPassFailure();
       }
       // Validate every operand is something we can reference: either a
-      // block arg or a prior op's result. Forward refs and non-tensor
-      // operands aren't supported.
+      // block arg, a prior op's result, or an op we've already
+      // absorbed (e.g. a reduce-init constant the reduce kernel folds).
+      // Forward refs and non-tensor operands aren't supported.
       for (unsigned i = 0; i < op.getNumOperands(); ++i) {
         mlir::Value v = op.getOperand(i);
         if (mlir::isa<mlir::BlockArgument>(v)) continue;
+        mlir::Operation *def = v.getDefiningOp();
+        if (def && absorbed.contains(def)) continue;
         bool seen = false;
         for (const OpPlan &p : plan)
-          if (v.getDefiningOp() == p.op) { seen = true; break; }
+          if (def == p.op) { seen = true; break; }
         if (!seen) {
           op.emitError() << "--stablehlo-to-fabric: " << opName
                          << " operand " << i
@@ -1598,6 +1627,82 @@ struct StablehloToFabricPass
           bcastMode = 1;
         p.kernelName = "broadcast";
         p.bcastMode = bcastMode;
+      } else if (opName == "stablehlo.transpose") {
+        // S4: standalone `stablehlo.transpose(x) {permutation}` →
+        // `@transpose` with `transpose_perm` attr.
+        if (op.getNumOperands() != 1) {
+          op.emitError() << "--stablehlo-to-fabric: stablehlo.transpose "
+                            "expects 1 operand";
+          return signalPassFailure();
+        }
+        auto perm = op.getAttrOfType<mlir::DenseI64ArrayAttr>("permutation");
+        if (!perm) {
+          op.emitError() << "--stablehlo-to-fabric: stablehlo.transpose "
+                            "missing permutation attribute";
+          return signalPassFailure();
+        }
+        p.kernelName = "transpose";
+        llvm::SmallVector<int64_t> perms(perm.asArrayRef().begin(),
+                                          perm.asArrayRef().end());
+        p.transposePerm = std::move(perms);
+      } else if (opName == "stablehlo.reduce") {
+        // S4: standalone `stablehlo.reduce(x, init) { dim }` for the
+        // sum/max/min kinds → `@reduce` with `reduce_kind`. Reduces the
+        // last axis of a rank-2 input to a rank-1 output. The init
+        // value must be a constant (we don't validate its value — JAX's
+        // 0.0 for sum, -inf for max, +inf for min are all assumed).
+        if (op.getNumOperands() != 2 || op.getNumRegions() != 1) {
+          op.emitError() << "--stablehlo-to-fabric: stablehlo.reduce "
+                            "expects 2 operands and 1 body region";
+          return signalPassFailure();
+        }
+        // Body must be a single binary op (add/maximum/minimum) followed
+        // by stablehlo.return.
+        mlir::Region &reduceBody = op.getRegion(0);
+        if (!reduceBody.hasOneBlock()) {
+          op.emitError() << "--stablehlo-to-fabric: reduce body must "
+                            "have exactly one block";
+          return signalPassFailure();
+        }
+        std::string kind;
+        for (mlir::Operation &b : reduceBody.front()) {
+          if (b.getName().getStringRef() == "stablehlo.add")      kind = "sum";
+          else if (b.getName().getStringRef() == "stablehlo.maximum") kind = "max";
+          else if (b.getName().getStringRef() == "stablehlo.minimum") kind = "min";
+        }
+        if (kind.empty()) {
+          op.emitError() << "--stablehlo-to-fabric: reduce body must be "
+                            "add (sum) / maximum (max) / minimum (min)";
+          return signalPassFailure();
+        }
+        // Init operand must be a constant we can ignore; the kernel
+        // uses the per-kind identity. Don't pass init to the kernel.
+        auto initOp = op.getOperand(1).getDefiningOp();
+        if (!initOp ||
+            initOp->getName().getStringRef() != "stablehlo.constant") {
+          op.emitError() << "--stablehlo-to-fabric: reduce init must be a "
+                            "stablehlo.constant";
+          return signalPassFailure();
+        }
+        auto dims = op.getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
+        if (!dims || dims.size() != 1) {
+          op.emitError() << "--stablehlo-to-fabric: only single-axis "
+                            "reduce is supported";
+          return signalPassFailure();
+        }
+        auto inT = mlir::dyn_cast<mlir::RankedTensorType>(
+            op.getOperand(0).getType());
+        if (!inT || inT.getShape().size() != 2 ||
+            dims[0] != (int64_t)inT.getShape().size() - 1) {
+          op.emitError() << "--stablehlo-to-fabric: reduce only supports "
+                            "rank-2 input over the last axis (got rank "
+                         << (inT ? (int)inT.getShape().size() : -1) << ")";
+          return signalPassFailure();
+        }
+        // Inputs to the kernel: just the data tensor (init is folded).
+        p.kernelOperands.push_back(op.getOperand(0));
+        p.kernelName = "reduce";
+        p.reduceKind = kind;
       } else {
         // The op survived all pattern matchers (it wasn't absorbed) and
         // isn't on the op-by-op S1 list. Print an actionable message
@@ -1610,9 +1715,9 @@ struct StablehloToFabricPass
         op.emitError()
             << "--stablehlo-to-fabric: op '" << opName
             << "' has no lowering. Supported today:\n"
-            << "  - elementwise (op-by-op, S1): stablehlo.{add, multiply, "
-               "subtract, divide, maximum, minimum, dot_general, "
-               "reshape, broadcast_in_dim}\n"
+            << "  - elementwise / shape (op-by-op, S1): stablehlo.{add, "
+               "multiply, subtract, divide, maximum, minimum, dot_general, "
+               "reshape, broadcast_in_dim, transpose, reduce}\n"
             << "  - fused patterns (S3): RMSNorm, LayerNorm, GELU(tanh), "
                "softmax, scaled-dot-product attention, SwiGLU\n"
             << "If this op is part of a higher-level pattern that's "
@@ -1792,6 +1897,11 @@ struct StablehloToFabricPass
                           b.getF32FloatAttr((float)*p.scalarVal));
         if (p.bcastMode.has_value())
           kernel->setAttr("bcast_mode", b.getI64IntegerAttr(*p.bcastMode));
+        if (p.transposePerm.has_value())
+          kernel->setAttr("transpose_perm",
+                          b.getDenseI64ArrayAttr(*p.transposePerm));
+        if (p.reduceKind.has_value())
+          kernel->setAttr("reduce_kind", b.getStringAttr(*p.reduceKind));
         // Emit a fabric.collect for each return-index this op feeds.
         for (unsigned ri : returnIdx) {
           std::string outName = "out" + std::to_string(ri);
