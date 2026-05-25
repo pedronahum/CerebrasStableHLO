@@ -52,37 +52,63 @@ match doesn't preempt a fused one. Operands can be block args or
 intermediate values from earlier kernels — the importer wires
 intermediates via the producing rect's result.
 
-## Known loud-fail ops (S4 push)
+## Standalone unaries (S4 — added)
 
-Common things JAX emits that we don't yet lower:
+Direct `stablehlo.<op>(x)` → `fabric.kernel @activation(x) {op_kind=<op>}`.
+CerebrasHLO's `matchUnarySingle` and graph composer both consume the
+`op_kind` attribute, so these work standalone *and* in multi-rect chains.
+
+| op | op_kind | source |
+|---|---|---|
+| `stablehlo.tanh` | `tanh` | `jnp.tanh`, `jax.nn.tanh` |
+| `stablehlo.exponential` | `exp` | `jnp.exp` |
+| `stablehlo.negate` | `neg` | unary `-x` |
+| `stablehlo.sqrt` | `sqrt` | norms, distances |
+| `stablehlo.rsqrt` | `rsqrt` | `jax.lax.rsqrt` |
+
+## Activation patterns (S4 — added)
+
+| pattern | matched chain | op_kind |
+|---|---|---|
+| `relu(x)` | `maximum(broadcast(0.0), x)` | `relu` |
+| `sigmoid(x)` | `1 / (1 + exp(-x))` with broadcast(1.0)s | `sigmoid` |
+| `silu(x)` | `x * sigmoid(x)` | `silu` |
+
+## Scalar binops (S4 — added)
+
+Match `binop(broadcast(constant), x)` or `binop(x, broadcast(constant))`.
+The constant is baked into the per-PE CSL body via a `scalar_val`
+float attribute on the `@activation` kernel.
+
+| pattern | op_kind | example |
+|---|---|---|
+| `x + c`, `c + x` | `scalar_add` | `x + 1.5` |
+| `x * c`, `c * x` | `scalar_mul` | `x * 2.0` |
+| `x - c` | `scalar_sub_rhs` | `x - 0.5` |
+| `c - x` | `scalar_sub_lhs` | `0.5 - x` |
+| `x / c` | `scalar_div_rhs` | `x / 3.0` |
+| `c / x` | `scalar_div_lhs` | `4.0 / x` |
+| `max(x, c)`, `max(c, x)` (c ≠ 0) | `scalar_max` | `jnp.maximum(x, 0.3)` |
+| `min(x, c)`, `min(c, x)` | `scalar_min` | `jnp.minimum(x, 0.7)` |
+
+`max(x, 0)` is claimed first by the `relu` matcher above; only non-zero
+constants reach `scalar_max` / `scalar_min`.
+
+## Still on the S4 push (known loud-fail)
 
 | op | typical source | status |
 |---|---|---|
-| `stablehlo.constant` (standalone) | any `x * 2.0`, `relu`, `sigmoid` | loud-fail; usually expected to be absorbed by a higher-level matcher |
-| `stablehlo.broadcast_in_dim` (standalone) | scalar-to-tensor, shape promotion | loud-fail |
+| `stablehlo.broadcast_in_dim` (standalone) | scalar-to-tensor when not consumed by a scalar matcher, vector-to-tensor shape promotion | loud-fail |
 | `stablehlo.reshape` | `.reshape()`, multi-head attention | loud-fail |
 | `stablehlo.transpose` (standalone) | `.T`, weight transpose | loud-fail (only matched inside attention) |
 | `stablehlo.reduce` (standalone) | `.sum()`, `.mean()`, `.max()` along axis | loud-fail (only matched inside RMSNorm/LayerNorm/softmax) |
-| `stablehlo.tanh` (standalone) | `jnp.tanh`, `jax.nn.tanh` | loud-fail |
-| `stablehlo.exponential` (standalone) | `jnp.exp` | loud-fail |
-| `stablehlo.negate` (standalone) | unary `-x` | loud-fail |
-| `stablehlo.sqrt` / `stablehlo.rsqrt` (standalone) | norms, RoPE | loud-fail |
 | `stablehlo.cosine` / `stablehlo.sine` | RoPE | loud-fail |
 | `stablehlo.compare` + `stablehlo.select` | `jnp.where`, causal masking | loud-fail |
 | `stablehlo.gather` / `stablehlo.scatter` | embedding lookup, indexed updates | loud-fail |
 | `stablehlo.slice` / `stablehlo.concatenate` | sequence splitting, attention-head extraction | loud-fail |
 | `stablehlo.iota` | range, mask construction | loud-fail |
 | `stablehlo.erf` | exact GELU | loud-fail |
-
-## Functional-form patterns that fail today
-
-| pattern | reason | workaround |
-|---|---|---|
-| `relu(x)` | `maximum(broadcast(0.0), x)` — no scalar-broadcast matcher | use `jnp.maximum(x, 0.0)` directly (same chain, same fail) |
-| `sigmoid(x)` | `1 / (1 + exp(-x))` with broadcast(1.0) — no sigmoid matcher | inline as `1 / (1 + jnp.exp(-x))` (same chain, same fail) |
-| `silu(x)` | `x * sigmoid(x)` — no silu matcher (standalone) | works inside `swiglu` decomposition |
-| `x * 2.0` (scalar-tensor) | `multiply(x, broadcast(2.0))` — no scalar matcher | broadcast manually to a tensor of `2.0`s as a separate JAX input |
-| `f(x) → (y1, y2)` | multi-output return | split into multiple `jax.jit`s |
+| multi-output return | `f(x) → (y1, y2)` | loud-fail; split into multiple `jax.jit`s |
 
 ## Dtype / shape limitations
 

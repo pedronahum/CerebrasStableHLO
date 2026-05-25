@@ -123,14 +123,28 @@ def main() -> int:
         return 1
     print(f"  OK  softmax: max|diff|={diff:.2e}")
 
-    # S4 activations: relu / sigmoid / tanh / silu collapse to a
-    # single `@activation` kernel (one per kind) on a 1x1 rect.
+    # S4 activations: relu / sigmoid / tanh / silu / exp / neg / sqrt /
+    # rsqrt collapse to a single `@activation` kernel (one per kind) on
+    # a 1x1 rect. Scalar binops (x*2, x+1, c-x, c/x, max/min vs scalar)
+    # bake the constant into the body via a `scalar_val` attribute.
     print("\n--- standalone activations through fused @activation ---")
     act_cases = [
         ("relu", jax.nn.relu, lambda v: np.maximum(v, 0)),
         ("sigmoid", jax.nn.sigmoid, lambda v: 1.0 / (1.0 + np.exp(-v))),
         ("tanh", jnp.tanh, lambda v: np.tanh(v)),
         ("silu", jax.nn.silu, lambda v: v * (1.0 / (1.0 + np.exp(-v)))),
+        ("exp", jnp.exp, lambda v: np.exp(v)),
+        ("neg", lambda z: -z, lambda v: -v),
+        # sqrt / rsqrt need positive inputs; the regression block below
+        # uses an abs() trick.
+        ("x * 2.0", lambda z: z * 2.0, lambda v: v * 2.0),
+        ("x + 1.5", lambda z: z + 1.5, lambda v: v + 1.5),
+        ("0.5 - x", lambda z: 0.5 - z, lambda v: 0.5 - v),
+        ("x / 3.0", lambda z: z / 3.0, lambda v: v / 3.0),
+        ("4.0 / (x + 5)", lambda z: 4.0 / (z + 5.0),
+         lambda v: 4.0 / (v + 5.0)),
+        ("max(x, 0.3)", lambda z: jnp.maximum(z, 0.3),
+         lambda v: np.maximum(v, 0.3)),
     ]
     for name, fn, ref in act_cases:
         @jax.jit

@@ -195,6 +195,7 @@ struct StablehloToFabricPass
     struct PatternMatch {
       std::string kernelName;            // "rmsnorm"
       std::string opKind;                // optional, for "activation": "relu" | ...
+      std::optional<double> scalarVal;   // optional, baked into per-PE body
       llvm::SmallVector<mlir::Value> operands;  // host inputs to the kernel
       std::vector<int64_t> resultDims;   // shape of the chain's result
       mlir::Operation *rootOp = nullptr; // the op whose result we replace
@@ -1036,15 +1037,121 @@ struct StablehloToFabricPass
       return t;
     };
 
-    // Standalone `stablehlo.tanh(x)` → @activation(x) {op_kind="tanh"}.
-    auto tryMatchTanh =
+    // Helper: if `v` is `broadcast_in_dim(constant<scalar_f32>)`,
+    // returns the scalar value and the absorbable broadcast + const
+    // ops. The constant must be a 0-D or 1-element f32 scalar.
+    auto unwrapScalarBd =
+        [&](mlir::Value v, double &outVal,
+            mlir::Operation **bd_out,
+            mlir::Operation **c_out) -> bool {
+      mlir::Operation *bd = v.getDefiningOp();
+      if (!isOpName(bd, "stablehlo.broadcast_in_dim")) return false;
+      mlir::Operation *c = bd->getOperand(0).getDefiningOp();
+      if (!isOpName(c, "stablehlo.constant")) return false;
+      auto val = c->getAttrOfType<mlir::DenseElementsAttr>("value");
+      if (!val) return false;
+      if (!mlir::isa<mlir::FloatType>(val.getElementType())) return false;
+      if (val.getNumElements() != 1) return false;
+      auto f = *val.getValues<llvm::APFloat>().begin();
+      outVal = f.convertToFloat();
+      *bd_out = bd;
+      *c_out = c;
+      return true;
+    };
+
+    // Scalar-tensor binops: `x op c` or `c op x` where one side is a
+    // broadcast(scalar). Lowered to @activation(x) {op_kind, scalar_val}.
+    // The scalar is baked into the per-PE CSL body (no extra input).
+    //
+    // Commutativity:
+    //   add/multiply/maximum/minimum  → one op_kind
+    //   subtract/divide               → distinguish `x - c` (scalar_sub_rhs)
+    //                                   from `c - x` (scalar_sub_lhs).
+    //
+    // tryMatchRelu already claims `max(bd(0), x)`, so a maximum here
+    // that happens to have c == 0 has already been absorbed by the time
+    // this matcher runs — no special case needed.
+    auto tryMatchScalarBinop =
         [&](mlir::Operation *root) -> std::optional<PatternMatch> {
-      if (!isOpName(root, "stablehlo.tanh")) return std::nullopt;
+      llvm::StringRef name = root->getName().getStringRef();
+      // kindXopC = op_kind when c is on the RIGHT (`x op c`).
+      // kindCopX = op_kind when c is on the LEFT  (`c op x`).
+      // For commutative ops, both columns hold the same kind.
+      struct OpInfo { const char *kindXopC; const char *kindCopX; };
+      static const std::pair<llvm::StringRef, OpInfo> table[] = {
+          {"stablehlo.add",      {"scalar_add",      "scalar_add"}},
+          {"stablehlo.multiply", {"scalar_mul",      "scalar_mul"}},
+          {"stablehlo.maximum",  {"scalar_max",      "scalar_max"}},
+          {"stablehlo.minimum",  {"scalar_min",      "scalar_min"}},
+          {"stablehlo.subtract", {"scalar_sub_rhs",  "scalar_sub_lhs"}},
+          {"stablehlo.divide",   {"scalar_div_rhs",  "scalar_div_lhs"}},
+      };
+      const OpInfo *info = nullptr;
+      for (const auto &e : table) {
+        if (e.first == name) { info = &e.second; break; }
+      }
+      if (!info) return std::nullopt;
+      if (root->getNumOperands() != 2) return std::nullopt;
+
+      double cVal = 0.0;
+      mlir::Operation *bdOp = nullptr, *constOp = nullptr;
+      mlir::Value xVal;
+      llvm::StringRef kind;
+      if (unwrapScalarBd(root->getOperand(1), cVal, &bdOp, &constOp)) {
+        // x op c
+        xVal = root->getOperand(0);
+        kind = info->kindXopC;
+      } else if (unwrapScalarBd(root->getOperand(0), cVal, &bdOp, &constOp)) {
+        // c op x
+        xVal = root->getOperand(1);
+        kind = info->kindCopX;
+      } else {
+        return std::nullopt;
+      }
+
+      auto t = rankedF32(xVal);
+      if (!t) return std::nullopt;
+      // If the OTHER operand isn't also a tensor of the same shape as
+      // root, this isn't a simple scalar-tensor binop — bail.
+      auto resT =
+          mlir::dyn_cast<mlir::RankedTensorType>(root->getResult(0).getType());
+      if (!resT || resT.getShape() != t.getShape()) return std::nullopt;
+
+      PatternMatch m;
+      m.kernelName = "activation";
+      m.opKind = kind.str();
+      m.scalarVal = cVal;
+      m.operands = {xVal};
+      m.resultDims.assign(t.getShape().begin(), t.getShape().end());
+      m.rootOp = root;
+      m.absorbed.insert(root);
+      m.absorbed.insert(bdOp);
+      m.absorbed.insert(constOp);
+      return m;
+    };
+
+    // Standalone unary `stablehlo.<op>(x)` → @activation(x) {op_kind}.
+    // Each entry below is a direct stablehlo→activation kind mapping.
+    // CerebrasHLO's matchUnarySingle dispatches the body off `op_kind`.
+    auto tryMatchSimpleUnary =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      static const std::pair<llvm::StringRef, llvm::StringRef> kinds[] = {
+          {"stablehlo.tanh", "tanh"},
+          {"stablehlo.exponential", "exp"},
+          {"stablehlo.negate", "neg"},
+          {"stablehlo.sqrt", "sqrt"},
+          {"stablehlo.rsqrt", "rsqrt"},
+      };
+      llvm::StringRef kind;
+      for (const auto &k : kinds) {
+        if (isOpName(root, k.first)) { kind = k.second; break; }
+      }
+      if (kind.empty()) return std::nullopt;
       auto t = rankedF32(root->getOperand(0));
       if (!t) return std::nullopt;
       PatternMatch m;
       m.kernelName = "activation";
-      m.opKind = "tanh";
+      m.opKind = kind.str();
       m.operands = {root->getOperand(0)};
       m.resultDims.assign(t.getShape().begin(), t.getShape().end());
       m.rootOp = root;
@@ -1245,9 +1352,14 @@ struct StablehloToFabricPass
         tryMatchGeluTanh,
         tryMatchSilu,      // wraps sigmoid — run before tryMatchSigmoid
         tryMatchSigmoid,
-        tryMatchRelu,
-        tryMatchTanh,
+        tryMatchRelu,      // claims max(bd(0), x) before scalar matcher
         tryMatchSoftmax,
+        // Simple-unary and scalar-binop run LAST: they match individual
+        // stablehlo ops (exp, sqrt, negate, add/mul/...) which appear
+        // as internal sub-pieces of every higher-level pattern. Putting
+        // them last lets the fused matchers absorb those first.
+        tryMatchScalarBinop,
+        tryMatchSimpleUnary,
     };
     for (const auto &matcher : matcherPasses) {
       for (mlir::Operation *opPtr : bodyOps) {
@@ -1302,6 +1414,7 @@ struct StablehloToFabricPass
       mlir::Operation *op;
       std::string kernelName;
       std::string opKind;                // forwarded to fabric.kernel as `op_kind`
+      std::optional<double> scalarVal;   // forwarded as `scalar_val` (f32 attr)
       std::vector<int64_t> resultDims;
       // Empty for a plain S1 op (kernel operands == op operands).
       // Non-empty for an S2 pattern match (kernel operands picked by
@@ -1329,6 +1442,7 @@ struct StablehloToFabricPass
         p.op = opPtr;
         p.kernelName = m.kernelName;
         p.opKind = m.opKind;
+        p.scalarVal = m.scalarVal;
         p.resultDims = m.resultDims;
         p.kernelOperands.append(m.operands.begin(), m.operands.end());
         plan.push_back(std::move(p));
@@ -1572,6 +1686,9 @@ struct StablehloToFabricPass
             loc, /*results=*/mlir::TypeRange{resDt}, callee, operands);
         if (!p.opKind.empty())
           kernel->setAttr("op_kind", b.getStringAttr(p.opKind));
+        if (p.scalarVal.has_value())
+          kernel->setAttr("scalar_val",
+                          b.getF32FloatAttr((float)*p.scalarVal));
         if (isLast) {
           b.create<cerebrashlo::fabric::CollectOp>(loc, "out0",
                                                    kernel.getResult(0));
