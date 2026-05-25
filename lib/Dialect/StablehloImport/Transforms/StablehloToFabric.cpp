@@ -3048,18 +3048,9 @@ struct StablehloToFabricPass
                            "nothing — expected at least one tensor";
         return signalPassFailure();
       }
-      if (ret.getNumOperands() > 1) {
-        ret.emitError()
-            << "--stablehlo-to-fabric: multi-result functions are not "
-               "yet supported end-to-end — got " << ret.getNumOperands()
-            << " return values. The importer builds the right fabric "
-               "IR (one fabric.collect per return), but CerebrasHLO's "
-               "graph composer currently emits a single host output. "
-               "Workaround: split into separate `jax.jit`s, or pack "
-               "outputs into a tuple host-side after invocation. "
-               "Tracked under S4 (see CerebrasStableHLO/COVERAGE.md).";
-        return signalPassFailure();
-      }
+      // Multi-result functions: the importer emits one fabric.collect
+      // per return value (with name "out<i>"), and the CerebrasHLO
+      // composer reads them back through separate manifest entries.
       llvm::DenseSet<mlir::Operation *> planSet;
       for (const OpPlan &p : plan) planSet.insert(p.op);
       for (unsigned i = 0; i < ret.getNumOperands(); ++i) {
