@@ -1390,14 +1390,49 @@ struct StablehloToFabricPass
     }
 
     // Validate every arg's type and collect dims. f32 only.
-    std::vector<std::vector<int64_t>> argDims(entry.getNumArguments());
-    for (unsigned i = 0; i < entry.getNumArguments(); ++i) {
+    unsigned numJaxArgs = entry.getNumArguments();
+    std::vector<std::vector<int64_t>> argDims(numJaxArgs);
+    for (unsigned i = 0; i < numJaxArgs; ++i) {
       if (!extractRankedF32(entry.getArgument(i).getType(), argDims[i])) {
         entry.emitError()
             << "--stablehlo-to-fabric: arg " << i
             << " must be a static-shape f32 tensor (got "
             << entry.getArgument(i).getType() << ")";
         return signalPassFailure();
+      }
+    }
+
+    // S4 (Tier 2): captured-constant hoisting for Flax NNX.
+    // After the matcher passes, any leftover `stablehlo.constant` that's
+    // not absorbed becomes a "captured" host input — assigned a synthetic
+    // arg index starting at numJaxArgs. The translate binary writes its
+    // bytes to disk so PJRT Execute can pass them alongside JAX's inputs.
+    //
+    // Constants that are 0-D scalars and only feed broadcast_in_dim → some
+    // op aren't hoisted: scalar broadcasts are matched by the scalar-binop
+    // matcher or fold into the scale_div for attention. Hoisting them
+    // would add an inputs-side rect that we don't need.
+    llvm::DenseMap<mlir::Operation *, unsigned> capturedConstIdx;
+    llvm::SmallVector<mlir::Operation *> capturedConsts;
+    {
+      unsigned nextIdx = numJaxArgs;
+      for (mlir::Operation *opPtr : bodyOps) {
+        if (absorbed.contains(opPtr)) continue;
+        if (opPtr->getName().getStringRef() != "stablehlo.constant") continue;
+        auto vAttr = opPtr->getAttrOfType<mlir::DenseElementsAttr>("value");
+        if (!vAttr) continue;
+        auto rt = mlir::dyn_cast<mlir::RankedTensorType>(
+            opPtr->getResult(0).getType());
+        if (!rt || !rt.getElementType().isF32() || !rt.hasStaticShape())
+          continue;
+        // Skip scalar (0-D or 1-element) constants — those are handled
+        // by the scalar-binop matcher and absorbed there.
+        if (vAttr.getNumElements() <= 1) continue;
+        capturedConstIdx[opPtr] = nextIdx++;
+        capturedConsts.push_back(opPtr);
+        absorbed.insert(opPtr);
+        std::vector<int64_t> dims(rt.getShape().begin(), rt.getShape().end());
+        argDims.push_back(std::move(dims));
       }
     }
 
@@ -1431,9 +1466,14 @@ struct StablehloToFabricPass
     auto shapeOfOperand = [&](mlir::Value v) -> std::vector<int64_t> {
       if (auto ba = mlir::dyn_cast<mlir::BlockArgument>(v))
         return argDims[ba.getArgNumber()];
+      // Captured constant hoisted to a synthetic arg: its shape lives
+      // in argDims at the synthetic index.
+      mlir::Operation *def = v.getDefiningOp();
+      auto capIt = capturedConstIdx.find(def);
+      if (capIt != capturedConstIdx.end()) return argDims[capIt->second];
       // A prior op's result — look up via plan (we build in order).
       for (const OpPlan &p : plan)
-        if (v.getDefiningOp() == p.op) return p.resultDims;
+        if (def == p.op) return p.resultDims;
       return {};
     };
     // Pre-walk: reduce-init constants are folded by the reduce kernel
@@ -1847,6 +1887,27 @@ struct StablehloToFabricPass
         loc, b.getDenseI64ArrayAttr({fabW, fabH}));
     b.setInsertionPointToStart(&program.getBody().emplaceBlock());
 
+    // Annotate the program with:
+    //   - num_jax_inputs: how many of the manifest `in<i>` entries
+    //     come from JAX (the remaining are captured constants).
+    //   - captured_constants: list of {idx: i64, value: DenseElementsAttr}
+    //     dicts, one per captured constant. The translate binary
+    //     writes their bytes to <outdir>/constants/in<idx>.bin so
+    //     PJRT Execute can pass them alongside the JAX-supplied inputs.
+    program->setAttr("num_jax_inputs", b.getI64IntegerAttr(numJaxArgs));
+    if (!capturedConsts.empty()) {
+      llvm::SmallVector<mlir::Attribute> caps;
+      for (mlir::Operation *cOp : capturedConsts) {
+        auto idx = capturedConstIdx[cOp];
+        auto val = cOp->getAttrOfType<mlir::DenseElementsAttr>("value");
+        mlir::NamedAttrList nas;
+        nas.append("idx", b.getI64IntegerAttr(idx));
+        nas.append("value", val);
+        caps.push_back(b.getDictionaryAttr(nas));
+      }
+      program->setAttr("captured_constants", b.getArrayAttr(caps));
+    }
+
     if (isIdentity) {
       // S0: single rect with one dist + one collect per arg, no kernel.
       auto rect = b.create<cerebrashlo::fabric::RectOp>(
@@ -1934,9 +1995,23 @@ struct StablehloToFabricPass
             auto dist =
                 b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
             operands.push_back(dist.getResult());
-          } else {
-            operands.push_back(opToRectResult.lookup(v.getDefiningOp()));
+            continue;
           }
+          // Captured constants get hoisted to synthetic block args; their
+          // index is `numJaxArgs + j`. Emit a fabric.dist under that name.
+          mlir::Operation *def = v.getDefiningOp();
+          auto capIt = capturedConstIdx.find(def);
+          if (capIt != capturedConstIdx.end()) {
+            unsigned synIdx = capIt->second;
+            auto dt = cerebrashlo::fabric::DTensorType::get(
+                ctx, b.getF32Type(), argDims[synIdx], /*layout=*/{});
+            std::string inName = "in" + std::to_string(synIdx);
+            auto dist =
+                b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
+            operands.push_back(dist.getResult());
+            continue;
+          }
+          operands.push_back(opToRectResult.lookup(def));
         }
         auto callee = mlir::SymbolRefAttr::get(ctx, p.kernelName);
         auto kernel = b.create<cerebrashlo::fabric::KernelOp>(

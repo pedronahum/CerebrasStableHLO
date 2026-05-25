@@ -4412,12 +4412,18 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
     // order rather than name order (e.g. `@linear(X, W, bias)` puts
     // `in2, in1, in0` even though JAX feeds bias first), so manifest
     // iteration order would produce shapes JAX disagrees with.
+    //
+    // Tier 2: captured-constant indices (numJaxInputs..) are NOT
+    // advertised to JAX; their bytes come from the artifact dir.
     loaded->executable = std::make_unique<ExecutableImpl>();
     std::map<int, std::vector<int64_t>> shapeByIdx;
+    std::set<int> capturedIdx(loaded->sim_artifact.capturedConstIdxs.begin(),
+                              loaded->sim_artifact.capturedConstIdxs.end());
     for (const auto &b : loaded->sim_artifact.inputs) {
       if (b.name.rfind("in", 0) != 0) continue;
       try {
         int idx = std::stoi(b.name.substr(2));
+        if (capturedIdx.count(idx)) continue;  // hidden from JAX
         shapeByIdx.emplace(idx, b.shape);
       } catch (...) { /* skip non-conforming names */ }
     }

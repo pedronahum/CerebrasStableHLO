@@ -291,7 +291,59 @@ std::string compile(const std::string &mlirSource,
 
   out.artifactDir = cslDir + "/out";
   out.manifestPath = manifestPath;
+  out.cslDir = cslDir;
   if (auto e = parseManifest(manifestPath, out); !e.empty()) return e;
+
+  // Tier 2: parse jax_meta.json (captured-constant metadata). Optional —
+  // older artifacts won't have it. Default: numJaxInputs = total input
+  // count, no captured constants.
+  std::string metaPath = cslDir + "/jax_meta.json";
+  std::ifstream metaIn(metaPath);
+  out.numJaxInputs = (int)out.inputs.size();  // default: all from JAX
+  if (metaIn) {
+    std::stringstream metaSs;
+    metaSs << metaIn.rdbuf();
+    std::string metaJson = metaSs.str();
+    // Pull `num_jax_inputs` (integer literal).
+    size_t p = metaJson.find("\"num_jax_inputs\"");
+    if (p != std::string::npos) {
+      p = metaJson.find(':', p);
+      while (p < metaJson.size() && !std::isdigit((unsigned char)metaJson[++p]))
+        ;
+      int n = 0;
+      while (p < metaJson.size() && std::isdigit((unsigned char)metaJson[p]))
+        n = n * 10 + (metaJson[p++] - '0');
+      out.numJaxInputs = n;
+    }
+    // Parse the captured_constants array's `idx` fields.
+    p = metaJson.find("\"captured_constants\"");
+    if (p != std::string::npos) {
+      // Find the matching outer `]` via bracket counting (shapes have
+      // nested `[...]` brackets).
+      size_t arrStart = metaJson.find('[', p);
+      size_t arrEnd = arrStart;
+      if (arrStart != std::string::npos) {
+        int depth = 0;
+        for (size_t k = arrStart; k < metaJson.size(); ++k) {
+          if (metaJson[k] == '[') ++depth;
+          else if (metaJson[k] == ']') {
+            if (--depth == 0) { arrEnd = k; break; }
+          }
+        }
+      }
+      size_t i = arrStart;
+      while ((i = metaJson.find("\"idx\"", i)) != std::string::npos &&
+             i < arrEnd) {
+        i = metaJson.find(':', i);
+        while (i < metaJson.size() && !std::isdigit((unsigned char)metaJson[++i]))
+          ;
+        int n = 0;
+        while (i < metaJson.size() && std::isdigit((unsigned char)metaJson[i]))
+          n = n * 10 + (metaJson[i++] - '0');
+        out.capturedConstIdxs.push_back(n);
+      }
+    }
+  }
   return "";
 }
 
@@ -300,20 +352,21 @@ std::string execute(const Artifact &art,
                     std::vector<std::vector<uint8_t>> &outputs) {
   // The graph composer emits one manifest entry per (rect, host input);
   // when a single JAX block-arg feeds multiple rects, the same `inN`
-  // name appears more than once. The PJRT side gets one buffer per
-  // unique JAX arg. We dedup the manifest for the count check, then
-  // write each PJRT input under its by-JAX-index name (`in<i>.bin`)
-  // — manifest names are `in<argIdx>`, NOT positional in manifest
-  // order, so a kernel that's reordered the operands (e.g. @linear
-  // takes X, W, bias whereas the JAX function has bias at arg 0)
-  // would otherwise see scrambled inputs.
+  // name appears more than once. Plus Tier-2 captured constants are
+  // pre-baked into `<cslDir>/constants/in<idx>.bin` files — JAX only
+  // provides `numJaxInputs` buffers. We dedup the manifest, validate
+  // PJRT arg count matches numJaxInputs, then write JAX inputs under
+  // `in<i>.bin` for i in [0, numJaxInputs) and copy each captured
+  // constant from the artifact's constants/ dir.
   std::set<std::string> uniqueNamesSeen;
   for (const auto &b : art.inputs) uniqueNamesSeen.insert(b.name);
-  if (inputs.size() != uniqueNamesSeen.size())
+  int numJax = art.numJaxInputs >= 0 ? art.numJaxInputs
+                                     : (int)uniqueNamesSeen.size();
+  if ((int)inputs.size() != numJax)
     return "simulator execute: argument count " +
            std::to_string(inputs.size()) +
-           " mismatches manifest input count " +
-           std::to_string(uniqueNamesSeen.size());
+           " mismatches expected JAX input count " +
+           std::to_string(numJax);
   // Build directory: sibling of artifactDir.
   fs::path artPath(art.artifactDir);
   std::string workDir =
@@ -322,14 +375,25 @@ std::string execute(const Artifact &art,
   std::string outputDir = workDir + "/outputs";
   fs::create_directories(inputDir);
   fs::create_directories(outputDir);
-  // Write each PJRT input under its JAX-arg-index name. Manifest names
-  // follow the `in<argIdx>` convention the importer emits.
+  // Write each JAX-supplied input under its arg-index name.
   for (size_t i = 0; i < inputs.size(); ++i) {
     std::string name = "in" + std::to_string(i);
     std::ofstream f(inputDir + "/" + name + ".bin", std::ios::binary);
     if (!f) return "simulator: could not write input " + name;
     f.write(reinterpret_cast<const char *>(inputs[i].data()),
             (std::streamsize)inputs[i].size());
+  }
+  // Copy each captured-constant `.bin` (already on disk in the artifact
+  // dir) into the exec inputs dir under the same name.
+  for (int idx : art.capturedConstIdxs) {
+    std::string src = art.cslDir + "/constants/in" + std::to_string(idx) +
+                      ".bin";
+    std::string dst = inputDir + "/in" + std::to_string(idx) + ".bin";
+    std::error_code ec;
+    fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec);
+    if (ec)
+      return "simulator: could not stage captured constant " + src + ": " +
+             ec.message();
   }
 
   std::string vm = getEnvOr("CEREBRASSTABLEHLO_VM", "cs_sdk");

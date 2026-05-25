@@ -48,6 +48,17 @@ struct Artifact {
   std::vector<BufferSpec> outputs;
   /// Launch function (manifest's "launch" — usually "main").
   std::string launch;
+  /// Tier-2 captured-constant metadata (from jax_meta.json):
+  ///   `numJaxInputs` = number of `in<i>` entries that come from JAX
+  ///   (the rest are pre-baked captured constants whose bytes live in
+  ///   `<cslDir>/constants/in<idx>.bin`).
+  ///   `capturedConstIdxs` lists those captured indices so Execute can
+  ///   look up the right `.bin` file.
+  int numJaxInputs = -1;
+  std::vector<int> capturedConstIdxs;
+  /// Directory containing `constants/in<idx>.bin` files (= the CSL
+  /// output dir written by cerebrasstablehlo-translate).
+  std::string cslDir;
 };
 
 /// Compile a StableHLO MLIR module to a cslc artifact.

@@ -8,15 +8,15 @@ the simulator backend is f32-only). Forward is `jax.jit`-compiled with
 PJRT plugin and its simulator backend.
 
 Status (latest run):
-  - **PASS**: Dense, MLP (Dense→relu→Dense), Dense→softmax classifier
-  - **FAIL**: LayerNorm, RMSNorm, MultiHeadAttention, the tiny pre-LN
-    block — the Flax decompositions include sub-patterns (e.g. reduce
-    with non-block-arg init, captured weight constants) the importer
-    doesn't yet absorb. See COVERAGE.md.
-  - **FAIL**: Flax NNX modules — NNX traces with weights captured as
-    inline `stablehlo.constant`, not function args. Captured constants
-    have no lowering today; the workaround is to use `nnx.split` /
-    `nnx.merge` so weights flow through `jax.jit` as explicit args.
+  - **PASS** (Linen): Dense, MLP (Dense→relu→Dense), Dense→softmax
+    classifier
+  - **PASS** (NNX): NNX Linear, NNX MLP — captured-constant hoisting
+    (S4 Tier 2) treats inline weight constants as synthetic block
+    args and pre-bakes their bytes into the artifact dir.
+  - **FAIL** (Linen): LayerNorm, RMSNorm, MultiHeadAttention, the tiny
+    pre-LN block — Flax's normalize IR uses `chlo.square` + a
+    different reduce-then-divide shape than my matcher recognises, so
+    the patterns don't absorb cleanly.
 """
 from __future__ import annotations
 

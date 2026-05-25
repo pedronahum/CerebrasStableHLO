@@ -164,6 +164,75 @@ int main(int argc, char **argv) {
          << "wrote " << manifestPath << "\n"
          << "wrote " << sourcemapPath << "\n";
 
+  // Tier 2 (captured-constant hoisting): the import pass annotated the
+  // program with `num_jax_inputs` and (optionally) `captured_constants`.
+  // Write each captured constant's bytes to <outDir>/constants/in<idx>.bin
+  // and a `jax_meta.json` sidecar the PJRT plugin reads at Compile time.
+  int64_t numJaxInputs = -1;
+  if (auto a = program->getAttrOfType<IntegerAttr>("num_jax_inputs"))
+    numJaxInputs = a.getInt();
+  std::string capturedJson;
+  if (auto caps = program->getAttrOfType<ArrayAttr>("captured_constants")) {
+    SmallString<128> constDir(outDir);
+    sys::path::append(constDir, "constants");
+    if (std::error_code ec = sys::fs::create_directories(constDir)) {
+      errs() << "error: cannot create " << constDir << ": " << ec.message()
+             << "\n";
+      return 1;
+    }
+    llvm::raw_string_ostream cjs(capturedJson);
+    cjs << "[";
+    bool first = true;
+    for (Attribute a : caps) {
+      auto d = cast<DictionaryAttr>(a);
+      int64_t idx = cast<IntegerAttr>(d.get("idx")).getInt();
+      auto val = cast<DenseElementsAttr>(d.get("value"));
+      auto rt = cast<RankedTensorType>(val.getType());
+      // Write raw f32 little-endian bytes.
+      SmallString<128> binPath(constDir);
+      sys::path::append(binPath, "in" + std::to_string(idx) + ".bin");
+      std::error_code ec;
+      raw_fd_ostream bf(binPath.str(), ec);
+      if (ec) {
+        errs() << "error: cannot write " << binPath << ": " << ec.message()
+               << "\n";
+        return 1;
+      }
+      for (APFloat v : val.getValues<APFloat>()) {
+        float fv = v.convertToFloat();
+        bf.write(reinterpret_cast<const char *>(&fv), 4);
+      }
+      bf.flush();
+      // Append to the jax_meta.json captured array.
+      if (!first) cjs << ", ";
+      first = false;
+      cjs << "{\"idx\": " << idx << ", \"shape\": [";
+      for (size_t i = 0; i < rt.getShape().size(); ++i) {
+        if (i) cjs << ", ";
+        cjs << rt.getShape()[i];
+      }
+      cjs << "]}";
+    }
+    cjs << "]";
+    cjs.flush();
+  } else {
+    capturedJson = "[]";
+  }
+  // Always emit jax_meta.json so PJRT can read num_jax_inputs.
+  {
+    SmallString<128> metaPath(outDir);
+    sys::path::append(metaPath, "jax_meta.json");
+    std::string body;
+    llvm::raw_string_ostream mos(body);
+    mos << "{\n  \"num_jax_inputs\": "
+        << (numJaxInputs < 0 ? 0 : numJaxInputs) << ",\n"
+        << "  \"captured_constants\": " << capturedJson << "\n}\n";
+    mos.flush();
+    if (failed(writeFile(metaPath, body)))
+      return 1;
+    outs() << "wrote " << metaPath << "\n";
+  }
+
   for (const auto &[relPath, contents] : result->extraFiles) {
     SmallString<128> p(outDir);
     sys::path::append(p, relPath);

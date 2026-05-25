@@ -261,6 +261,47 @@ def main() -> int:
         return 1
     print(f"  OK  swiglu: max|diff|={diff:.2e}")
 
+    # S4 Tier 2: captured-constant hoisting (Flax NNX). Functions with
+    # inline `stablehlo.constant` weights (rather than explicit args)
+    # compile end-to-end. NNX init uses i32 PRNG keys (which the
+    # simulator backend rejects), so build the module on the CPU
+    # device and then `jax.jit(..., device=sim)` for forward.
+    print("\n--- captured-constant hoisting via Flax NNX ---")
+    try:
+        from flax import nnx as _nnx
+    except ImportError:
+        print("  (skipping — flax.nnx not importable)")
+    else:
+        cpu = jax.devices("cpu")[0]
+        sim = jax.devices("cerebrasstablehlo")[0]
+        prev = jax.config.jax_default_device
+        jax.config.update("jax_default_device", cpu)
+        try:
+            class _NNXDense(_nnx.Module):
+                def __init__(self, *, rngs):
+                    self.linear = _nnx.Linear(8, 4, rngs=rngs)
+                def __call__(self, z):
+                    return self.linear(z)
+            class _NNXMLP(_nnx.Module):
+                def __init__(self, *, rngs):
+                    self.l1 = _nnx.Linear(8, 16, rngs=rngs)
+                    self.l2 = _nnx.Linear(16, 4, rngs=rngs)
+                def __call__(self, z):
+                    return self.l2(jax.nn.relu(self.l1(z)))
+            z = jnp.array(rng.standard_normal((4, 8)).astype(np.float32))
+            for name, model in [("NNX Dense", _NNXDense(rngs=_nnx.Rngs(0))),
+                                ("NNX MLP", _NNXMLP(rngs=_nnx.Rngs(0)))]:
+                want = model(z)
+                got = jax.jit(lambda v: model(v),
+                              device=sim)(jax.device_put(z, sim))
+                diff = np.abs(np.asarray(got) - np.asarray(want)).max()
+                if not np.allclose(np.asarray(got), want, atol=1e-4):
+                    print(f"  BAD {name}: max|diff|={diff}")
+                    return 1
+                print(f"  OK  {name}: max|diff|={diff:.2e}")
+        finally:
+            jax.config.update("jax_default_device", prev)
+
     print("\nALL OK — JAX → simulator end-to-end")
     return 0
 

@@ -110,17 +110,12 @@ the subset we support. Run `python test/flax_probe.py` to refresh.
 | `nn.LayerNorm` | ✗ fail | reduce-init constant survives matcher; Flax LayerNorm IR shape differs from raw JAX (slightly different reduce setup). Hand-written `(x - mean)/sqrt(var+eps) * gamma + beta` from JAX matches; Flax's doesn't. |
 | `nn.RMSNorm` | ✗ fail | same shape mismatch |
 | `nn.MultiHeadDotProductAttention` | ✗ fail | uses captured constants and reshape/transpose for head dim |
-| Flax `nnx.Linear`/`nnx.MLP` | ✗ fail | NNX traces with weights captured as inline `stablehlo.constant`s rather than function args — captured-constant lowering is missing |
-
-Workaround for NNX: use `nnx.split` / `nnx.merge` to surface weights as
-explicit jit args.
+| Flax `nnx.Linear`/`nnx.MLP` | ✓ pass | captured-constant hoisting (S4 Tier 2): the importer treats unabsorbed `stablehlo.constant` ops as synthetic block-args `in<N+j>`, the translate binary writes their bytes to `<artifact>/constants/in<N+j>.bin`, and PJRT Execute supplies them alongside JAX's inputs |
 
 ## Still on the S4 push (known loud-fail)
 
 | op | typical source | status |
 |---|---|---|
-| `stablehlo.constant` (standalone, large) | NNX weight capture, intermediate constants | loud-fail; would need a "captured-constant input" lowering (synthesize a host buffer at compile time) |
-| `stablehlo.transpose` (standalone) | `.T`, weight transpose | loud-fail (only matched inside attention) |
 | `stablehlo.reduce` (standalone) | `.sum()`, `.mean()`, `.max()` along axis | loud-fail (only matched inside RMSNorm/LayerNorm/softmax) |
 | `stablehlo.cosine` / `stablehlo.sine` | RoPE | loud-fail |
 | `stablehlo.compare` + `stablehlo.select` | `jnp.where`, causal masking | loud-fail |
