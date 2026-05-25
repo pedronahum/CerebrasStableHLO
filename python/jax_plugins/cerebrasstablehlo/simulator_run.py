@@ -51,19 +51,24 @@ def main() -> int:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Load each input from disk into a numpy array. The C++ side wrote
-    # raw f32 bytes; the shape comes from the manifest.
+    # raw bytes; the shape and dtype come from the manifest. f32 is the
+    # default; i32 inputs land here for `nn.Embed` (the indices into a
+    # gather kernel).
+    dtype_map = {"f32": np.float32, "i32": np.int32}
     inputs = []
     for spec in manifest["inputs"]:
         elems = int(np.prod(spec["shape"]))
-        if spec.get("dtype", "f32") != "f32":
-            print(f"  BAD: simulator backend only supports f32 (got "
-                  f"{spec['dtype']!r} for {spec['name']!r})", file=sys.stderr)
+        dtype_str = spec.get("dtype", "f32")
+        if dtype_str not in dtype_map:
+            print(f"  BAD: simulator backend only supports f32/i32 (got "
+                  f"{dtype_str!r} for {spec['name']!r})", file=sys.stderr)
             return 2
+        np_dtype = dtype_map[dtype_str]
         path = input_dir / f"{spec['name']}.bin"
         if not path.is_file():
             print(f"  BAD: missing input file {path}", file=sys.stderr)
             return 2
-        arr = np.frombuffer(path.read_bytes(), dtype=np.float32, count=elems)
+        arr = np.frombuffer(path.read_bytes(), dtype=np_dtype, count=elems)
         if arr.size != elems:
             print(f"  BAD: {path} has {arr.size} elements, expected {elems}",
                   file=sys.stderr)

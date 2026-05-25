@@ -87,10 +87,15 @@ class TinyGPT(nn.Module):
     d_model: int
     n_heads: int
     n_layers: int
+    use_embed: bool = False  # True: nn.Embed (i32 ids); False: Dense(one_hot)
 
     @nn.compact
-    def __call__(self, one_hot):
-        x = nn.Dense(self.d_model, name="embed")(one_hot)
+    def __call__(self, ids_or_onehot):
+        if self.use_embed:
+            x = nn.Embed(num_embeddings=self.vocab,
+                         features=self.d_model, name="embed")(ids_or_onehot)
+        else:
+            x = nn.Dense(self.d_model, name="embed")(ids_or_onehot)
         for i in range(self.n_layers):
             x = Block(d_model=self.d_model, n_heads=self.n_heads,
                       name=f"block_{i}")(x)
@@ -104,24 +109,28 @@ class TinyGPT(nn.Module):
 # ----------------------------------------------------------------------
 def run_case(*, vocab: int, d_model: int, n_heads: int,
              n_layers: int, T: int, B: int = 1,
+             use_embed: bool = False,
              # Per-block GELU-tanh approx gives ~1e-3 in isolation; that
              # compounds through the residual sum, the second LN, and the
              # final softmax. 1e-2 is comfortable for this depth.
              tol: float = 1e-2) -> bool:
     rng = np.random.default_rng(0)
     ids = rng.integers(0, vocab, size=(B, T))
-    one_hot = jnp.array(
-        np.eye(vocab, dtype=np.float32)[ids]
-    )  # [B, T, vocab]
+    if use_embed:
+        # nn.Embed takes int32 token ids directly.
+        x = jnp.array(ids.astype(np.int32))
+    else:
+        x = jnp.array(np.eye(vocab, dtype=np.float32)[ids])  # one-hot
 
     model = TinyGPT(
-        vocab=vocab, d_model=d_model, n_heads=n_heads, n_layers=n_layers
+        vocab=vocab, d_model=d_model, n_heads=n_heads, n_layers=n_layers,
+        use_embed=use_embed,
     )
-    params = model.init(jax.random.PRNGKey(0), one_hot)
+    params = model.init(jax.random.PRNGKey(0), x)
 
-    want = np.asarray(model.apply(params, one_hot))
+    want = np.asarray(model.apply(params, x))
     params_d = jax.tree.map(lambda a: jax.device_put(a, sim), params)
-    x_d = jax.device_put(one_hot, sim)
+    x_d = jax.device_put(x, sim)
     got = np.asarray(
         jax.jit(lambda p, x: model.apply(p, x), device=sim)(params_d, x_d)
     )
@@ -131,6 +140,7 @@ def run_case(*, vocab: int, d_model: int, n_heads: int,
     print(
         f"  {'PASS' if ok else 'FAIL'}  "
         f"vocab={vocab} d={d_model} H={n_heads} L={n_layers} T={T} "
+        f"embed={'nn.Embed' if use_embed else 'one_hot'} "
         f"max|diff|={diff:.2e}"
     )
     if not ok:
@@ -151,6 +161,9 @@ def main() -> int:
         dict(vocab=8,  d_model=16, n_heads=4, n_layers=1, T=4),
         # Longer sequence.
         dict(vocab=8,  d_model=8,  n_heads=1, n_layers=2, T=8),
+        # nn.Embed (int32 ids → gather kernel) for the headline shape.
+        dict(vocab=16, d_model=16, n_heads=2, n_layers=2, T=4,
+             use_embed=True),
     ]
     fails = 0
     for c in cases:

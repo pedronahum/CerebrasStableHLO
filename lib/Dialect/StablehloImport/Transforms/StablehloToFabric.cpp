@@ -79,6 +79,24 @@ bool extractRankedF32(mlir::Type t, std::vector<int64_t> &dims) {
   return true;
 }
 
+// Same as above, but also accepts i32 (for `nn.Embed`'s integer
+// indices). Returns the element type the caller can branch on:
+// "f32" or "i32" (empty string on rejection).
+std::string extractRanked(mlir::Type t, std::vector<int64_t> &dims) {
+  auto rt = mlir::dyn_cast<mlir::RankedTensorType>(t);
+  if (!rt || !rt.hasStaticShape()) return "";
+  mlir::Type et = rt.getElementType();
+  if (et.isF32()) {
+    dims.assign(rt.getShape().begin(), rt.getShape().end());
+    return "f32";
+  }
+  if (et.isInteger(32)) {
+    dims.assign(rt.getShape().begin(), rt.getShape().end());
+    return "i32";
+  }
+  return "";
+}
+
 struct StablehloToFabricPass
     : public impl::StablehloToFabricBase<StablehloToFabricPass> {
   using impl::StablehloToFabricBase<StablehloToFabricPass>::StablehloToFabricBase;
@@ -2038,6 +2056,146 @@ struct StablehloToFabricPass
       return m;
     };
 
+    // Flax `nn.Embed` lowers to a 16-op chain rooted at a final
+    // `select(in_bounds_mask, gather_result, broadcast(NaN))`:
+    //
+    //   %neg_mask  = compare(ids, 0, LT)
+    //   %wrapped   = add(ids, V)
+    //   %ids_pos   = select(neg_mask, wrapped, ids)
+    //   %ids_3d    = broadcast(ids_pos)        // [B, T] -> [B, T, 1]
+    //   %ge0       = compare(ids_3d, 0, GE)
+    //   %le_max    = compare(ids_3d, V-1, LE)
+    //   %and       = and(ge0, le_max)
+    //   %ok        = reduce(and, init=true, AND)   // -> [B, T]
+    //   %gathered  = stablehlo.gather(table, ids_3d, …) -> [B, T, D]
+    //   %nan_bd    = broadcast(NaN)            // [B, T, D]
+    //   %out       = select(broadcast(ok), gathered, nan_bd)
+    //
+    // For ids in [0, V-1] (the common case) the bounds check is a no-op
+    // and the select always picks the gather result. We accept ids as
+    // either the raw block-arg or after the negative-wrap select; the
+    // CSL gather kernel itself handles the wrap internally (it just
+    // reads `table[ids[r]]`, treating ids as already-valid indices).
+    // Emits `@gather(table, raw_ids) -> embedding` where the kernel
+    // is a flat `for r in 0..N: out[r*D..] = table[ids[r]*D..]` loop.
+    auto tryMatchEmbed =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      if (!isOpName(root, "stablehlo.select")) return std::nullopt;
+      if (root->getNumOperands() != 3) return std::nullopt;
+      mlir::Operation *gather =
+          root->getOperand(1).getDefiningOp();
+      mlir::Operation *nanBd = root->getOperand(2).getDefiningOp();
+      if (!isOpName(gather, "stablehlo.gather")) return std::nullopt;
+      if (!isOpName(nanBd, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      mlir::Operation *nanConst = nanBd->getOperand(0).getDefiningOp();
+      if (!isOpName(nanConst, "stablehlo.constant")) return std::nullopt;
+      // The maskBd: broadcast_in_dim of the reduce(AND) result. Verify it
+      // exists but don't deeply traverse; we'll absorb it.
+      mlir::Operation *maskBd = root->getOperand(0).getDefiningOp();
+      if (!isOpName(maskBd, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      // table is gather's operand 0; ids_3d (the rank-N+1 indices) is
+      // operand 1. We want the ORIGINAL ids tensor — walk back through
+      // broadcast_in_dim and select(neg_mask, wrapped, ids).
+      mlir::Value tableV = gather->getOperand(0);
+      mlir::Value ids3d  = gather->getOperand(1);
+      mlir::Operation *idsBd = ids3d.getDefiningOp();
+      if (!isOpName(idsBd, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      mlir::Value idsPosV = idsBd->getOperand(0);
+      // idsPosV is either the block-arg directly, or select(neg_mask,
+      // ids+V, ids). Walk through the select if present.
+      mlir::Value rawIdsV = idsPosV;
+      mlir::Operation *wrapSel = idsPosV.getDefiningOp();
+      mlir::Operation *wrapCmp = nullptr;
+      mlir::Operation *wrapAdd = nullptr;
+      mlir::Operation *wrapBdV = nullptr;
+      mlir::Operation *wrapVConst = nullptr;
+      mlir::Operation *wrapBdZero = nullptr;
+      mlir::Operation *wrapZero = nullptr;
+      if (isOpName(wrapSel, "stablehlo.select") &&
+          wrapSel->getNumOperands() == 3) {
+        rawIdsV = wrapSel->getOperand(2);
+        wrapCmp = wrapSel->getOperand(0).getDefiningOp();
+        wrapAdd = wrapSel->getOperand(1).getDefiningOp();
+        if (isOpName(wrapCmp, "stablehlo.compare") &&
+            isOpName(wrapAdd, "stablehlo.add") &&
+            wrapAdd->getOperand(0) == rawIdsV) {
+          wrapBdV = wrapAdd->getOperand(1).getDefiningOp();
+          if (isOpName(wrapBdV, "stablehlo.broadcast_in_dim"))
+            wrapVConst = wrapBdV->getOperand(0).getDefiningOp();
+          wrapBdZero = wrapCmp->getOperand(1).getDefiningOp();
+          if (isOpName(wrapBdZero, "stablehlo.broadcast_in_dim"))
+            wrapZero = wrapBdZero->getOperand(0).getDefiningOp();
+        } else {
+          // Structure didn't match — treat the select itself as ids.
+          rawIdsV = idsPosV;
+          wrapSel = nullptr;
+        }
+      } else {
+        wrapSel = nullptr;
+      }
+      auto tableTy = mlir::dyn_cast<mlir::RankedTensorType>(tableV.getType());
+      auto outTy   = mlir::dyn_cast<mlir::RankedTensorType>(
+          root->getResult(0).getType());
+      if (!tableTy || tableTy.getShape().size() != 2) return std::nullopt;
+      if (!outTy) return std::nullopt;
+      if (!tableTy.getElementType().isF32()) return std::nullopt;
+      PatternMatch m;
+      m.kernelName = "gather";
+      m.operands = {tableV, rawIdsV};
+      m.resultDims.assign(outTy.getShape().begin(), outTy.getShape().end());
+      m.rootOp = root;
+      m.absorbed.insert(root);
+      m.absorbed.insert(gather);
+      m.absorbed.insert(nanBd);
+      m.absorbed.insert(nanConst);
+      m.absorbed.insert(maskBd);
+      m.absorbed.insert(idsBd);
+      // Walk back from maskBd through the bounds-check chain and absorb
+      // everything: broadcast → reduce(and) → and → 2x compare → bds.
+      if (mlir::Operation *redOp = maskBd->getOperand(0).getDefiningOp();
+          isOpName(redOp, "stablehlo.reduce")) {
+        m.absorbed.insert(redOp);
+        if (mlir::Operation *initC = redOp->getOperand(1).getDefiningOp())
+          m.absorbed.insert(initC);
+        mlir::Operation *andOp = redOp->getOperand(0).getDefiningOp();
+        if (isOpName(andOp, "stablehlo.and")) {
+          m.absorbed.insert(andOp);
+          for (int s = 0; s < 2; ++s) {
+            mlir::Operation *cmp = andOp->getOperand(s).getDefiningOp();
+            if (!isOpName(cmp, "stablehlo.compare")) continue;
+            m.absorbed.insert(cmp);
+            // Walk: bd → (optional bd) → constant. The lower bound side
+            // has one bd of a 0-D const; the upper bound side has two bds
+            // because the const is rank-1 (`[V-1]`) before broadcasting
+            // to the index shape.
+            if (auto *bd = cmp->getOperand(1).getDefiningOp();
+                isOpName(bd, "stablehlo.broadcast_in_dim")) {
+              m.absorbed.insert(bd);
+              auto *inner = bd->getOperand(0).getDefiningOp();
+              if (isOpName(inner, "stablehlo.constant")) {
+                m.absorbed.insert(inner);
+              } else if (isOpName(inner, "stablehlo.broadcast_in_dim")) {
+                m.absorbed.insert(inner);
+                if (auto *innerSrc = inner->getOperand(0).getDefiningOp();
+                    isOpName(innerSrc, "stablehlo.constant"))
+                  m.absorbed.insert(innerSrc);
+              }
+            }
+          }
+        }
+      }
+      if (wrapSel) {
+        m.absorbed.insert(wrapSel);
+        if (wrapCmp) m.absorbed.insert(wrapCmp);
+        if (wrapAdd) m.absorbed.insert(wrapAdd);
+        if (wrapBdV) m.absorbed.insert(wrapBdV);
+        if (wrapVConst) m.absorbed.insert(wrapVConst);
+        if (wrapBdZero) m.absorbed.insert(wrapBdZero);
+        if (wrapZero) m.absorbed.insert(wrapZero);
+      }
+      return m;
+    };
+
     // JAX leaky_relu lowers to a 7-op chain rooted at
     //   select(compare(x, bd(0), GE), x, bd(slope) * x)
     // We match the shape and emit @activation(x) {op_kind="leaky_relu",
@@ -2143,6 +2301,7 @@ struct StablehloToFabricPass
         tryMatchSigmoid,
         tryMatchElu,
         tryMatchLeakyRelu,
+        tryMatchEmbed,
         tryMatchRelu,      // claims max(bd(0), x) before scalar matcher
         tryMatchSoftmax,
         // Simple-unary and scalar-binop run LAST: they match individual
@@ -2180,17 +2339,23 @@ struct StablehloToFabricPass
       }
     }
 
-    // Validate every arg's type and collect dims. f32 only.
+    // Validate every arg's type and collect dims. f32 is the default;
+    // i32 is allowed (currently only as the indices into a Flax
+    // Embed/gather chain — see tryMatchEmbed). Other dtypes loud-fail.
     unsigned numJaxArgs = entry.getNumArguments();
     std::vector<std::vector<int64_t>> argDims(numJaxArgs);
+    std::vector<std::string> argDtypes(numJaxArgs);
     for (unsigned i = 0; i < numJaxArgs; ++i) {
-      if (!extractRankedF32(entry.getArgument(i).getType(), argDims[i])) {
+      std::string dt = extractRanked(entry.getArgument(i).getType(),
+                                     argDims[i]);
+      if (dt.empty()) {
         entry.emitError()
             << "--stablehlo-to-fabric: arg " << i
-            << " must be a static-shape f32 tensor (got "
+            << " must be a static-shape f32 or i32 tensor (got "
             << entry.getArgument(i).getType() << ")";
         return signalPassFailure();
       }
+      argDtypes[i] = std::move(dt);
     }
 
     // S4 (Tier 2): captured-constant hoisting for Flax NNX.
@@ -2733,8 +2898,11 @@ struct StablehloToFabricPass
           /*origin=*/mlir::DenseI64ArrayAttr{});
       b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
       for (unsigned i = 0; i < entry.getNumArguments(); ++i) {
+        mlir::Type elt = argDtypes[i] == "i32"
+                             ? (mlir::Type)b.getI32Type()
+                             : (mlir::Type)b.getF32Type();
         auto dt = cerebrashlo::fabric::DTensorType::get(
-            ctx, b.getF32Type(), argDims[i], /*layout=*/{});
+            ctx, elt, argDims[i], /*layout=*/{});
         std::string inName = "in" + std::to_string(i);
         auto dist = b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
         std::string outName = "out" + std::to_string(i);
@@ -2818,8 +2986,12 @@ struct StablehloToFabricPass
               operands.push_back(it->second);
               continue;
             }
+            mlir::Type elt = argIdx < argDtypes.size() &&
+                                     argDtypes[argIdx] == "i32"
+                                 ? (mlir::Type)b.getI32Type()
+                                 : (mlir::Type)b.getF32Type();
             auto dt = cerebrashlo::fabric::DTensorType::get(
-                ctx, b.getF32Type(), argDims[argIdx], /*layout=*/{});
+                ctx, elt, argDims[argIdx], /*layout=*/{});
             std::string inName = "in" + std::to_string(argIdx);
             auto dist =
                 b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
