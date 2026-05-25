@@ -108,7 +108,7 @@ the subset we support. Run `python test/flax_probe.py` to refresh.
 | `nn.Dense → relu → nn.Dense` (MLP) | ✓ pass | 9 rects; chains through composer |
 | `nn.Dense → softmax` | ✓ pass | bias add + softmax pattern |
 | `nn.LayerNorm` | ✓ pass | a Flax-specific `tryMatchFlaxLayerNorm` recognizes the `E[x²] - E[x]²` variance shape (vs the hand-written `(x-mean)²` form). Both forms now lower to `@layernorm`. |
-| `nn.RMSNorm` | ✗ fail | similar shape; needs its own Flax-specific matcher |
+| `nn.RMSNorm` | ✓ pass | `tryMatchFlaxRmsNorm` recognizes the Flax form (`x * rsqrt(mean(x²) + eps) * gamma`) including the vestigial `subtract(x, broadcast(0))` Flax leaves in to share code with LayerNorm |
 | `nn.MultiHeadDotProductAttention` | ✗ fail | uses captured constants and reshape/transpose for head dim |
 | Flax `nnx.Linear`/`nnx.MLP` | ✓ pass | captured-constant hoisting (S4 Tier 2): the importer treats unabsorbed `stablehlo.constant` ops as synthetic block-args `in<N+j>`, the translate binary writes their bytes to `<artifact>/constants/in<N+j>.bin`, and PJRT Execute supplies them alongside JAX's inputs |
 

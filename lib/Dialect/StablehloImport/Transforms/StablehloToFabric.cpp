@@ -1130,6 +1130,188 @@ struct StablehloToFabricPass
       return m;
     };
 
+    // Flax RMSNorm. Surprisingly close to Flax LayerNorm above — Flax
+    // computes:
+    //   y = (x - bd(0)) * rsqrt(mean(x²) + eps) * gamma
+    // (the centering is vestigial; the subtract-zero is a no-op left
+    // over from sharing code with LayerNorm). Root is the outer
+    // multiply.
+    //
+    // ~20 stablehlo ops collapse to one @rmsnorm(x, gamma).
+    auto tryMatchFlaxRmsNorm =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      auto isOp = [](mlir::Operation *op, llvm::StringRef name) {
+        return op && op->getName().getStringRef() == name;
+      };
+      auto unwrap1bdToConst = [&](mlir::Value v) -> mlir::Operation * {
+        mlir::Operation *bd = v.getDefiningOp();
+        if (!isOp(bd, "stablehlo.broadcast_in_dim")) return nullptr;
+        mlir::Operation *c = bd->getOperand(0).getDefiningOp();
+        if (!isOp(c, "stablehlo.constant")) return nullptr;
+        return c;
+      };
+
+      if (!isOp(root, "stablehlo.multiply")) return std::nullopt;
+      if (root->getNumOperands() != 2) return std::nullopt;
+
+      // root = multiply(xOrCentered, mulRsqrtGamma) — try both orders.
+      // xOrCentered is either: a block-arg directly (no centering), or
+      // a `subtract(x, bd(bd(bd(0))))` (the vestigial Flax centering).
+      mlir::Value xMaybeCentered;
+      mlir::Operation *centerSub = nullptr;
+      mlir::Operation *rsqrtGamma = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Value sideA = root->getOperand(sw);
+        mlir::Operation *b = root->getOperand(1 - sw).getDefiningOp();
+        if (!isOp(b, "stablehlo.multiply")) continue;
+        rsqrtGamma = b;
+        // Side A: either the raw x value or a subtract.
+        if (auto *defA = sideA.getDefiningOp())
+          if (isOp(defA, "stablehlo.subtract")) centerSub = defA;
+        xMaybeCentered = sideA;
+        break;
+      }
+      if (!rsqrtGamma) return std::nullopt;
+
+      // rsqrtGamma = multiply(bd(rsqrt(...)), bd(reshape(gamma))).
+      mlir::Operation *rsqrtBd = nullptr;
+      mlir::BlockArgument gammaArg;
+      mlir::Operation *gammaBd = nullptr, *gammaReshape = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *a = rsqrtGamma->getOperand(sw).getDefiningOp();
+        mlir::Operation *b = rsqrtGamma->getOperand(1 - sw).getDefiningOp();
+        if (!isOp(a, "stablehlo.broadcast_in_dim")) continue;
+        if (!isOp(b, "stablehlo.broadcast_in_dim")) continue;
+        mlir::Operation *aInner = a->getOperand(0).getDefiningOp();
+        mlir::Operation *bInner = b->getOperand(0).getDefiningOp();
+        if (isOp(aInner, "stablehlo.rsqrt") &&
+            isOp(bInner, "stablehlo.reshape")) {
+          rsqrtBd = a;
+          gammaBd = b;
+          gammaReshape = bInner;
+          break;
+        }
+        if (isOp(bInner, "stablehlo.rsqrt") &&
+            isOp(aInner, "stablehlo.reshape")) {
+          rsqrtBd = b;
+          gammaBd = a;
+          gammaReshape = aInner;
+          break;
+        }
+      }
+      if (!rsqrtBd || !gammaReshape) return std::nullopt;
+      auto gArg = mlir::dyn_cast<mlir::BlockArgument>(
+          gammaReshape->getOperand(0));
+      if (!gArg || gArg.getOwner() != &body) return std::nullopt;
+      gammaArg = gArg;
+
+      // rsqrtBd's operand: rsqrt(add(bd(mean_of_sq), bd(eps_const))).
+      mlir::Operation *rsqrtOp = rsqrtBd->getOperand(0).getDefiningOp();
+      mlir::Operation *meanAddEps = rsqrtOp->getOperand(0).getDefiningOp();
+      if (!isOp(meanAddEps, "stablehlo.add")) return std::nullopt;
+      mlir::Operation *meanBdInner = nullptr;
+      mlir::Operation *epsConst = nullptr;
+      mlir::Operation *epsBd = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *bd = meanAddEps->getOperand(sw).getDefiningOp();
+        mlir::Operation *c = unwrap1bdToConst(meanAddEps->getOperand(1 - sw));
+        if (isOp(bd, "stablehlo.broadcast_in_dim") && c) {
+          meanBdInner = bd;
+          epsConst = c;
+          epsBd = meanAddEps->getOperand(1 - sw).getDefiningOp();
+          break;
+        }
+      }
+      if (!meanBdInner || !epsConst) return std::nullopt;
+
+      // meanBdInner = bd(meanOfSq, [N] → [N,1]). meanOfSq = divide(...).
+      mlir::Operation *meanOfSq = meanBdInner->getOperand(0).getDefiningOp();
+      if (!isOp(meanOfSq, "stablehlo.divide")) return std::nullopt;
+      mlir::Operation *sumSqBd = nullptr;
+      mlir::Operation *sumSq = meanOfSq->getOperand(0).getDefiningOp();
+      if (isOp(sumSq, "stablehlo.broadcast_in_dim")) {
+        sumSqBd = sumSq;
+        sumSq = sumSqBd->getOperand(0).getDefiningOp();
+      }
+      if (!isOp(sumSq, "stablehlo.reduce")) return std::nullopt;
+      mlir::Operation *dConst = unwrap1bdToConst(meanOfSq->getOperand(1));
+      mlir::Operation *dBd = meanOfSq->getOperand(1).getDefiningOp();
+      if (!dConst) return std::nullopt;
+
+      // sumSq = reduce(square(x_arg), init0, add, dim=last).
+      mlir::Operation *sqOp = sumSq->getOperand(0).getDefiningOp();
+      bool isChlo = isOp(sqOp, "chlo.square");
+      bool isMulSelf = isOp(sqOp, "stablehlo.multiply") &&
+                       sqOp->getOperand(0) == sqOp->getOperand(1);
+      if (!isChlo && !isMulSelf) return std::nullopt;
+      mlir::Value xVal = sqOp->getOperand(0);
+      mlir::Operation *sumSqInit = sumSq->getOperand(1).getDefiningOp();
+      if (!isOp(sumSqInit, "stablehlo.constant")) return std::nullopt;
+      auto sumSqDims =
+          sumSq->getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
+      if (!sumSqDims || sumSqDims.size() != 1) return std::nullopt;
+
+      // If the xOrCentered side is a subtract, walk the centering chain
+      // and verify the subtrahend reduces to broadcast(0). This is a
+      // Flax peculiarity — RMSNorm "centers" against zero so the same
+      // code path can handle LayerNorm. If the side is a block arg
+      // directly (xMaybeCentered == xVal), no centering chain to
+      // absorb.
+      mlir::Operation *centeredBd2 = nullptr, *centeredBd1 = nullptr;
+      mlir::Operation *zeroBd = nullptr, *zeroConst = nullptr;
+      if (centerSub) {
+        if (centerSub->getOperand(0) != xVal) return std::nullopt;
+        centeredBd2 = centerSub->getOperand(1).getDefiningOp();
+        if (!isOp(centeredBd2, "stablehlo.broadcast_in_dim"))
+          return std::nullopt;
+        centeredBd1 = centeredBd2->getOperand(0).getDefiningOp();
+        if (!isOp(centeredBd1, "stablehlo.broadcast_in_dim"))
+          return std::nullopt;
+        zeroBd = centeredBd1->getOperand(0).getDefiningOp();
+        if (!isOp(zeroBd, "stablehlo.broadcast_in_dim"))
+          return std::nullopt;
+        zeroConst = zeroBd->getOperand(0).getDefiningOp();
+        if (!isOp(zeroConst, "stablehlo.constant")) return std::nullopt;
+        auto v = zeroConst->getAttrOfType<mlir::DenseElementsAttr>("value");
+        if (!v) return std::nullopt;
+        if (!mlir::isa<mlir::FloatType>(v.getElementType()))
+          return std::nullopt;
+        auto f = *v.getValues<llvm::APFloat>().begin();
+        if (std::fabs(f.convertToFloat()) > 1e-7f) return std::nullopt;
+      } else {
+        // No centering chain — xMaybeCentered must equal xVal.
+        if (xMaybeCentered != xVal) return std::nullopt;
+      }
+
+      // Shape validation: x [N, D], gamma [D].
+      auto xType = mlir::dyn_cast<mlir::RankedTensorType>(xVal.getType());
+      auto gType = mlir::dyn_cast<mlir::RankedTensorType>(gammaArg.getType());
+      if (!xType || xType.getShape().size() != 2) return std::nullopt;
+      if (!gType || gType.getShape().size() != 1) return std::nullopt;
+      int64_t N = xType.getShape()[0], D = xType.getShape()[1];
+      if (gType.getShape()[0] != D) return std::nullopt;
+
+      // D const equals D.
+      auto v = dConst->getAttrOfType<mlir::DenseElementsAttr>("value");
+      if (!v) return std::nullopt;
+      auto f = *v.getValues<llvm::APFloat>().begin();
+      if (std::fabs(f.convertToFloat() - (float)D) > 1e-4f) return std::nullopt;
+
+      PatternMatch m;
+      m.kernelName = "rmsnorm";
+      m.operands = {xVal, gammaArg};
+      m.resultDims = {N, D};
+      m.rootOp = root;
+      for (auto *op : {root, rsqrtGamma, rsqrtBd, rsqrtOp,
+                       meanAddEps, meanBdInner, meanOfSq, sumSqBd, sumSq,
+                       sqOp, gammaBd, gammaReshape, dBd, dConst,
+                       epsBd, epsConst, sumSqInit,
+                       centerSub, centeredBd2, centeredBd1, zeroBd,
+                       zeroConst})
+        if (op) m.absorbed.insert(op);
+      return m;
+    };
+
     // JAX SwiGLU FFN — `Y = (silu(X @ W_gate) * (X @ W_up)) @ W_down`.
     // After inlining, JAX emits silu(z) = z * (1 / (1 + exp(-z))). Root is
     // the outermost dot_general; the matcher walks back through the multiply
@@ -1600,6 +1782,7 @@ struct StablehloToFabricPass
         tryMatchAttention,
         tryMatchFlaxLayerNorm,    // Flax's E[x²]-E[x]² shape
         tryMatchLayerNorm,        // JAX's hand-written (x-mean)² shape
+        tryMatchFlaxRmsNorm,      // Flax's RMSNorm-via-LayerNorm shape
         tryMatchRmsNorm,
         tryMatchGeluTanh,
         tryMatchSilu,      // wraps sigmoid — run before tryMatchSigmoid
