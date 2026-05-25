@@ -226,6 +226,126 @@ probe("GroupNorm(g=2)", GroupNorm(),
       jnp.zeros((4, 8), jnp.float32))
 
 
+# Activations not yet probed.
+class LeakyRelu(nn.Module):
+    @nn.compact
+    def __call__(self, x): return jax.nn.leaky_relu(nn.Dense(8)(x))
+probe("Dense → leaky_relu", LeakyRelu(), x)
+
+class LogSig(nn.Module):
+    @nn.compact
+    def __call__(self, x): return jax.nn.log_sigmoid(nn.Dense(8)(x))
+probe("Dense → log_sigmoid", LogSig(), x)
+
+class LogSoftmax(nn.Module):
+    @nn.compact
+    def __call__(self, x): return jax.nn.log_softmax(nn.Dense(8)(x), axis=-1)
+probe("Dense → log_softmax", LogSoftmax(), x)
+
+
+# Pre-norm transformer block (LN inside the residual path, like GPT-2).
+# Differs from TinyBlock's post-norm shape; tests that the matchers
+# cope with LN that's followed by an attention/MLP and then a sum.
+class PreNormBlock(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        # Sub-layer 1: x = x + Attention(LN(x))
+        h = nn.LayerNorm()(x)
+        h = nn.MultiHeadDotProductAttention(num_heads=2, qkv_features=8)(h)
+        x = x + h
+        # Sub-layer 2: x = x + MLP(LN(x))
+        h = nn.LayerNorm()(x)
+        h = nn.Dense(16)(h); h = nn.relu(h); h = nn.Dense(8)(h)
+        return x + h
+probe("Pre-norm block (H=2)", PreNormBlock(),
+      jnp.zeros((1, 4, 8), jnp.float32))
+
+
+# Reduce-then-divide (mean), reduce-max, plain reductions.
+class MeanLast(nn.Module):
+    @nn.compact
+    def __call__(self, x): return jnp.mean(nn.Dense(8)(x), axis=-1)
+probe("Dense → mean(axis=-1)", MeanLast(), x)
+
+
+# Sequential module wiring (Flax allows callable lists).
+class SeqMLP(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        return nn.Sequential([nn.Dense(16), nn.relu, nn.Dense(8)])(x)
+probe("Sequential([D, relu, D])", SeqMLP(), x)
+
+
+# Tied residual: \`x + Dense(x)\` — the input feeds both the dense and
+# the residual add. Stresses the same-source-twice path I just fixed.
+class ResDense(nn.Module):
+    @nn.compact
+    def __call__(self, x): return x + nn.Dense(8)(x)
+probe("Residual Dense", ResDense(), x)
+
+
+# GPT-2 style pre-norm block: LN → MHA → residual ; LN → 4x-MLP → residual.
+# Width 16, single head, T=4 — small enough to fit in the simulator but
+# realistic enough to catch composition regressions.
+class GPT2Block(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        h = nn.LayerNorm()(x)
+        h = nn.MultiHeadDotProductAttention(num_heads=2, qkv_features=16)(h)
+        x = x + h
+        h = nn.LayerNorm()(x)
+        h = nn.Dense(64)(h)
+        h = nn.gelu(h, approximate=True)
+        h = nn.Dense(16)(h)
+        return x + h
+probe("GPT-2 block (d=16, H=2, mlp=4x)", GPT2Block(),
+      jnp.zeros((1, 4, 16), jnp.float32))
+
+
+# RMSNorm-based transformer (Llama-style: RMSNorm + SwiGLU FFN + MHA).
+class LlamaBlock(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        h = nn.RMSNorm()(x)
+        h = nn.MultiHeadDotProductAttention(num_heads=2, qkv_features=8)(h)
+        x = x + h
+        h = nn.RMSNorm()(x)
+        # SwiGLU FFN: w_down(silu(w_gate(h)) * w_up(h))
+        g = nn.Dense(16, use_bias=False)(h)
+        u = nn.Dense(16, use_bias=False)(h)
+        h = nn.Dense(8, use_bias=False)(jax.nn.silu(g) * u)
+        return x + h
+probe("Llama block (RMS + SwiGLU)", LlamaBlock(),
+      jnp.zeros((1, 4, 8), jnp.float32))
+
+
+# Same-source as residual + further reuse — the LN output feeds both
+# the MHA and the residual sum + a downstream LN. Catches subtle
+# routing bugs around multi-use values.
+class ReuseHeavy(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        n = nn.LayerNorm()(x)
+        a = nn.Dense(8)(n)
+        b = nn.Dense(8)(n)
+        return a + b + n
+probe("Reuse-heavy LN", ReuseHeavy(),
+      jnp.zeros((1, 4, 8), jnp.float32))
+
+
+# Multi-output: a tuple return. The PJRT plugin maps each output
+# to a separate buffer; the importer emits one `fabric.collect`
+# per output.
+class MultiOut(nn.Module):
+    @nn.compact
+    def __call__(self, x):
+        a = nn.Dense(8)(x)
+        b = nn.gelu(a, approximate=True)
+        return a, b
+probe("Multi-output Dense + GELU",
+      MultiOut(), jnp.zeros((4, 8), jnp.float32))
+
+
 # -------------------- Flax NNX --------------------
 if nnx is None:
     print("\n=== Flax NNX ===\n  flax.nnx not importable")

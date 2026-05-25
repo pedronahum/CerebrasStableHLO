@@ -2038,6 +2038,60 @@ struct StablehloToFabricPass
       return m;
     };
 
+    // JAX leaky_relu lowers to a 7-op chain rooted at
+    //   select(compare(x, bd(0), GE), x, bd(slope) * x)
+    // We match the shape and emit @activation(x) {op_kind="leaky_relu",
+    // scalar_val=slope}.
+    auto tryMatchLeakyRelu =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      if (!isOpName(root, "stablehlo.select")) return std::nullopt;
+      if (root->getNumOperands() != 3) return std::nullopt;
+      mlir::Operation *cmp = root->getOperand(0).getDefiningOp();
+      mlir::Value xV       = root->getOperand(1);
+      mlir::Operation *mul = root->getOperand(2).getDefiningOp();
+      if (!isOpName(cmp, "stablehlo.compare")) return std::nullopt;
+      if (cmp->getNumOperands() != 2) return std::nullopt;
+      if (cmp->getOperand(0) != xV) return std::nullopt;
+      mlir::Operation *bdZero = cmp->getOperand(1).getDefiningOp();
+      if (!isOpName(bdZero, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      mlir::Operation *zeroConst = bdZero->getOperand(0).getDefiningOp();
+      if (!isOpName(zeroConst, "stablehlo.constant")) return std::nullopt;
+      if (!isOpName(mul, "stablehlo.multiply")) return std::nullopt;
+      // mul: one side is bd(slope), the other is x.
+      mlir::Operation *bdSlope = nullptr;
+      for (int sw = 0; sw < 2; ++sw) {
+        mlir::Operation *a = mul->getOperand(sw).getDefiningOp();
+        if (mul->getOperand(1 - sw) == xV &&
+            isOpName(a, "stablehlo.broadcast_in_dim")) {
+          bdSlope = a;
+          break;
+        }
+      }
+      if (!bdSlope) return std::nullopt;
+      mlir::Operation *slopeConst = bdSlope->getOperand(0).getDefiningOp();
+      if (!isOpName(slopeConst, "stablehlo.constant")) return std::nullopt;
+      auto attr = slopeConst->getAttrOfType<mlir::DenseFPElementsAttr>("value");
+      if (!attr || attr.size() != 1) return std::nullopt;
+      double slope = attr.getValues<llvm::APFloat>()[0].convertToDouble();
+      auto t = rankedF32(xV);
+      if (!t) return std::nullopt;
+      PatternMatch m;
+      m.kernelName = "activation";
+      m.opKind     = "leaky_relu";
+      m.scalarVal  = slope;
+      m.operands   = {xV};
+      m.resultDims.assign(t.getShape().begin(), t.getShape().end());
+      m.rootOp     = root;
+      m.absorbed.insert(root);
+      m.absorbed.insert(cmp);
+      m.absorbed.insert(mul);
+      m.absorbed.insert(bdZero);
+      m.absorbed.insert(zeroConst);
+      m.absorbed.insert(bdSlope);
+      m.absorbed.insert(slopeConst);
+      return m;
+    };
+
     // Pass 1: find pattern matches over the body. Each matched op-root
     // gets recorded; every intermediate op is added to `absorbed` so the
     // S1 walk skips them.
@@ -2088,6 +2142,7 @@ struct StablehloToFabricPass
         tryMatchSilu,      // wraps sigmoid — run before tryMatchSigmoid
         tryMatchSigmoid,
         tryMatchElu,
+        tryMatchLeakyRelu,
         tryMatchRelu,      // claims max(bd(0), x) before scalar matcher
         tryMatchSoftmax,
         // Simple-unary and scalar-binop run LAST: they match individual
