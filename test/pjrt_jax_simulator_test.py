@@ -160,8 +160,9 @@ def main() -> int:
         print(f"  OK  {name}: max|diff|={diff:.2e}")
 
     # S4 standalone shape ops (Tier 1): @transpose, @reshape, @reduce.
-    # `mean(axis=-1)` is intentionally omitted — reduce + scalar_div is
-    # a 2-rect chain whose 1-D route the composer doesn't yet accept.
+    # mean(axis=-1) is the reduce + scalar_div chain — runs as a 2-rect
+    # program with a 1-D inter-rect route after the composer's 1-D
+    # route relaxation.
     print("\n--- standalone shape ops through @transpose/@reshape/@reduce ---")
     sh_x = jnp.array(rng.standard_normal((4, 8)).astype(np.float32))
     sh_xn = np.asarray(sh_x)
@@ -171,6 +172,9 @@ def main() -> int:
         ("sum(axis=-1)",   lambda z: z.sum(axis=-1),      sh_xn.sum(axis=-1)),
         ("max(axis=-1)",   lambda z: z.max(axis=-1),      sh_xn.max(axis=-1)),
         ("min(axis=-1)",   lambda z: z.min(axis=-1),      sh_xn.min(axis=-1)),
+        ("mean(axis=-1)",  lambda z: z.mean(axis=-1),     sh_xn.mean(axis=-1)),
+        ("x[:, :4]",       lambda z: z[:, :4],            sh_xn[:, :4]),
+        ("x[:2, 3:7]",     lambda z: z[:2, 3:7],          sh_xn[:2, 3:7]),
     ]
     for name, fn, want in shape_cases:
         got = jax.jit(fn)(sh_x)

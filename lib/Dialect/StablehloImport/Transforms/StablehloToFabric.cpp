@@ -1417,6 +1417,7 @@ struct StablehloToFabricPass
       std::optional<double> scalarVal;   // forwarded as `scalar_val` (f32 attr)
       std::optional<int64_t> bcastMode;  // forwarded as `bcast_mode` (i64 attr)
       std::optional<llvm::SmallVector<int64_t>> transposePerm;
+      std::optional<llvm::SmallVector<int64_t>> sliceWindow;
       std::optional<std::string> reduceKind;
       std::vector<int64_t> resultDims;
       // Empty for a plain S1 op (kernel operands == op operands).
@@ -1645,6 +1646,37 @@ struct StablehloToFabricPass
         llvm::SmallVector<int64_t> perms(perm.asArrayRef().begin(),
                                           perm.asArrayRef().end());
         p.transposePerm = std::move(perms);
+      } else if (opName == "stablehlo.slice") {
+        // S4: standalone slice → @slice with `slice_window` attribute
+        // matching CerebrasHLO's contract (5 entries:
+        // rowStart, rowStride, colStart, colStride, inCols).
+        if (op.getNumOperands() != 1) {
+          op.emitError() << "--stablehlo-to-fabric: stablehlo.slice "
+                            "expects 1 operand";
+          return signalPassFailure();
+        }
+        auto starts = op.getAttrOfType<mlir::DenseI64ArrayAttr>(
+            "start_indices");
+        auto limits = op.getAttrOfType<mlir::DenseI64ArrayAttr>(
+            "limit_indices");
+        auto strides = op.getAttrOfType<mlir::DenseI64ArrayAttr>("strides");
+        if (!starts || !limits || !strides ||
+            starts.size() != 2 || limits.size() != 2 || strides.size() != 2) {
+          op.emitError() << "--stablehlo-to-fabric: only rank-2 slices "
+                            "supported (start/limit/strides rank 2)";
+          return signalPassFailure();
+        }
+        auto inT = mlir::dyn_cast<mlir::RankedTensorType>(
+            op.getOperand(0).getType());
+        if (!inT || inT.getShape().size() != 2) {
+          op.emitError() << "--stablehlo-to-fabric: slice expects 2-D input";
+          return signalPassFailure();
+        }
+        int64_t inCols = inT.getShape()[1];
+        llvm::SmallVector<int64_t> window = {
+            starts[0], strides[0], starts[1], strides[1], inCols};
+        p.kernelName = "slice";
+        p.sliceWindow = std::move(window);
       } else if (opName == "stablehlo.reduce") {
         // S4: standalone `stablehlo.reduce(x, init) { dim }` for the
         // sum/max/min kinds → `@reduce` with `reduce_kind`. Reduces the
@@ -1717,7 +1749,7 @@ struct StablehloToFabricPass
             << "' has no lowering. Supported today:\n"
             << "  - elementwise / shape (op-by-op, S1): stablehlo.{add, "
                "multiply, subtract, divide, maximum, minimum, dot_general, "
-               "reshape, broadcast_in_dim, transpose, reduce}\n"
+               "reshape, broadcast_in_dim, transpose, reduce, slice}\n"
             << "  - fused patterns (S3): RMSNorm, LayerNorm, GELU(tanh), "
                "softmax, scaled-dot-product attention, SwiGLU\n"
             << "If this op is part of a higher-level pattern that's "
@@ -1902,6 +1934,9 @@ struct StablehloToFabricPass
                           b.getDenseI64ArrayAttr(*p.transposePerm));
         if (p.reduceKind.has_value())
           kernel->setAttr("reduce_kind", b.getStringAttr(*p.reduceKind));
+        if (p.sliceWindow.has_value())
+          kernel->setAttr("slice_window",
+                          b.getDenseI64ArrayAttr(*p.sliceWindow));
         // Emit a fabric.collect for each return-index this op feeds.
         for (unsigned ri : returnIdx) {
           std::string outName = "out" + std::to_string(ri);
