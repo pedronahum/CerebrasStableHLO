@@ -2056,6 +2056,228 @@ struct StablehloToFabricPass
       return m;
     };
 
+    // JAX log_softmax(x) = (x - max) - log(sum(exp(x - max))). The IR
+    // is the standard stable softmax chain with the final `divide(exp,
+    // bd(bd(sum)))` replaced by `subtract(x_shifted, bd(bd(log(sum))))`.
+    // We match the whole shape and emit one @log_softmax kernel.
+    auto tryMatchLogSoftmax =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      if (!isOpName(root, "stablehlo.subtract")) return std::nullopt;
+      // operand 0 = x_shifted (= subtract(x, bd(bd(max))))
+      // operand 1 = bd(bd(log(reduce_sum(exp(x_shifted)))))
+      mlir::Operation *xShift = root->getOperand(0).getDefiningOp();
+      if (!isOpName(xShift, "stablehlo.subtract")) return std::nullopt;
+      mlir::Value xV = xShift->getOperand(0);
+      // Walk back from operand 1 through 2 broadcast_in_dim ops to log.
+      auto unwrapTwoBd = [&](mlir::Value v) -> mlir::Operation * {
+        mlir::Operation *bd1 = v.getDefiningOp();
+        if (!isOpName(bd1, "stablehlo.broadcast_in_dim")) return nullptr;
+        mlir::Operation *bd0 = bd1->getOperand(0).getDefiningOp();
+        if (!isOpName(bd0, "stablehlo.broadcast_in_dim")) return nullptr;
+        return bd0->getOperand(0).getDefiningOp();
+      };
+      // The log sits between the two broadcasts: bd_outer(log(bd_inner(
+      // reduce))). Walk that shape.
+      mlir::Operation *bdOuter = root->getOperand(1).getDefiningOp();
+      if (!isOpName(bdOuter, "stablehlo.broadcast_in_dim"))
+        return std::nullopt;
+      mlir::Operation *logOp = bdOuter->getOperand(0).getDefiningOp();
+      if (!isOpName(logOp, "stablehlo.log")) return std::nullopt;
+      mlir::Operation *bdInner = logOp->getOperand(0).getDefiningOp();
+      if (!isOpName(bdInner, "stablehlo.broadcast_in_dim"))
+        return std::nullopt;
+      mlir::Operation *sumRed = bdInner->getOperand(0).getDefiningOp();
+      if (!isOpName(sumRed, "stablehlo.reduce")) return std::nullopt;
+      auto sumDims =
+          sumRed->getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
+      auto sumIn = mlir::dyn_cast<mlir::RankedTensorType>(
+          sumRed->getOperand(0).getType());
+      if (!sumDims || sumDims.size() != 1 || !sumIn ||
+          sumDims[0] != (int64_t)sumIn.getShape().size() - 1)
+        return std::nullopt;
+      mlir::Operation *expOp = sumRed->getOperand(0).getDefiningOp();
+      if (!isOpName(expOp, "stablehlo.exponential")) return std::nullopt;
+      if (expOp->getOperand(0) != xShift->getResult(0)) return std::nullopt;
+      // Walk the x - max side back through max reduce.
+      mlir::Operation *maxFold = unwrapTwoBd(xShift->getOperand(1));
+      if (!isOpName(maxFold, "stablehlo.maximum")) return std::nullopt;
+      mlir::Operation *maxRed = nullptr;
+      mlir::Operation *infBd = nullptr;
+      for (int s = 0; s < 2; ++s) {
+        mlir::Operation *bd = maxFold->getOperand(s).getDefiningOp();
+        if (!isOpName(bd, "stablehlo.broadcast_in_dim")) continue;
+        mlir::Operation *c = bd->getOperand(0).getDefiningOp();
+        if (isOpName(c, "stablehlo.constant")) {
+          infBd = c;
+          maxRed = maxFold->getOperand(1 - s).getDefiningOp();
+          break;
+        }
+      }
+      if (!infBd || !isOpName(maxRed, "stablehlo.reduce")) return std::nullopt;
+      if (maxRed->getOperand(0) != xV) return std::nullopt;
+      auto t = rankedF32(xV);
+      if (!t || t.getShape().size() < 2) return std::nullopt;
+      PatternMatch m;
+      m.kernelName = "log_softmax";
+      m.operands   = {xV};
+      m.resultDims.assign(t.getShape().begin(), t.getShape().end());
+      m.rootOp     = root;
+      m.absorbed.insert(root);
+      m.absorbed.insert(xShift);
+      m.absorbed.insert(bdOuter);
+      m.absorbed.insert(bdInner);
+      m.absorbed.insert(logOp);
+      m.absorbed.insert(sumRed);
+      if (auto *z = sumRed->getOperand(1).getDefiningOp())
+        m.absorbed.insert(z);
+      m.absorbed.insert(expOp);
+      m.absorbed.insert(maxFold);
+      m.absorbed.insert(maxRed);
+      if (auto *initC = maxRed->getOperand(1).getDefiningOp())
+        m.absorbed.insert(initC);
+      m.absorbed.insert(infBd);
+      // The two-bd unwrap for x_shifted's operand 1 (the max broadcast):
+      if (auto *bdA = xShift->getOperand(1).getDefiningOp())
+        m.absorbed.insert(bdA);
+      if (auto *bdA2 = (xShift->getOperand(1).getDefiningOp()
+                            ? xShift->getOperand(1).getDefiningOp()
+                                  ->getOperand(0).getDefiningOp()
+                            : nullptr))
+        m.absorbed.insert(bdA2);
+      // The single broadcast of the inf constant.
+      for (int s = 0; s < 2; ++s) {
+        mlir::Operation *bd = maxFold->getOperand(s).getDefiningOp();
+        if (isOpName(bd, "stablehlo.broadcast_in_dim") &&
+            bd->getOperand(0).getDefiningOp() == infBd) {
+          m.absorbed.insert(bd);
+          break;
+        }
+      }
+      return m;
+    };
+
+    // Internal: recognize the softplus shape rooted at `sel`. JAX
+    // softplus(z) = max(z, 0) + log(1 + exp(-|z|)), with a NaN
+    // passthrough: select(isnan(z), z, softplus_body(z)). Returns the
+    // input `z` plus the set of ops to absorb.
+    auto recognizeSoftplusChain =
+        [&](mlir::Operation *sel, mlir::Value &zOut,
+            llvm::DenseSet<mlir::Operation *> &absorbedOut) -> bool {
+      if (!isOpName(sel, "stablehlo.select")) return false;
+      if (sel->getNumOperands() != 3) return false;
+      mlir::Operation *cmp     = sel->getOperand(0).getDefiningOp();
+      mlir::Operation *addNan  = sel->getOperand(1).getDefiningOp();
+      mlir::Operation *addBody = sel->getOperand(2).getDefiningOp();
+      if (!isOpName(cmp, "stablehlo.compare")) return false;
+      if (cmp->getNumOperands() != 2 ||
+          cmp->getOperand(0) != cmp->getOperand(1))
+        return false;  // isnan: x == x ? false : true (NE)
+      if (!isOpName(addNan, "stablehlo.add")) return false;
+      if (!isOpName(addBody, "stablehlo.add")) return false;
+      // addBody = add(max(z, 0), log_plus_one(exp(neg(abs(z_for_log)))))
+      mlir::Operation *maxOp = addBody->getOperand(0).getDefiningOp();
+      mlir::Operation *lp1   = addBody->getOperand(1).getDefiningOp();
+      if (!isOpName(maxOp, "stablehlo.maximum")) return false;
+      if (!isOpName(lp1, "stablehlo.log_plus_one")) return false;
+      mlir::Value zV = maxOp->getOperand(0);
+      // The `0`-side of max is a broadcast_in_dim of a 0 constant.
+      mlir::Operation *bdZero = maxOp->getOperand(1).getDefiningOp();
+      if (!isOpName(bdZero, "stablehlo.broadcast_in_dim")) return false;
+      mlir::Operation *zeroC = bdZero->getOperand(0).getDefiningOp();
+      if (!isOpName(zeroC, "stablehlo.constant")) return false;
+      // lp1 wraps exp(neg(abs(z_for_log))). z_for_log should ultimately
+      // equal zV (possibly through an x - 0 = x identity).
+      mlir::Operation *expOp = lp1->getOperand(0).getDefiningOp();
+      if (!isOpName(expOp, "stablehlo.exponential")) return false;
+      mlir::Operation *negOp = expOp->getOperand(0).getDefiningOp();
+      if (!isOpName(negOp, "stablehlo.negate")) return false;
+      mlir::Operation *absOp = negOp->getOperand(0).getDefiningOp();
+      if (!isOpName(absOp, "stablehlo.abs")) return false;
+      // The compare's input and the abs's input are the same "z - 0"
+      // (or just z if JAX folds the subtract). Both should derive from
+      // the same root.
+      zOut = zV;
+      absorbedOut.insert(sel);
+      absorbedOut.insert(cmp);
+      absorbedOut.insert(addNan);
+      absorbedOut.insert(addBody);
+      absorbedOut.insert(maxOp);
+      absorbedOut.insert(lp1);
+      absorbedOut.insert(expOp);
+      absorbedOut.insert(negOp);
+      absorbedOut.insert(absOp);
+      absorbedOut.insert(bdZero);
+      absorbedOut.insert(zeroC);
+      // Absorb the redundant `(x - 0)` and `(x + 0)` legs that JAX
+      // emits but the kernel doesn't need.
+      if (mlir::Operation *subOp = absOp->getOperand(0).getDefiningOp();
+          isOpName(subOp, "stablehlo.subtract")) {
+        absorbedOut.insert(subOp);
+        // Its bd-of-zero RHS:
+        if (auto *bdz = subOp->getOperand(1).getDefiningOp();
+            isOpName(bdz, "stablehlo.broadcast_in_dim"))
+          absorbedOut.insert(bdz);
+      }
+      // The addNan = add(x, bd(0)) — absorb its bd-of-zero.
+      if (auto *bdz = addNan->getOperand(1).getDefiningOp();
+          isOpName(bdz, "stablehlo.broadcast_in_dim"))
+        absorbedOut.insert(bdz);
+      // Also absorb the same-compare's sub identity if present.
+      if (mlir::Operation *cmpSub = cmp->getOperand(0).getDefiningOp();
+          isOpName(cmpSub, "stablehlo.subtract")) {
+        absorbedOut.insert(cmpSub);
+        if (auto *bdz = cmpSub->getOperand(1).getDefiningOp();
+            isOpName(bdz, "stablehlo.broadcast_in_dim"))
+          absorbedOut.insert(bdz);
+      }
+      return true;
+    };
+
+    auto tryMatchSoftplus =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      mlir::Value zV;
+      llvm::DenseSet<mlir::Operation *> ab;
+      if (!recognizeSoftplusChain(root, zV, ab)) return std::nullopt;
+      auto t = rankedF32(zV);
+      if (!t) return std::nullopt;
+      PatternMatch m;
+      m.kernelName = "activation";
+      m.opKind     = "softplus";
+      m.operands   = {zV};
+      m.resultDims.assign(t.getShape().begin(), t.getShape().end());
+      m.rootOp     = root;
+      m.absorbed   = std::move(ab);
+      return m;
+    };
+
+    // log_sigmoid(x) = -softplus(-x). Root is negate; its operand is
+    // a softplus chain whose `z` is `-x`. We extract `x` by walking
+    // through the inner negate.
+    auto tryMatchLogSigmoid =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      if (!isOpName(root, "stablehlo.negate")) return std::nullopt;
+      mlir::Operation *sel = root->getOperand(0).getDefiningOp();
+      mlir::Value zV;
+      llvm::DenseSet<mlir::Operation *> ab;
+      if (!recognizeSoftplusChain(sel, zV, ab)) return std::nullopt;
+      // zV should be `-x` for some x — i.e. a negate. Extract x.
+      mlir::Operation *innerNeg = zV.getDefiningOp();
+      if (!isOpName(innerNeg, "stablehlo.negate")) return std::nullopt;
+      mlir::Value xV = innerNeg->getOperand(0);
+      auto t = rankedF32(xV);
+      if (!t) return std::nullopt;
+      PatternMatch m;
+      m.kernelName = "activation";
+      m.opKind     = "log_sigmoid";
+      m.operands   = {xV};
+      m.resultDims.assign(t.getShape().begin(), t.getShape().end());
+      m.rootOp     = root;
+      m.absorbed   = std::move(ab);
+      m.absorbed.insert(root);
+      m.absorbed.insert(innerNeg);
+      return m;
+    };
+
     // Flax `nn.Embed` lowers to a 16-op chain rooted at a final
     // `select(in_bounds_mask, gather_result, broadcast(NaN))`:
     //
@@ -2301,6 +2523,9 @@ struct StablehloToFabricPass
         tryMatchSigmoid,
         tryMatchElu,
         tryMatchLeakyRelu,
+        tryMatchLogSigmoid,   // negate(softplus(-x)) — claim before softplus
+        tryMatchSoftplus,
+        tryMatchLogSoftmax,
         tryMatchEmbed,
         tryMatchRelu,      // claims max(bd(0), x) before scalar matcher
         tryMatchSoftmax,
