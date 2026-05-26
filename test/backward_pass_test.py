@@ -134,43 +134,20 @@ g = jnp.array(rng.standard_normal((8,)).astype(np.float32))
 check("grad(sum(rms(x)^2), gamma)",
       jax.grad(loss_rms, argnums=0), g, x, tol=1e-3)
 
+# 9. ReLU gradient — needs the @relu_grad matcher (select+compare).
+check("grad(sum(relu(x@W)), W)",
+      jax.grad(lambda W, x: jnp.sum(jax.nn.relu(x @ W)), argnums=0), W, x)
 
-# ----------------------------------------------------------------------
-# Cases we know fail today (gaps for the next iteration)
-# ----------------------------------------------------------------------
-print("\n--- known gaps (informational; not counted in pass/fail) ---")
-
-def silent(name, fn, *args):
-    try:
-        fn(*args)  # CPU run first to validate the test itself
-        sim_args = jax.tree.map(
-            lambda a: jax.device_put(a, sim) if isinstance(a, jax.Array) else a,
-            args,
-        )
-        jax.jit(fn, device=sim)(*sim_args)
-        print(f"  ?? {name:42s}  unexpectedly PASSED — promote to main suite")
-    except Exception as e:
-        for ln in str(e).splitlines():
-            if "stablehlo-to-fabric" in ln or "has no lowering" in ln:
-                short = ln.split("error:", 1)[-1].strip()[:120]
-                print(f"  GAP {name:42s}  {short}")
-                return
-        print(f"  GAP {name:42s}  {str(e).splitlines()[0][:120]}")
-
-# ReLU gradient — needs select(compare(x, 0, GT), grad, 0) matcher
-silent("grad(sum(relu(x@W)), W)",
-       jax.grad(lambda W, x: jnp.sum(jax.nn.relu(x @ W)), argnums=0), W, x)
-
-# Full MLP gradient — combines ReLU mask with everything else
+# 10. Full MLP gradient — combines ReLU mask with everything else.
 class MLP(nn.Module):
     @nn.compact
     def __call__(self, x):
         x = nn.Dense(8)(x); x = nn.relu(x); return nn.Dense(4)(x)
 mlp_x = jnp.array(rng.standard_normal((4, 8)).astype(np.float32))
 mlp_params = MLP().init(jax.random.PRNGKey(0), mlp_x)
-silent("grad(MLP.loss, params)",
-       jax.grad(lambda p, x: jnp.sum(MLP().apply(p, x) ** 2), argnums=0),
-       mlp_params, mlp_x)
+check("grad(MLP.loss, params)",
+      jax.grad(lambda p, x: jnp.sum(MLP().apply(p, x) ** 2), argnums=0),
+      mlp_params, mlp_x)
 
 
 print(f"\nbackward probe: {passed} pass, {failed} fail")

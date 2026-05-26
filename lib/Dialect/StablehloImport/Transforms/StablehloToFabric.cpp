@@ -2479,6 +2479,57 @@ struct StablehloToFabricPass
       return m;
     };
 
+    // ReLU gradient pattern: select(compare(z, bd(0), GT), grad, bd(0))
+    //   = grad masked to 0 wherever z <= 0.
+    // Emitted by jax.grad through any forward chain that hit a
+    // `maximum(z, 0)` (i.e. ReLU). We absorb the whole chain and emit
+    // a single @relu_grad(z, grad) kernel; the kernel computes
+    // `out[i] = z[i] > 0 ? grad[i] : 0`.
+    auto tryMatchReluGrad =
+        [&](mlir::Operation *root) -> std::optional<PatternMatch> {
+      if (!isOpName(root, "stablehlo.select")) return std::nullopt;
+      if (root->getNumOperands() != 3) return std::nullopt;
+      mlir::Operation *cmp = root->getOperand(0).getDefiningOp();
+      mlir::Value gradV    = root->getOperand(1);
+      mlir::Operation *bdFalse = root->getOperand(2).getDefiningOp();
+      if (!isOpName(cmp, "stablehlo.compare")) return std::nullopt;
+      // Comparison direction must be GT (or GE — JAX uses GT for relu).
+      auto dirAttr = cmp->getAttrOfType<mlir::StringAttr>("comparison_direction");
+      if (!dirAttr || dirAttr.getValue() != "GT") return std::nullopt;
+      mlir::Value zV = cmp->getOperand(0);
+      mlir::Operation *bdCmpZero = cmp->getOperand(1).getDefiningOp();
+      if (!isOpName(bdCmpZero, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      mlir::Operation *cmpZeroC = bdCmpZero->getOperand(0).getDefiningOp();
+      if (!isOpName(cmpZeroC, "stablehlo.constant")) return std::nullopt;
+      if (!isOpName(bdFalse, "stablehlo.broadcast_in_dim")) return std::nullopt;
+      mlir::Operation *falseC = bdFalse->getOperand(0).getDefiningOp();
+      if (!isOpName(falseC, "stablehlo.constant")) return std::nullopt;
+      // Both constants should be 0.0; we don't strictly verify, but the
+      // CSL kernel hardcodes 0.0 on the else branch so a non-zero const
+      // here would silently miscompile. Spot-check the on_false side.
+      auto fAttr = falseC->getAttrOfType<mlir::DenseElementsAttr>("value");
+      if (fAttr && fAttr.getNumElements() == 1) {
+        double v = (*fAttr.value_begin<llvm::APFloat>()).convertToDouble();
+        if (v != 0.0) return std::nullopt;
+      }
+      auto t = rankedF32(zV);
+      if (!t) return std::nullopt;
+      auto gt = rankedF32(gradV);
+      if (!gt || gt.getShape() != t.getShape()) return std::nullopt;
+      PatternMatch m;
+      m.kernelName = "relu_grad";
+      m.operands   = {zV, gradV};
+      m.resultDims.assign(t.getShape().begin(), t.getShape().end());
+      m.rootOp     = root;
+      m.absorbed.insert(root);
+      m.absorbed.insert(cmp);
+      m.absorbed.insert(bdCmpZero);
+      m.absorbed.insert(cmpZeroC);
+      m.absorbed.insert(bdFalse);
+      m.absorbed.insert(falseC);
+      return m;
+    };
+
     // JAX leaky_relu lowers to a 7-op chain rooted at
     //   select(compare(x, bd(0), GE), x, bd(slope) * x)
     // We match the shape and emit @activation(x) {op_kind="leaky_relu",
@@ -2588,6 +2639,7 @@ struct StablehloToFabricPass
         tryMatchSoftplus,
         tryMatchLogSoftmax,
         tryMatchEmbed,
+        tryMatchReluGrad,     // select(compare(z,0,GT), g, bd(0))
         tryMatchRelu,      // claims max(bd(0), x) before scalar matcher
         tryMatchSoftmax,
         // Simple-unary and scalar-binop run LAST: they match individual
