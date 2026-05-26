@@ -2618,6 +2618,24 @@ struct StablehloToFabricPass
         if (isSharedScalar(a)) continue;
         if (absorbed.contains(a)) return false;
       }
+      // Reject the match if any *intermediate* absorbed op has a user
+      // outside the absorbed set — i.e. the chain feeds something the
+      // matcher doesn't roll up. This shows up in backward passes:
+      // JAX needs the forward chain's intermediates for the cotangent
+      // computation, so absorbing the whole chain would orphan those
+      // downstream reads. The root itself is allowed to have outside
+      // users (its result IS the chain's output).
+      for (mlir::Operation *a : m->absorbed) {
+        if (a == m->rootOp) continue;
+        if (isSharedScalar(a)) continue;
+        for (mlir::Operation *u : a->getUsers()) {
+          if (m->absorbed.contains(u)) continue;
+          // Allow uses by ops we've already absorbed (e.g. another
+          // matcher claimed them earlier this pass).
+          if (absorbed.contains(u)) continue;
+          return false;
+        }
+      }
       for (mlir::Operation *a : m->absorbed) absorbed.insert(a);
       matchByRoot[opPtr] = std::move(*m);
       return true;
@@ -3032,10 +3050,28 @@ struct StablehloToFabricPass
                             "missing broadcast_dimensions";
           return signalPassFailure();
         }
+        // CerebrasHLO has two broadcast kernels:
+        //   mode 0 (tile, leading new axes): O[i] = X[i % inCount]
+        //   mode 1 (repeat, trailing axes expanded): O[i] = X[i / repeat]
+        // The deciding criterion is where the input's LAST non-size-1
+        // axis lands in the output:
+        //   - last output axis  -> input's contiguous sequence appears
+        //     at the tail of every output row -> tile (mode 0).
+        //   - inner output axis -> the input row is replicated across
+        //     a trailing expansion (e.g. [N, 1] -> [N, M] for the
+        //     per-row mean broadcast in RMSNorm grad chains) -> mode 1.
         int outRank = (int)p.resultDims.size();
         int64_t bcastMode = 0;
-        if (bds.size() > 0 && bds[bds.size() - 1] != outRank - 1)
-          bcastMode = 1;
+        auto inTy = mlir::dyn_cast<mlir::RankedTensorType>(
+            op.getOperand(0).getType());
+        if (inTy) {
+          auto inShape = inTy.getShape();
+          int lastNonOne = -1;
+          for (int i = (int)inShape.size() - 1; i >= 0; --i)
+            if (inShape[i] != 1) { lastNonOne = i; break; }
+          if (lastNonOne >= 0 && bds[lastNonOne] != outRank - 1)
+            bcastMode = 1;
+        }
         p.kernelName = "broadcast";
         p.bcastMode = bcastMode;
       } else if (opName == "stablehlo.transpose") {
