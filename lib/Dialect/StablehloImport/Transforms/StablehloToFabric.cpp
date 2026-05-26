@@ -154,6 +154,67 @@ struct StablehloToFabricPass
     }
     auto ret = mlir::cast<mlir::func::ReturnOp>(term);
 
+    // Pre-pass: canonicalize reduce-axis to the last axis.
+    //
+    // CerebrasHLO's @reduce kernel reduces the input's last axis and
+    // flattens the leading axes to rows. JAX produces reduces over
+    // arbitrary axes — notably axis-0 reduces appear in bias gradients
+    // (\`grad_b = reduce(grad_y, axis=0)\` for a matmul-then-bias
+    // chain). If the reduction axis isn't the last one, insert a
+    // stablehlo.transpose to bring it there, then rewrite the reduce's
+    // dimensions attribute. Single-axis reduces only — multi-axis
+    // reduces are still rejected downstream.
+    {
+      mlir::OpBuilder b(&getContext());
+      llvm::SmallVector<mlir::Operation *> newBodyOps;
+      newBodyOps.reserve(bodyOps.size() * 2);
+      for (mlir::Operation *opPtr : bodyOps) {
+        if (opPtr->getName().getStringRef() != "stablehlo.reduce") {
+          newBodyOps.push_back(opPtr);
+          continue;
+        }
+        auto dims =
+            opPtr->getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
+        if (!dims || dims.size() != 1) {
+          newBodyOps.push_back(opPtr);
+          continue;
+        }
+        auto inTy = mlir::dyn_cast<mlir::RankedTensorType>(
+            opPtr->getOperand(0).getType());
+        if (!inTy || inTy.getShape().size() < 2) {
+          newBodyOps.push_back(opPtr);
+          continue;
+        }
+        int64_t reduceAxis = dims[0];
+        int64_t lastAxis = (int64_t)inTy.getShape().size() - 1;
+        if (reduceAxis == lastAxis) {
+          newBodyOps.push_back(opPtr);
+          continue;
+        }
+        // Build a permutation that moves reduceAxis to the last
+        // position and leaves the others in their original order.
+        llvm::SmallVector<int64_t> perm;
+        for (int64_t d = 0; d < (int64_t)inTy.getShape().size(); ++d)
+          if (d != reduceAxis) perm.push_back(d);
+        perm.push_back(reduceAxis);
+        llvm::SmallVector<int64_t> permutedShape;
+        for (int64_t p : perm) permutedShape.push_back(inTy.getShape()[p]);
+        auto permutedTy =
+            mlir::RankedTensorType::get(permutedShape, inTy.getElementType());
+        b.setInsertionPoint(opPtr);
+        mlir::OperationState state(opPtr->getLoc(), "stablehlo.transpose");
+        state.addOperands(opPtr->getOperand(0));
+        state.addTypes(permutedTy);
+        state.addAttribute("permutation", b.getDenseI64ArrayAttr(perm));
+        mlir::Operation *t = b.create(state);
+        newBodyOps.push_back(t);
+        opPtr->setOperand(0, t->getResult(0));
+        opPtr->setAttr("dimensions", b.getDenseI64ArrayAttr({lastAxis}));
+        newBodyOps.push_back(opPtr);
+      }
+      bodyOps = std::move(newBodyOps);
+    }
+
     // Pre-pass: canonicalize dot_general operand layouts.
     //
     // The @gemm kernel expects LHS as [batches..., M, K] (contracting on
@@ -2595,6 +2656,21 @@ struct StablehloToFabricPass
     // would add an inputs-side rect that we don't need.
     llvm::DenseMap<mlir::Operation *, unsigned> capturedConstIdx;
     llvm::SmallVector<mlir::Operation *> capturedConsts;
+    // Synthetic captured constants — materialized at translate time from
+    // a splat value + target shape (no MLIR op backs them). Used for
+    // broadcasts of scalar constants that survive the matcher pass
+    // (e.g. the all-ones cotangent JAX emits at the start of a grad
+    // chain: `bd(1.0) -> dot_general(bd, x)`, where the scalar matcher
+    // can't fold the broadcast into a binop).
+    struct SyntheticConst {
+      unsigned idx;
+      std::vector<int64_t> shape;
+      double splatValue;
+    };
+    llvm::SmallVector<SyntheticConst> syntheticConsts;
+    // Map a broadcast_in_dim op (whose result is a multi-element splat)
+    // to the synthetic arg index that supplies its bytes.
+    llvm::DenseMap<mlir::Operation *, unsigned> syntheticBdIdx;
     {
       unsigned nextIdx = numJaxArgs;
       for (mlir::Operation *opPtr : bodyOps) {
@@ -2613,6 +2689,47 @@ struct StablehloToFabricPass
         capturedConsts.push_back(opPtr);
         absorbed.insert(opPtr);
         std::vector<int64_t> dims(rt.getShape().begin(), rt.getShape().end());
+        argDims.push_back(std::move(dims));
+      }
+      // Second pass: scalar constants whose `broadcast_in_dim` result
+      // wasn't absorbed by any matcher. JAX emits these as cotangents
+      // at the head of grad chains (e.g. the all-ones tensor seeding a
+      // matmul-grad). Materialize the post-broadcast tensor at translate
+      // time so the runtime sees a regular tensor input.
+      for (mlir::Operation *opPtr : bodyOps) {
+        if (absorbed.contains(opPtr)) continue;
+        if (opPtr->getName().getStringRef() != "stablehlo.broadcast_in_dim")
+          continue;
+        mlir::Operation *src = opPtr->getOperand(0).getDefiningOp();
+        if (!src || src->getName().getStringRef() != "stablehlo.constant")
+          continue;
+        auto srcAttr = src->getAttrOfType<mlir::DenseElementsAttr>("value");
+        if (!srcAttr || srcAttr.getNumElements() != 1) continue;
+        auto outTy = mlir::dyn_cast<mlir::RankedTensorType>(
+            opPtr->getResult(0).getType());
+        if (!outTy || !outTy.getElementType().isF32() ||
+            !outTy.hasStaticShape())
+          continue;
+        // Skip the all-ones / all-zero degenerate cases that have no
+        // downstream users to materialize for.
+        if (opPtr->use_empty()) continue;
+        double splat = (*srcAttr.value_begin<llvm::APFloat>()).convertToDouble();
+        SyntheticConst sc;
+        sc.idx = nextIdx++;
+        sc.shape.assign(outTy.getShape().begin(), outTy.getShape().end());
+        sc.splatValue = splat;
+        syntheticBdIdx[opPtr] = sc.idx;
+        syntheticConsts.push_back(std::move(sc));
+        absorbed.insert(opPtr);
+        // Absorb the underlying scalar constant only if all its other
+        // users are also absorbed (it may still feed a scalar-binop
+        // matcher elsewhere).
+        bool allUsersAbsorbed = true;
+        for (mlir::Operation *u : src->getUsers())
+          if (!absorbed.contains(u)) { allUsersAbsorbed = false; break; }
+        if (allUsersAbsorbed) absorbed.insert(src);
+        std::vector<int64_t> dims(outTy.getShape().begin(),
+                                   outTy.getShape().end());
         argDims.push_back(std::move(dims));
       }
     }
@@ -2654,6 +2771,8 @@ struct StablehloToFabricPass
       mlir::Operation *def = v.getDefiningOp();
       auto capIt = capturedConstIdx.find(def);
       if (capIt != capturedConstIdx.end()) return argDims[capIt->second];
+      auto synIt = syntheticBdIdx.find(def);
+      if (synIt != syntheticBdIdx.end()) return argDims[synIt->second];
       // A prior op's result — look up via plan (we build in order).
       for (const OpPlan &p : plan)
         if (def == p.op) return p.resultDims;
@@ -3093,7 +3212,7 @@ struct StablehloToFabricPass
     //     writes their bytes to <outdir>/constants/in<idx>.bin so
     //     PJRT Execute can pass them alongside the JAX-supplied inputs.
     program->setAttr("num_jax_inputs", b.getI64IntegerAttr(numJaxArgs));
-    if (!capturedConsts.empty()) {
+    if (!capturedConsts.empty() || !syntheticConsts.empty()) {
       llvm::SmallVector<mlir::Attribute> caps;
       for (mlir::Operation *cOp : capturedConsts) {
         auto idx = capturedConstIdx[cOp];
@@ -3101,6 +3220,18 @@ struct StablehloToFabricPass
         mlir::NamedAttrList nas;
         nas.append("idx", b.getI64IntegerAttr(idx));
         nas.append("value", val);
+        caps.push_back(b.getDictionaryAttr(nas));
+      }
+      // Synthetic broadcasts of scalar constants: build the splat tensor
+      // at IR time so the translate binary writes the right-sized
+      // <constants/in<idx>.bin> file.
+      for (const SyntheticConst &sc : syntheticConsts) {
+        auto tt = mlir::RankedTensorType::get(sc.shape, b.getF32Type());
+        auto splat = mlir::DenseElementsAttr::get(
+            tt, llvm::APFloat((float)sc.splatValue));
+        mlir::NamedAttrList nas;
+        nas.append("idx", b.getI64IntegerAttr(sc.idx));
+        nas.append("value", splat);
         caps.push_back(b.getDictionaryAttr(nas));
       }
       program->setAttr("captured_constants", b.getArrayAttr(caps));
@@ -3219,8 +3350,11 @@ struct StablehloToFabricPass
           // index is `numJaxArgs + j`. Emit a fabric.dist under that name.
           mlir::Operation *def = v.getDefiningOp();
           auto capIt = capturedConstIdx.find(def);
-          if (capIt != capturedConstIdx.end()) {
-            unsigned synIdx = capIt->second;
+          auto synIt = syntheticBdIdx.find(def);
+          unsigned synIdx = ~0u;
+          if (capIt != capturedConstIdx.end()) synIdx = capIt->second;
+          else if (synIt != syntheticBdIdx.end()) synIdx = synIt->second;
+          if (synIdx != ~0u) {
             auto it = distByArgIdx.find(synIdx);
             if (it != distByArgIdx.end()) {
               operands.push_back(it->second);
