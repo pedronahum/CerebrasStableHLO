@@ -118,12 +118,15 @@ option `--stablehlo-to-fabric="lowering=..."`.
 | shape | `iota` `broadcast_in_dim` `reshape` `transpose` `slice` `pad` (edge, negative, interior) `concatenate` `reverse` | |
 | reduction | `reduce` over any set of axes, any number of operands | the body is compiled to scalar code (sum / max / min / argmax-style compare+select bodies all work) |
 | contraction | `dot_general` with any batching and contracting dimensions | f32 or i32, accumulated in the result type |
+| indexing | `gather` `scatter` `dynamic_slice` `dynamic_update_slice` | i32 indices. gather / dynamic_slice / dynamic_update_slice clamp the start into the operand; scatter drops an update window that does not fit (as XLA does); any scatter update computation (set, add, max, multi-operand); operand / index batching dims supported |
+| control flow | `while` | state in PE buffers; any condition and body the rest of this table covers, nested loops, outer values read from the body |
 
-Not yet: `gather`, `scatter`, `dynamic_slice`, `dynamic_update_slice`,
-`while`, `sort`, `reduce_window`, `convolution`, the linalg ops
-(`cholesky`, `triangular_solve`), `chlo.*` special functions — each a
-typed error naming the op. A result whose buffers exceed 40 KB of one
-PE's SRAM is a typed error too (no cross-PE splitting yet).
+Not yet: `sort`, `reduce_window`, `convolution`, the linalg ops
+(`cholesky`, `triangular_solve`), `case` / `if`, `chlo.*` special
+functions — each a typed error naming the op. A result whose buffers
+exceed 40 KB, whose buffers plus estimated code exceed the 48 KB PE, or
+that touches a tensor of more than 2^15 - 1 elements is a typed error
+too (no cross-PE splitting yet).
 
 ### tlaloc device suite on the simulator
 
@@ -133,15 +136,22 @@ PE's SRAM is a typed error too (no cross-PE splitting yet).
 `PjrtTanAtanSmokeTest` (tan / atan2 forward and gradient graphs),
 `PjrtSessionI32BufferTest` (i32 inputs above 2²⁴), `PjrtSessionSmokeTest`,
 `PjrtFlipSmokeTest`, `PjrtMetalSmokeTest`, `PjrtCerebrasSmokeTest`,
-`PjrtBoundedTrainingTest` (40 SGD steps over 31 programs), and the f32
-cases of `PjrtRngSmokeTest`, `PjrtVmapTest`, `PjrtConvTransposeSmokeTest`
-and `PjrtSessionConcurrencyTest`. Their f64, `while`, linalg and
-`convolution` cases are the typed errors above. (With the simulator,
+`PjrtBoundedTrainingTest` (40 SGD steps over 31 programs),
+`PjrtEmbeddingSmokeTest` (gather forward, scatter-add gradient),
+`PjrtKvCacheWriteSmokeTest` (scatter into a cache argument, in place),
+`PjrtPagedAttentionSmokeTest`, and the f32 cases of `PjrtRngSmokeTest`,
+`PjrtVmapTest`, `PjrtConvTransposeSmokeTest`,
+`PjrtBlockwisePagedAttentionTest`, `PjrtGatedDeltaOpsTest` and
+`PjrtSessionConcurrencyTest`. The rest of those classes stop at the typed
+errors above: f64, `sort`, linalg, `convolution`, or a KV cache / state
+too large for one PE (e.g. a 400x16x2x8 cache). (With the simulator,
 tlaloc skips its two dispatch-rate tests by name —
 `TestBackend.isWaferSimulator`.)
 
 `test/generic_lowering_simulator_test.py` checks the generic lowering
-against JAX's CPU backend on the simulator, special values included.
+against JAX's CPU backend on the simulator, special values included;
+`test/indexing_simulator_test.py` does the same for gather / scatter /
+dynamic slices (negative and out-of-range indices) and `while` loops.
 
 ## Flax / Flax NNX coverage
 

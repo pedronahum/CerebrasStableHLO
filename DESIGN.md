@@ -144,8 +144,34 @@ the long tail of elementwise math — goes to a second lowering
   hoisted into a captured host input, loaded only on the PEs that read it.
 - **Memory.** Buffers are reused by liveness (elementwise ops update in
   place when an operand dies) and sized per tile (`[if (pe_id == k) N else
-  1]`). A region whose data exceeds the per-PE budget (40 KB of the 48 KB
-  SRAM) is a typed error.
+  1]`). `scatter` and `dynamic_update_slice` take over their operand's
+  array when they are its last reader — a pool buffer, or a host input
+  (the host refills the inputs before every run) that no live value
+  shares — so a KV-cache write does not copy the cache. A region whose
+  data exceeds 40 KB, or whose data plus estimated code (~30 bytes per
+  CSL line, measured on WSE-3) exceeds the 48 KB SRAM, is a typed error.
+- **Loops.** Loop counters and flat indices are i16, the PE's native
+  width (a tensor over 2^15 - 1 elements is a typed error). Two cslc
+  behaviours shape the loops: LLVM fully unrolls small constant-count
+  loop nests (a few hundred CSL lines then no longer fit the PE), and
+  memcpy forwarding turns a copy A -> B followed by B -> A into a
+  `memmove`, which the PE runtime lacks (link error). Every trip count is
+  offset by, and every store index in a loop or-ed with, `sh_z` — an
+  exported zero cslc cannot see through — so loops stay rolled and no
+  copy loop becomes a memcpy.
+- **Indexing.** `gather` and `dynamic_slice` clamp their start indices so
+  the window stays inside the operand (the spec); `scatter` skips an
+  update window that does not fit (XLA's choice — the spec leaves it to
+  the implementation) and runs its update computation as scalar code,
+  so set / add / max / multi-operand scatters share one path; operand and
+  index batching dimensions are supported. Indices are i32.
+- **Control flow.** `stablehlo.while` keeps one buffer per carried value
+  on the PE. Each iteration evaluates the condition region, breaks when it
+  is false, runs the body (which may read outer values and nest loops),
+  and copies the results back into the state; a result held in another
+  carried value's buffer goes through a temporary first. The body may
+  consume its state in place, so a carried cache updated by
+  `dynamic_update_slice` is written directly.
 
 The pass option `lowering=auto|patterns|generic` (default: the
 `CEREBRASSTABLEHLO_LOWERING` env var, else `auto`) selects the lowering.
