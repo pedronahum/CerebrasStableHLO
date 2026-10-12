@@ -97,6 +97,46 @@ float attribute on the `@activation` kernel.
 `max(x, 0)` is claimed first by the `relu` matcher above; only non-zero
 constants reach `scalar_max` / `scalar_min`.
 
+## Generic lowering (per-result CSL regions — DESIGN.md §3.4)
+
+Programs the pattern lowering above rejects fall back (lowering `auto`,
+the default) to the generic lowering: one PE per function result, running
+straight-line CSL for the result's whole computation. Select a lowering
+explicitly with `CEREBRASSTABLEHLO_LOWERING=patterns|generic` or the pass
+option `--stablehlo-to-fabric="lowering=..."`.
+
+| area | supported | notes |
+|---|---|---|
+| element types | `f32`, `i32`, `i1` | i1 lives on the device as 0/1 words; the plugin packs/unpacks host booleans. Anything else (f64, bf16, i64, ui8, fp8, …) is a typed error naming the type. |
+| shapes | any static rank, rank-0 included | zero-element tensors loud-fail |
+| constants | splat and dense, any shape | splats inline as scalars; dense constants become captured host inputs |
+| arithmetic | `add` `subtract` `multiply` `divide` `remainder` `maximum` `minimum` `power` `atan2` `negate` `abs` `sign` | integer ops wrap; integer `divide`/`remainder` by 0 give -1 / the dividend; `INT_MIN / -1` wraps; f32 min/max propagate NaN; f32 `remainder` is exact (fmod) |
+| bitwise | `and` `or` `xor` `not` `shift_left` `shift_right_logical` `shift_right_arithmetic` | i32 and i1; shifts ≥ 32 follow the spec |
+| math | `exponential` `log` `sqrt` `rsqrt` `sine` `cosine` `tan` `tanh` `logistic` `exponential_minus_one` `log_plus_one` `floor` `ceil` `is_finite` | f32; CSL `<math>` plus helpers in the program prelude |
+| logic | `compare` (FLOAT / SIGNED / UNSIGNED, all six directions) `select` `clamp` | `TOTALORDER` compare loud-fails |
+| conversion | `convert` between f32 / i32 / i1, `bitcast_convert` f32 ↔ i32 | f32 → i32 truncates and saturates, NaN → 0 |
+| shape | `iota` `broadcast_in_dim` `reshape` `transpose` `slice` `pad` (edge, negative, interior) `concatenate` `reverse` | |
+| reduction | `reduce` over any set of axes, any number of operands | the body is compiled to scalar code (sum / max / min / argmax-style compare+select bodies all work) |
+| contraction | `dot_general` with any batching and contracting dimensions | f32 or i32, accumulated in the result type |
+
+Not yet: `gather`, `scatter`, `dynamic_slice`, `dynamic_update_slice`,
+`while`, `sort`, `reduce_window`, `convolution`, the linalg ops
+(`cholesky`, `triangular_solve`), `chlo.*` special functions — each a
+typed error naming the op. A result whose buffers exceed 40 KB of one
+PE's SRAM is a typed error too (no cross-PE splitting yet).
+
+### tlaloc device suite on the simulator
+
+`TLALOC_TEST_PJRT_TARGET=cerebras CEREBRASSTABLEHLO_BACKEND=simulator`
+(tlaloc's `runtime-pjrt` jvmTest, one class at a time) passes
+`PjrtShapePlumbingSmokeTest` (compare/select/slice/pad/concatenate),
+`PjrtTanAtanSmokeTest` (tan / atan2 forward and gradient graphs),
+`PjrtSessionI32BufferTest` (i32 inputs above 2²⁴), `PjrtSessionSmokeTest`,
+`PjrtFlipSmokeTest`, `PjrtBoundedTrainingTest` (40 SGD steps over 31
+programs), and the non-f64 cases of `PjrtRngSmokeTest` and
+`PjrtVmapTest`. Their f64 and `while`/linalg cases are the typed errors
+above.
+
 ## Flax / Flax NNX coverage
 
 Mirrors MetalHLO's `Examples/FlaxExample/flax_metalhlo_example.py` for
@@ -117,19 +157,19 @@ the subset we support. Run `python test/flax_probe.py` to refresh.
 
 | op | typical source | status |
 |---|---|---|
-| `stablehlo.reduce` (standalone) | `.sum()`, `.mean()`, `.max()` along axis | loud-fail (only matched inside RMSNorm/LayerNorm/softmax) |
-| `stablehlo.cosine` / `stablehlo.sine` | RoPE | loud-fail |
-| `stablehlo.compare` + `stablehlo.select` | `jnp.where`, causal masking | loud-fail |
-| `stablehlo.gather` / `stablehlo.scatter` | embedding lookup, indexed updates | loud-fail |
-| `stablehlo.slice` / `stablehlo.concatenate` | sequence splitting, attention-head extraction | loud-fail |
-| `stablehlo.iota` | range, mask construction | loud-fail |
+| `stablehlo.reduce` (standalone) | `.sum()`, `.mean()`, `.max()` along axis | pattern lowering: only inside RMSNorm/LayerNorm/softmax; any axes via the generic lowering |
+| `stablehlo.cosine` / `stablehlo.sine` | RoPE | generic lowering |
+| `stablehlo.compare` + `stablehlo.select` | `jnp.where`, causal masking | generic lowering |
+| `stablehlo.gather` / `stablehlo.scatter` | embedding lookup, indexed updates | loud-fail (Flax Embed pattern only) |
+| `stablehlo.slice` / `stablehlo.concatenate` | sequence splitting, attention-head extraction | generic lowering (any rank) |
+| `stablehlo.iota` | range, mask construction | generic lowering |
 | `stablehlo.erf` | exact GELU | loud-fail |
 | multi-output return | `f(x) → (y1, y2)` | importer builds the fabric IR (one `fabric.collect` per return); CerebrasHLO's graph composer only emits one host output today. Loud-fail with workaround. |
 
 ## Dtype / shape limitations
 
-- **f32 only.** No bf16, no f16, no integer compute. JAX emits f32 by
-  default for `jnp.float32` inputs; mixed-precision is not supported.
+- **Pattern lowering: f32 only** (i32 only as Embed indices). The
+  generic lowering adds i32 and i1 compute. No bf16, f16 or f64 yet.
 - **Static shapes only.** Dynamic shape ops (`stablehlo.dynamic_*`)
   loud-fail.
 - **No batching dims** on `dot_general`. Standard 2-D matmul only.

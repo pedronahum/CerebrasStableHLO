@@ -115,6 +115,49 @@ The Xern importer in CerebrasHLO works because Xern MLIR carries semantic struct
 
 These patterns are brittle to JAX-side rewrites (e.g. fp16 promotions that change the cast placement). The matcher should be tolerant — e.g. ignore `stablehlo.convert` nodes when matching the structural shape — but always **loud-fail** (C3) when it sees a *close-but-not-matching* attention shape rather than silently dropping back to per-PE softmax (which would compile but run for hours).
 
+### 3.4 The generic lowering (per-result CSL regions)
+
+The pattern lowering (§3.1–3.2) only accepts programs it can tile out of
+hand-written CerebrasHLO kernels. Everything it rejects — scalars, integer
+and boolean tensors, compare/select, iota, reductions over arbitrary axes,
+the long tail of elementwise math — goes to a second lowering
+(`lib/Dialect/StablehloImport/Transforms/GenericLowering.cpp`):
+
+- **One PE per function result.** The PE recomputes the result's whole
+  dependence cone from the host inputs; there are no routes between them.
+- **Straight-line CSL.** Each StableHLO op becomes a loop nest over flat
+  row-major buffers in the PE's SRAM (rank-0 tensors are one element). The
+  code reaches CerebrasHLO as `fabric.kernel @fused` with two string
+  attributes, `csl_decls` and `csl_body`; the graph composer splices them
+  into pe.csl, resolving `@@PE@@` / `@@IN<k>@@` / `@@OUT@@`. Scalar helpers
+  with the exact StableHLO edge-case semantics (NaN-propagating min/max,
+  tanh, atan2, expm1, log1p, fmod, the saturating f32→i32 convert, integer
+  division by zero, out-of-range shifts) are emitted once from the
+  program's `csl_prelude`.
+- **Device dtypes.** f32 and i32 as 32-bit words; i1 as 0/1 words. The
+  host-visible dtype and shape of every argument and result ride on the
+  program (`jax_inputs` / `jax_outputs` → `jax_meta.json`); the plugin packs
+  and unpacks booleans and reports the real shapes.
+- **Constants.** Splats become scalar locals (CSL `var`s, so cslc never
+  folds constant-only integer arithmetic at comptime — StableHLO integers
+  wrap, cslc's comptime overflow is an error); any other dense constant is
+  hoisted into a captured host input, loaded only on the PEs that read it.
+- **Memory.** Buffers are reused by liveness (elementwise ops update in
+  place when an operand dies) and sized per tile (`[if (pe_id == k) N else
+  1]`). A region whose data exceeds the per-PE budget (40 KB of the 48 KB
+  SRAM) is a typed error.
+
+The pass option `lowering=auto|patterns|generic` (default: the
+`CEREBRASSTABLEHLO_LOWERING` env var, else `auto`) selects the lowering.
+`auto` runs the pattern lowering on a copy first and falls back to the
+generic one; when both reject a program, both diagnostics are reported.
+Unsupported ops and element types stay typed errors (C3).
+
+The generic lowering trades throughput for coverage: a result runs on one
+PE with scalar loops. Splitting a large cone across PEs (routes between
+`@fused` rectangles — the composer already supports them) is the next
+step for programs that outgrow one PE.
+
 ### 3.3 Sharding (deferred per C6)
 
 For v1, any `sdy.mesh` / `#sdy.sharding` attribute in the input is stripped at `bytecode_to_text.py` (the MetalHLO helper already does this). `pjit` programs lower the same as `jit` programs. Multi-device sharding is a follow-up phase, and the semantic mapping to Cerebras's weight-streaming + pure-data-parallelism model is non-trivial (see CerebrasHLO/DESIGN.md §17.2).
