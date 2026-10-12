@@ -41,10 +41,12 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <cfloat>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -722,15 +724,45 @@ bool isElementwise(llvm::StringRef name) {
   return false;
 }
 
-/// A value on the PE: either a scalar expression (a splat — every element
-/// equal) or a flat buffer.
+/// A value on the PE: a scalar expression (a splat — every element equal), a
+/// flat row-major buffer, or a strided view of another value's buffer.
+///
+/// A view (broadcast_in_dim, transpose, slice, or a reshape of a contiguous
+/// view) reads element (i0, i1, ...) at `p[voff + i0*vst[0] + i1*vst[1] +
+/// ...]` and owns no storage: it holds a reference on the buffer it reads, so
+/// nothing reuses or updates that buffer in place while the view is alive.
+/// Views are never written.
 struct PV {
   TT t;
   bool splat = false;
   std::string s; // splat: scalar expression
   std::string p; // buffer: array / pointer name
   int buf = -1;  // pool buffer backing it (-1: input or none)
+  bool view = false;        // a strided view of `p`
+  std::vector<int64_t> vst; // view: per-dimension strides
+  int64_t voff = 0;         // view: element offset into `p`
 };
+
+bool isView(const PV &v) { return !v.splat && v.view; }
+/// Logical strides of a value's elements in its array.
+std::vector<int64_t> stridesOf(const std::vector<int64_t> &shape);
+std::vector<int64_t> viewStrides(const PV &v) {
+  return isView(v) ? v.vst : stridesOf(v.t.shape);
+}
+/// A view laid out exactly like a row-major buffer (possibly at an offset):
+/// flat indexing still works.
+bool isContiguous(const PV &v) {
+  if (!isView(v))
+    return true;
+  auto rm = stridesOf(v.t.shape);
+  for (size_t d = 0; d < rm.size(); ++d)
+    if (v.t.shape[d] != 1 && v.vst[d] != rm[d])
+      return false;
+  return true;
+}
+/// The value is a plain buffer starting at element 0 of `p` (writable when
+/// it owns `p`).
+bool isPlain(const PV &v) { return !v.splat && !isView(v); }
 
 /// A dense (non-splat) constant hoisted into a host input.
 struct Capture {
@@ -830,13 +862,74 @@ private:
     v.p = bufName(v.buf);
     return v;
   }
-  /// Element access at a flat index expression.
-  static std::string at(const PV &v, const std::string &idx) {
+  /// Set when a strided view reaches flat indexing: lowerSeq turns it into
+  /// a loud error rather than letting a wrong index through.
+  bool viewMisuse = false;
+  /// Element access at a flat (row-major) index expression.
+  std::string at(const PV &v, const std::string &idx) {
     if (v.splat)
       return v.s;
+    if (isView(v)) {
+      if (!isContiguous(v)) {
+        viewMisuse = true;
+        return "<strided view>";
+      }
+      if (v.t.n == 1)
+        return v.p + "[" + std::to_string(v.voff) + "]";
+      return v.p + "[" + (v.voff ? idx + " + " + std::to_string(v.voff)
+                                 : idx) + "]";
+    }
     if (v.t.n == 1)
       return v.p + "[0]";
     return v.p + "[" + idx + "]";
+  }
+  /// Element access at a multi-index (one expression per dimension, "0" for
+  /// a fixed zero); works for every kind of value.
+  std::string atv(const PV &v, const std::vector<std::string> &iv) {
+    if (v.splat)
+      return v.s;
+    if (!isView(v))
+      return at(v, linear(iv, stridesOf(v.t.shape)));
+    std::string l = linear(iv, v.vst);
+    if (v.voff)
+      l = l == "0" ? std::to_string(v.voff)
+                   : l + " + " + std::to_string(v.voff);
+    return v.p + "[" + l + "]";
+  }
+  static std::vector<std::string> zerosIdx(const PV &v) {
+    return std::vector<std::string>(v.t.shape.size(), "0");
+  }
+  /// A view of `in` with logical type `t`.
+  PV viewOf(const PV &in, const TT &t, std::vector<int64_t> vst,
+            int64_t voff) {
+    PV v;
+    v.t = t;
+    v.p = in.p;
+    v.buf = in.buf;
+    v.view = true;
+    v.vst = std::move(vst);
+    v.voff = voff;
+    if (v.buf >= 0)
+      ++bufs[v.buf].refs;
+    return v;
+  }
+  /// Copy `src` (any kind) into the plain buffer `dst` (same element count).
+  void copyAll(const PV &dst, const PV &src, const std::string &ind) {
+    if (dst.t.n == 1) {
+      code += ind + dst.p + "[0] = " + atv(src, zerosIdx(src)) + ";\n";
+      return;
+    }
+    if (!isContiguous(src)) {
+      auto rm = stridesOf(src.t.shape);
+      nest(src.t.shape, ind,
+           [&](const std::vector<std::string> &iv, const std::string &in2) {
+             code += in2 + sto(dst.p, linear(iv, rm)) + " = " + atv(src, iv) +
+                     ";\n";
+           });
+      return;
+    }
+    code += ind + forRange(dst.t.n) + " |xe| {\n" + ind + "  " +
+            sto(dst.p, "xe") + " = " + at(src, "xe") + ";\n" + ind + "}\n";
   }
   /// Bind a scalar expression to a fresh local and return it as a splat.
   /// A `var`, not a `const`: cslc folds expressions over comptime-known
@@ -941,7 +1034,8 @@ private:
   bool lowerSeq(llvm::ArrayRef<mlir::Operation *> ops, const std::string &ind,
                 const llvm::DenseSet<mlir::Value> &keep,
                 const llvm::DenseSet<mlir::Value> *owned);
-  bool lowerWhile(mlir::Operation *op, const std::string &ind);
+  bool lowerWhile(mlir::Operation *op, const std::string &ind,
+                  llvm::DenseSet<mlir::Value> &dying);
   void copyInto(const PV &dst, const PV &src, const std::string &ind);
 };
 
@@ -1097,9 +1191,15 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
         return fail("'" + nm.str() + "' operand " + std::to_string(k) +
                     " shape does not match its result");
     }
+    // An operand that is a strided view (a broadcast or transpose read in
+    // place) needs per-dimension indices: a loop nest instead of one flat
+    // loop.
+    bool strided = false;
+    for (unsigned k = 0; k < op->getNumOperands(); ++k)
+      strided |= !isContiguous(operand(k));
     std::vector<std::string> sa;
     for (unsigned k = 0; k < op->getNumOperands(); ++k)
-      sa.push_back(at(operand(k), "xe"));
+      sa.push_back(strided ? std::string() : at(operand(k), "xe"));
     std::string expr, e2;
     if (allSplat) {
       if (!scalarExpr(op, sa, aet, t.et, expr, e2))
@@ -1111,12 +1211,34 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     // the result (each element is read before it is overwritten).
     for (unsigned k = 0; k < op->getNumOperands(); ++k) {
       mlir::Value ov = op->getOperand(k);
-      if (dying.contains(ov) && vals[ov].t.n == t.n) {
+      if (dying.contains(ov) && vals[ov].t.n == t.n && isPlain(vals[ov])) {
         release(vals[ov]);
         dying.erase(ov);
       }
     }
     PV r = newBuf(t);
+    if (strided) {
+      auto ost = stridesOf(t.shape);
+      bool ok = true;
+      nest(t.shape, ind,
+           [&](const std::vector<std::string> &iv, const std::string &in2) {
+             std::vector<std::string> va;
+             for (unsigned k = 0; k < op->getNumOperands(); ++k) {
+               PV a = operand(k);
+               va.push_back(a.t.n == 1 ? atv(a, zerosIdx(a)) : atv(a, iv));
+             }
+             std::string ex;
+             if (!scalarExpr(op, va, aet, t.et, ex, e2)) {
+               ok = false;
+               return;
+             }
+             code += in2 + sto(r.p, linear(iv, ost)) + " = " + ex + ";\n";
+           });
+      if (!ok)
+        return fail(e2);
+      vals[op->getResult(0)] = r;
+      return true;
+    }
     if (!scalarExpr(op, sa, aet, t.et, expr, e2))
       return fail(e2);
     if (t.n == 1) {
@@ -1139,6 +1261,15 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     PV v = operand(0);
     if (v.t.n != t.n)
       return fail("stablehlo.reshape changes the element count");
+    if (!isContiguous(v)) {
+      // A strided view has no row-major layout to reinterpret: copy it.
+      PV r = newBuf(t);
+      copyAll(r, v, ind);
+      vals[op->getResult(0)] = r;
+      return true;
+    }
+    if (isView(v))
+      v.vst = stridesOf(t.shape);
     v.t = t;
     if (v.buf >= 0)
       ++bufs[v.buf].refs;
@@ -1158,28 +1289,24 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
       return true;
     }
     if (in.t.n == 1) {
-      vals[op->getResult(0)] = splatOf(t, in.p + "[0]", ind);
+      vals[op->getResult(0)] = splatOf(t, atv(in, zerosIdx(in)), ind);
       return true;
     }
     std::vector<int64_t> bd;
     if (!readI64s(getAttr(op, "broadcast_dimensions"), bd) ||
         bd.size() != in.t.shape.size())
       return fail("stablehlo.broadcast_in_dim: bad broadcast_dimensions");
-    auto ist = stridesOf(in.t.shape);
-    auto ost = stridesOf(t.shape);
-    PV r = newBuf(t);
-    nest(t.shape, ind,
-         [&](const std::vector<std::string> &iv, const std::string &in2) {
-           std::vector<std::string> terms;
-           std::vector<int64_t> st;
-           for (size_t d = 0; d < bd.size(); ++d) {
-             terms.push_back(in.t.shape[d] == 1 ? "0" : iv[bd[d]]);
-             st.push_back(ist[d]);
-           }
-           code += in2 + sto(r.p, linear(iv, ost)) + " = " +
-                   at(in, linear(terms, st)) + ";\n";
-         });
-    vals[op->getResult(0)] = r;
+    // A view: broadcast dimensions get stride 0, so the operand is read in
+    // place instead of being replicated into a buffer of the result's size.
+    auto ist = viewStrides(in);
+    std::vector<int64_t> vst(t.shape.size(), 0);
+    for (size_t d = 0; d < bd.size(); ++d) {
+      if (bd[d] < 0 || bd[d] >= (int64_t)t.shape.size())
+        return fail("stablehlo.broadcast_in_dim: bad broadcast_dimensions");
+      if (in.t.shape[d] != 1)
+        vst[bd[d]] = ist[d];
+    }
+    vals[op->getResult(0)] = viewOf(in, t, vst, in.voff);
     return true;
   }
 
@@ -1224,18 +1351,15 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
       vals[op->getResult(0)] = v;
       return true;
     }
-    auto ist = stridesOf(in.t.shape);
-    auto ost = stridesOf(t.shape);
-    PV r = newBuf(t);
-    nest(t.shape, ind,
-         [&](const std::vector<std::string> &iv, const std::string &in2) {
-           std::vector<int64_t> st;
-           for (size_t k = 0; k < perm.size(); ++k)
-             st.push_back(ist[perm[k]]);
-           code += in2 + sto(r.p, linear(iv, ost)) + " = " +
-                   at(in, linear(iv, st)) + ";\n";
-         });
-    vals[op->getResult(0)] = r;
+    // A view with permuted strides.
+    auto ist = viewStrides(in);
+    std::vector<int64_t> vst;
+    for (size_t k = 0; k < perm.size(); ++k) {
+      if (perm[k] < 0 || perm[k] >= (int64_t)ist.size())
+        return fail("stablehlo.transpose: bad permutation");
+      vst.push_back(ist[perm[k]]);
+    }
+    vals[op->getResult(0)] = viewOf(in, t, vst, in.voff);
     return true;
   }
 
@@ -1256,27 +1380,27 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
       vals[op->getResult(0)] = v;
       return true;
     }
-    auto ist = stridesOf(in.t.shape);
-    auto ost = stridesOf(t.shape);
+    if (strides.size() != t.shape.size())
+      return fail("stablehlo.slice: bad strides");
+    auto ist = viewStrides(in);
+    std::vector<int64_t> vst;
+    int64_t voff = in.voff;
+    for (size_t d = 0; d < t.shape.size(); ++d) {
+      voff += starts[d] * ist[d];
+      vst.push_back(strides[d] * ist[d]);
+    }
+    PV v = viewOf(in, t, vst, voff);
+    // Read in place while the operand stays alive anyway; when this slice is
+    // its last reader, copy the (smaller) window out so the operand's buffer
+    // is freed now rather than held for the slice's lifetime.
+    mlir::Value src = op->getOperand(0);
+    if (!dying.contains(src) || in.buf < 0) {
+      vals[op->getResult(0)] = v;
+      return true;
+    }
     PV r = newBuf(t);
-    nest(t.shape, ind,
-         [&](const std::vector<std::string> &iv, const std::string &in2) {
-           std::string idx;
-           int64_t base = 0;
-           for (size_t d = 0; d < iv.size(); ++d) {
-             base += starts[d] * ist[d];
-             if (iv[d] == "0")
-               continue;
-             idx += (idx.empty() ? "" : " + ") + iv[d] + "*" +
-                    std::to_string(strides[d] * ist[d]);
-           }
-           if (idx.empty())
-             idx = std::to_string(base);
-           else if (base)
-             idx += " + " + std::to_string(base);
-           code += in2 + sto(r.p, linear(iv, ost)) + " = " + at(in, idx) +
-                   ";\n";
-         });
+    copyAll(r, v, ind);
+    release(v);
     vals[op->getResult(0)] = r;
     return true;
   }
@@ -1303,8 +1427,8 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
              if (d >= 0 && d < (int64_t)iv.size() && iv[d] != "0")
                terms[d] = "(" + std::to_string(t.shape[d] - 1) + " - " +
                           iv[d] + ")";
-           code += in2 + sto(r.p, linear(iv, st)) + " = " +
-                   at(in, linear(terms, st)) + ";\n";
+           code += in2 + sto(r.p, linear(iv, st)) + " = " + atv(in, terms) +
+                   ";\n";
          });
     vals[op->getResult(0)] = r;
     return true;
@@ -1324,7 +1448,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     if (!readI64s(getAttr(op, "interior_padding"), interior))
       interior.assign(t.shape.size(), 0);
     PV r = newBuf(t);
-    std::string padv = at(pv, "0");
+    std::string padv = atv(pv, zerosIdx(pv));
     code += ind + forRange(t.n) + " |xe| {\n" +
             ind + "  " + sto(r.p, "xe") + " = " + padv + ";\n" + ind + "}\n";
     auto ist = stridesOf(in.t.shape);
@@ -1353,8 +1477,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
            std::string full = oidx.empty() ? std::to_string(base)
                                            : oidx + " + " +
                                                  std::to_string(base);
-           std::string asg = sto(r.p, full) + " = " +
-                             at(in, linear(iv, ist)) + ";";
+           std::string asg = sto(r.p, full) + " = " + atv(in, iv) + ";";
            if (cond.empty())
              code += in2 + asg + "\n";
            else
@@ -1385,8 +1508,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
              std::string oi = linear(iv, ost);
              if (o)
                oi += " + " + std::to_string(o * ost[dim]);
-             code += in2 + sto(r.p, oi) + " = " +
-                     at(in, linear(iv, ist)) + ";\n";
+             code += in2 + sto(r.p, oi) + " = " + atv(in, iv) + ";\n";
            });
       off += in.t.shape[dim];
     }
@@ -1470,8 +1592,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
                     rt[rc[k]] = cv[k];
                   }
                   code += in3 + acc + " = " + acc + " + " +
-                          at(l, linear(lt, lst)) + " * " +
-                          at(rr, linear(rt, rst)) + ";\n";
+                          atv(l, lt) + " * " + atv(rr, rt) + ";\n";
                 });
            code += in2 + sto(r.p, linear(iv, ost)) + " = " + acc + ";\n";
          });
@@ -1520,7 +1641,8 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
              std::string acc = fresh("xr");
              accs.push_back(acc);
              code += in2 + "var " + acc + ": " + cslTy(outs[k].t.et) +
-                     " = " + at(operand(nres + k), "0") + ";\n";
+                     " = " + atv(operand(nres + k), zerosIdx(operand(nres + k))) +
+                     ";\n";
            }
            nest(rshape, in2,
                 [&](const std::vector<std::string> &rv,
@@ -1535,7 +1657,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
                     std::string x = fresh("xs");
                     code += in3 + "const " + x + ": " +
                             cslTy(operand(k).t.et) + " = " +
-                            at(operand(k), linear(full, ist)) + ";\n";
+                            atv(operand(k), full) + ";\n";
                     args.push_back(x);
                   }
                   std::vector<std::string> res;
@@ -1563,7 +1685,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
   }
 
   if (nm == "stablehlo.while")
-    return lowerWhile(op, ind);
+    return lowerWhile(op, ind, dying);
   if (nm == "stablehlo.gather")
     return lowerGather(op, ind);
   if (nm == "stablehlo.scatter")
@@ -1629,7 +1751,7 @@ PV PeGen::resultFrom(const PV &src, mlir::Value srcVal, mlir::Operation *op,
       if (kv.first != srcVal && !kv.second.splat && kv.second.p == src.p &&
           !deadVals.contains(kv.first))
         input = false;
-  if (!src.splat && (pooled || input) && dying.contains(srcVal) &&
+  if (isPlain(src) && (pooled || input) && dying.contains(srcVal) &&
       uses == 1) {
     dying.erase(srcVal);
     PV r = src;
@@ -1637,12 +1759,7 @@ PV PeGen::resultFrom(const PV &src, mlir::Value srcVal, mlir::Operation *op,
     return r;
   }
   PV r = newBuf(t);
-  if (t.n == 1)
-    code += ind + r.p + "[0] = " + at(src, "0") + ";\n";
-  else
-    code += ind + forRange(t.n) + " |xe| {\n" +
-            ind + "  " + sto(r.p, "xe") + " = " + at(src, "xe") + ";\n" + ind +
-            "}\n";
+  copyAll(r, src, ind);
   return r;
 }
 
@@ -1734,7 +1851,7 @@ bool PeGen::lowerGather(mlir::Operation *op, const std::string &ind) {
              iterms[ivd] = std::to_string(k);
            std::string s = fresh("xs");
            code += in2 + "var " + s + ": i16 = @as(i16, sh_clampi(" +
-                   at(idx, linear(iterms, ist)) + ", " +
+                   atv(idx, iterms) + ", " +
                    i32Lit(oshape[sim[k]] - sizes[sim[k]]) + "));\n";
            start[sim[k]] = s;
          }
@@ -1755,7 +1872,7 @@ bool PeGen::lowerGather(mlir::Operation *op, const std::string &ind) {
                     s = s == "0" ? wv[k] : "(" + s + " + " + wv[k] + ")";
                 }
                 code += in3 + sto(r.p, linear(rv, ost)) + " = " +
-                        at(in, linear(oterms, opst)) + ";\n";
+                        atv(in, oterms) + ";\n";
               });
        });
   vals[op->getResult(0)] = r;
@@ -1851,7 +1968,7 @@ bool PeGen::lowerScatter(mlir::Operation *op, const std::string &ind,
              iterms[ivd] = std::to_string(k);
            std::string s = fresh("xs");
            code += in2 + "var " + s + ": i32 = " +
-                   at(idx, linear(iterms, ist)) + ";\n";
+                   atv(idx, iterms) + ";\n";
            start[sdod[k]] = "@as(i16, " + s + ")";
            // A window that does not fit inside the operand is skipped
            // whole (XLA's behaviour; the spec leaves it to the
@@ -1895,7 +2012,7 @@ bool PeGen::lowerScatter(mlir::Operation *op, const std::string &ind,
                   PV u = vals.lookup(op->getOperand(nres + 1 + k));
                   std::string x = fresh("xs");
                   code += in4 + "const " + x + ": " + cslTy(u.t.et) + " = " +
-                          at(u, linear(uterms, ust)) + ";\n";
+                          atv(u, uterms) + ";\n";
                   args.push_back(x);
                 }
                 std::vector<std::string> res;
@@ -1956,18 +2073,22 @@ bool PeGen::lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
     if (in.t.shape[d] == win[d])
       continue; // clamps to 0
     std::string v = fresh("xs");
-    code += ind + "var " + v + ": i16 = @as(i16, sh_clampi(" + at(s, "0") +
+    code += ind + "var " + v + ": i16 = @as(i16, sh_clampi(" +
+            atv(s, zerosIdx(s)) +
             ", " + i32Lit(in.t.shape[d] - win[d]) + "));\n";
     start[d] = v;
   }
   auto ost = stridesOf(in.t.shape), wst = stridesOf(win);
-  auto offset = [&](const std::vector<std::string> &iv) {
+  auto offTerms = [&](const std::vector<std::string> &iv) {
     std::vector<std::string> terms = start;
     for (int64_t d = 0; d < rank; ++d)
       if (iv[d] != "0")
         terms[d] = terms[d] == "0" ? iv[d]
                                    : "(" + terms[d] + " + " + iv[d] + ")";
-    return linear(terms, ost);
+    return terms;
+  };
+  auto offset = [&](const std::vector<std::string> &iv) {
+    return linear(offTerms(iv), ost);
   };
   if (!update) {
     if (in.splat) {
@@ -1980,7 +2101,7 @@ bool PeGen::lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
     nest(win, ind,
          [&](const std::vector<std::string> &iv, const std::string &in2) {
            code += in2 + sto(r.p, linear(iv, wst)) + " = " +
-                   at(in, offset(iv)) + ";\n";
+                   atv(in, offTerms(iv)) + ";\n";
          });
     vals[op->getResult(0)] = r;
     return true;
@@ -1989,7 +2110,7 @@ bool PeGen::lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
   nest(win, ind,
        [&](const std::vector<std::string> &iv, const std::string &in2) {
          code += in2 + sto(r.p, offset(iv)) + " = " +
-                 at(upd, linear(iv, wst)) + ";\n";
+                 atv(upd, iv) + ";\n";
        });
   vals[op->getResult(0)] = r;
   return true;
@@ -2038,6 +2159,9 @@ bool PeGen::lowerSeq(llvm::ArrayRef<mlir::Operation *> ops,
     code += ind + "// " + op->getName().getStringRef().str() + "\n";
     if (!lowerOp(op, ind, dying))
       return false;
+    if (viewMisuse)
+      return fail("internal error: a strided view reached flat indexing in "
+                  "'" + op->getName().getStringRef().str() + "'");
     for (mlir::Value o : dying)
       release(vals[o]);
     for (mlir::Value o : wasDying)
@@ -2054,14 +2178,11 @@ bool PeGen::lowerSeq(llvm::ArrayRef<mlir::Operation *> ops,
 }
 
 void PeGen::copyInto(const PV &dst, const PV &src, const std::string &ind) {
-  if (dst.t.n == 1)
-    code += ind + dst.p + "[0] = " + at(src, "0") + ";\n";
-  else
-    code += ind + forRange(dst.t.n) + " |xe| {\n" + ind + "  " +
-            sto(dst.p, "xe") + " = " + at(src, "xe") + ";\n" + ind + "}\n";
+  copyAll(dst, src, ind);
 }
 
-bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind) {
+bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind,
+                       llvm::DenseSet<mlir::Value> &dying) {
   unsigned n = op->getNumOperands();
   if (op->getNumRegions() != 2 || op->getNumResults() != n)
     return fail("stablehlo.while: expects N operands, N results, cond and "
@@ -2073,15 +2194,54 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind) {
   if (cb.getNumArguments() != n || bb.getNumArguments() != n)
     return fail("stablehlo.while: region argument count mismatch");
 
-  // The loop state: one buffer per carried value, filled from the inits.
+  if (!bb.mightHaveTerminator() || !cb.mightHaveTerminator())
+    return fail("stablehlo.while: regions need terminators");
+  mlir::Operation *bterm0 = bb.getTerminator();
+  if (bterm0->getNumOperands() != n)
+    return fail("stablehlo.while: bad region terminators");
+  // A pass-through slot (the body returns its argument k unchanged as
+  // result k: a loop-invariant operand carried along) reads its init value
+  // directly — no state buffer, no copy per iteration. Nothing writes it:
+  // the body argument is a terminator operand, so never released or updated
+  // in place inside the body, and the reference taken here keeps the init's
+  // buffer from being reused while the loop result is alive.
+  std::vector<bool> pass(n, false);
+  for (unsigned k = 0; k < n; ++k)
+    pass[k] = bterm0->getOperand(k) == bb.getArgument(k);
+  // The loop state: one buffer per carried value, filled from the inits. An
+  // init this loop reads last hands over its buffer instead of being copied.
   std::vector<PV> st;
   for (unsigned k = 0; k < n; ++k) {
     TT t;
     if (!typeOf(op->getResult(k), t))
       return false;
-    PV s = newBuf(t);
-    copyInto(s, vals.lookup(op->getOperand(k)), ind);
-    st.push_back(s);
+    mlir::Value init = op->getOperand(k);
+    PV iv = vals.lookup(init);
+    if (pass[k]) {
+      PV s = iv;
+      s.t = t;
+      if (s.buf >= 0)
+        ++bufs[s.buf].refs;
+      st.push_back(s);
+      continue;
+    }
+    unsigned uses = 0;
+    for (mlir::Value o : op->getOperands())
+      uses += o == init;
+    // A splat init (or a shared one) gets its own buffer; otherwise the
+    // last reader takes the init's buffer (resultFrom).
+    if (iv.splat || uses != 1) {
+      PV s = newBuf(t);
+      copyInto(s, iv, ind);
+      st.push_back(s);
+      continue;
+    }
+    bool took = dying.contains(init);
+    st.push_back(resultFrom(iv, init, op, t, ind, dying));
+    // Taken over: the init is dead from here on, so it no longer blocks
+    // in-place updates of a host-input array that now backs the state.
+    if (took && !dying.contains(init))
+      deadVals.insert(init);
   }
   // Region ops and terminator; the values each region owns.
   auto split = [&](mlir::Block &b, std::vector<mlir::Operation *> &ops,
@@ -2129,6 +2289,11 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind) {
     code += in2 + "if (" + at(c, "0") + " == 0) { break; }\n";
     if (cown.contains(cterm->getOperand(0)))
       release(c);
+    // The condition's arguments alias the state; the next read of them is
+    // the next iteration's condition, after the body has produced the new
+    // state. They do not hold the state against in-place updates.
+    for (unsigned k = 0; k < n; ++k)
+      deadVals.insert(cb.getArgument(k));
   }
   // Body, then the new state. A result that lives in another carried
   // value's buffer (the body returns its arguments permuted, a reshape of
@@ -2144,16 +2309,22 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind) {
       return false;
     code += in2 + "// loop state <- body results\n";
     for (unsigned k = 0; k < n; ++k)
-      ++bufs[st[k].buf].refs;
+      if (!pass[k] && st[k].buf >= 0)
+        ++bufs[st[k].buf].refs;
     std::vector<PV> res, temps;
     for (unsigned k = 0; k < n; ++k)
       res.push_back(vals.lookup(bterm->getOperand(k)));
+    // Already in place: the result is the state buffer itself.
+    auto inPlace = [&](unsigned k) {
+      return isPlain(res[k]) && res[k].p == st[k].p;
+    };
     for (unsigned k = 0; k < n; ++k) {
-      if (res[k].splat || res[k].p == st[k].p)
+      if (pass[k] || res[k].splat || inPlace(k))
         continue;
       bool clash = false;
       for (unsigned j = 0; j < n; ++j)
-        clash |= j != k && res[k].p == st[j].p;
+        clash |= !pass[j] && res[k].p == st[j].p &&
+                 (j != k || isView(res[k]));
       if (!clash)
         continue;
       PV tmp = newBuf(res[k].t);
@@ -2162,17 +2333,23 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind) {
       res[k] = tmp;
     }
     for (unsigned k = 0; k < n; ++k)
-      if (res[k].splat || res[k].p != st[k].p)
+      if (!pass[k] && !inPlace(k))
         copyInto(st[k], res[k], in2);
     for (const PV &t : temps)
       release(t);
+    // Body values the new state was copied from. A pass-through argument is
+    // the init's reference held by the loop result: kept.
     llvm::DenseSet<mlir::Value> released;
+    for (unsigned k = 0; k < n; ++k)
+      if (pass[k])
+        released.insert(bb.getArgument(k));
     for (mlir::Value v : bterm->getOperands())
       if (bown.contains(v) && released.insert(v).second)
         release(vals[v]);
     // After the loop each state buffer belongs to the while's result alone.
     for (unsigned k = 0; k < n; ++k)
-      bufs[st[k].buf].refs = 1;
+      if (!pass[k] && st[k].buf >= 0)
+        bufs[st[k].buf].refs = 1;
   }
   code += ind + "}\n";
   for (unsigned k = 0; k < n; ++k)
@@ -2235,19 +2412,45 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
     }
     outT = t;
   }
-  code += ind + "const xo: [*]" + cslTy(outT.et) + " = @ptrcast([*]" +
-          cslTy(outT.et) + ", &@@OUT@@);\n";
-  if (outT.n == 1)
-    code += ind + "xo[0] = " + at(rv, "0") + ";\n";
-  else
-    code += ind + forRange(outT.n) + " |xe| {\n" + ind + "  " +
-            sto("xo", "xe") + " = " + at(rv, "xe") + ";\n" +
-            ind + "}\n";
+  std::string xoDecl = ind + "const xo: [*]" + cslTy(outT.et) +
+                       " = @ptrcast([*]" + cslTy(outT.et) + ", &@@OUT@@);\n";
+  // The result's own buffer can live in the stage output: when it is a pool
+  // buffer no larger than the output, every use of it (by this value and by
+  // the values that held it earlier) addresses the output array instead and
+  // the final copy disappears. Buffer names only ever appear indexed
+  // (`name[`), so the rename is a plain textual one.
+  int outBuf = -1;
+  if (isPlain(rv) && rv.buf >= 0 && bufs[rv.buf].cap <= outT.n &&
+      bufs[rv.buf].isF == (outT.et == ET::F32))
+    outBuf = rv.buf;
+  if (outBuf >= 0) {
+    std::string from = bufName(outBuf) + "[", out;
+    llvm::StringRef rest(code);
+    while (true) {
+      size_t a = rest.find(from);
+      if (a == llvm::StringRef::npos) {
+        out += rest.str();
+        break;
+      }
+      out += rest.substr(0, a).str() + "xo[";
+      rest = rest.substr(a + from.size());
+    }
+    code = out;
+    hdr += xoDecl;
+  } else {
+    code += xoDecl;
+    PV xo;
+    xo.t = outT;
+    xo.p = "xo";
+    copyAll(xo, rv, ind);
+  }
 
   code = hdr + code;
 
   // Module-scope buffers: full size on this PE, one element elsewhere.
   for (size_t k = 0; k < bufs.size(); ++k) {
+    if ((int)k == outBuf)
+      continue;
     decls += "var " + bufName(k) + " = @zeros([if (pe_id == @@PE@@) " +
              std::to_string(bufs[k].cap) + " else 1]" +
              (bufs[k].isF ? "f32" : "i32") + ");\n";
@@ -2303,6 +2506,17 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
     if (!pes.back().run(body, ret.getOperand(i), e)) {
       err = e;
       return mlir::failure();
+    }
+    // CEREBRASSTABLEHLO_GENERIC_DUMP=<file>: append every PE's region and
+    // its size estimate (written before the budget checks, so a region that
+    // does not fit can still be inspected).
+    if (const char *dump = std::getenv("CEREBRASSTABLEHLO_GENERIC_DUMP")) {
+      std::error_code ec;
+      llvm::raw_fd_ostream os(dump, ec, llvm::sys::fs::OF_Append);
+      if (!ec)
+        os << "// ===== result " << i << ": " << pes.back().dataBytes
+           << " data bytes, " << pes.back().codeLines() << " code lines\n"
+           << pes.back().decls << pes.back().code;
     }
     if (pes.back().dataBytes > kPeDataBudgetBytes) {
       err = "result " + std::to_string(i) + " needs about " +

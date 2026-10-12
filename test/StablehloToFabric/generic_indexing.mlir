@@ -3,8 +3,9 @@
 // Generic lowering (DESIGN.md §3.4) of the indexing ops and loops: gather
 // clamps its start index, scatter skips an out-of-range window and runs its
 // update computation as scalar code, dynamic_update_slice clamps, and a
-// while loop keeps its state in buffers on the PE (the body updates the
-// carried array in place: no copy back).
+// while loop keeps its state on the PE (the loop is the last reader of %t,
+// so its host array becomes the carried state, and the body updates it in
+// place: no copy in, no copy back).
 
 // CHECK-LABEL: fabric.program
 // CHECK:      fabric.kernel @fused
@@ -12,7 +13,7 @@
 // CHECK:      fabric.kernel @fused
 // CHECK-SAME:   csl_body = "{{.*}}// stablehlo.scatter{{.*}}if (xs{{[0-9]+}} >= 0 and xs{{[0-9]+}} <= @as(i32, 5)) {{.*}}(xs{{[0-9]+}} + xs{{[0-9]+}})
 // CHECK:      fabric.kernel @fused
-// CHECK-SAME:   csl_body = "{{.*}}while (true) {{.*}}== 0) { break; }{{.*}}// stablehlo.dynamic_update_slice{{.*}}sh_clampi({{.*}}gb@@PE@@_1[(xs{{[0-9]+}}*4 + xi{{[0-9]+}}) | sh_z]{{.*}}// loop state <- body results\0A }
+// CHECK-SAME:   csl_body = "{{.*}}while (true) {{.*}}== 0) { break; }{{.*}}// stablehlo.dynamic_update_slice{{.*}}sh_clampi({{.*}}xa0[(xs{{[0-9]+}}*4 + xi{{[0-9]+}}) | sh_z]{{.*}}// loop state <- body results\0A }
 module {
   func.func @main(%t: tensor<6x4xf32>, %i: tensor<3xi32>, %u: tensor<3x4xf32>) -> (tensor<3x4xf32>, tensor<6x4xf32>, tensor<6x4xf32>) {
     %g = "stablehlo.gather"(%t, %i) <{dimension_numbers = {offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1}, slice_sizes = array<i64: 1, 4>}> : (tensor<6x4xf32>, tensor<3xi32>) -> tensor<3x4xf32>
