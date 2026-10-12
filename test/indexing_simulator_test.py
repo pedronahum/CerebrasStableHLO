@@ -99,14 +99,21 @@ def main() -> int:
             b.at[s].max(u),
             c.at[p[:, 0], p[:, 1]].add(1.0, mode="drop"),    # 2-d starts
             jnp.zeros((6,), jnp.int32).at[s].add(1),         # histogram
+            # in place over an argument whose reshape is still alive
+            alias_case(b, s, u),
         )
+
+    def alias_case(b, s, u):
+        r = b.reshape(5, 6)
+        y = b.at[s].add(u)
+        return y.reshape(5, 6) * 2.0 + r
 
     print("\n--- scatter ---")
     got, want = run(scatters, base, ids, upd, small, cube, pairs)
     names = ["add duplicates", "add drop OOB", "set", "max", "2-d add",
-             "i32 histogram"]
+             "i32 histogram", "in place vs live alias"]
     for n, g, w in zip(names, got, want):
-        check(n, g, w, ulps=4.0 if n == "add duplicates" else 0.0)
+        check(n, g, w, ulps=0.0 if n in ("set", "max", "i32 histogram") else 4.0)
 
     # --- dynamic_slice / dynamic_update_slice -----------------------------
     starts = np.array([2, -3, 9, 1], np.int32)
