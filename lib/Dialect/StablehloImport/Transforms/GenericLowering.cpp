@@ -196,18 +196,26 @@ std::string enumWord(const std::string &text,
 // integer edge cases.
 const char *kPrelude = R"CSL(// ---- StableHLO scalar helpers (CerebrasStableHLO generic lowering) ----
 fn sh_nan() f32 { return @bitcast(f32, @as(u32, 0x7fc00000)); }
-fn sh_sbit(x: f32) bool { return (@bitcast(u32, x) >> 31) != 0; }
+fn sh_sbit(x: f32) bool { return @bitcast(i32, x) < 0; }
+// NaN / finiteness by bit pattern: on the PE `x != x` is false for a NaN
+// (float `!=` is not the IEEE unordered-or-unequal), so it cannot be used.
+fn sh_isnan(x: f32) bool { return (@bitcast(u32, x) & 0x7fffffff) > 0x7f800000; }
+fn sh_isfin(x: f32) bool { return (@bitcast(u32, x) & 0x7f800000) != 0x7f800000; }
+fn sh_absf(x: f32) f32 { return @bitcast(f32, @bitcast(u32, x) & 0x7fffffff); }
+fn sh_isinf(x: f32) bool { return (@bitcast(u32, x) & 0x7fffffff) == 0x7f800000; }
+// IEEE `!=` (true when either side is NaN).
+fn sh_nef(a: f32, b: f32) bool { return !(a == b); }
 fn sh_maxf(a: f32, b: f32) f32 {
-  if (a != a) { return a; }
-  if (b != b) { return b; }
+  if (sh_isnan(a)) { return a; }
+  if (sh_isnan(b)) { return b; }
   if (a > b) { return a; }
   if (b > a) { return b; }
   if (sh_sbit(a)) { return b; }
   return a;
 }
 fn sh_minf(a: f32, b: f32) f32 {
-  if (a != a) { return a; }
-  if (b != b) { return b; }
+  if (sh_isnan(a)) { return a; }
+  if (sh_isnan(b)) { return b; }
   if (a < b) { return a; }
   if (b < a) { return b; }
   if (sh_sbit(a)) { return a; }
@@ -219,7 +227,7 @@ fn sh_signf(x: f32) f32 {
   return x;
 }
 fn sh_tanhf(x: f32) f32 {
-  const ax = math.abs_f32(x);
+  const ax = sh_absf(x);
   if (ax < 0.625) {
     const z = x * x;
     return x + x * z * ((((-5.70498872745e-3 * z + 2.06390887954e-2) * z
@@ -235,7 +243,7 @@ fn sh_tanhf(x: f32) f32 {
   return r;
 }
 fn sh_atanf(xx: f32) f32 {
-  var x = math.abs_f32(xx);
+  var x = sh_absf(xx);
   var y: f32 = 0.0;
   if (x > 2.414213562373095) {
     y = 1.5707963267948966;
@@ -250,70 +258,73 @@ fn sh_atanf(xx: f32) f32 {
   if (xx < 0.0) { return -y; }
   return y;
 }
+// atan2 from the first-quadrant angle of |y|/|x|, then the quadrant and
+// the signed-zero / infinity cases of the spec.
 fn sh_atan2f(y: f32, x: f32) f32 {
-  const pi: f32 = 3.14159265358979;
-  if (x != x or y != y) { return sh_nan(); }
-  const xinf = x - x != 0.0;
-  const yinf = y - y != 0.0;
-  if (yinf) {
-    var r: f32 = 1.5707963267948966;
-    if (xinf) {
-      if (x > 0.0) { r = 0.7853981633974483; } else { r = 2.356194490192345; }
+  if (sh_isnan(x) or sh_isnan(y)) { return sh_nan(); }
+  const yneg = @bitcast(i32, y) < 0;
+  const xneg = @bitcast(i32, x) < 0;
+  var r: f32 = 0.0;
+  if (sh_isinf(y)) {
+    if (sh_isinf(x)) {
+      if (xneg) { r = 2.356194490192345; } else { r = 0.7853981633974483; }
+    } else {
+      r = 1.5707963267948966;
     }
-    if (y < 0.0) { return -r; }
-    return r;
+  } else if (sh_isinf(x)) {
+    if (xneg) { r = 3.14159265358979; }
+  } else if (y == 0.0) {
+    if (xneg) { r = 3.14159265358979; }
+  } else if (x == 0.0) {
+    r = 1.5707963267948966;
+  } else {
+    r = sh_atanf(sh_absf(y) / sh_absf(x));
+    if (xneg) { r = 3.14159265358979 - r; }
   }
-  if (xinf) {
-    var r: f32 = 0.0;
-    if (x < 0.0) { r = pi; }
-    if (sh_sbit(y)) { return -r; }
-    return r;
-  }
-  if (x == 0.0) {
-    if (y == 0.0) {
-      var r: f32 = 0.0;
-      if (sh_sbit(x)) { r = pi; }
-      if (sh_sbit(y)) { return -r; }
-      return r;
-    }
-    if (y > 0.0) { return 1.5707963267948966; }
-    return -1.5707963267948966;
-  }
-  const a = sh_atanf(y / x);
-  if (x > 0.0) { return a; }
-  if (sh_sbit(y)) { return a - pi; }
-  return a + pi;
+  if (yneg) { return -r; }
+  return r;
+}
+// log for x near 1 through 2*atanh((x-1)/(x+1)) (x-1 is exact there): the
+// PE's log is accurate only in absolute terms close to 1.
+fn sh_logser(s: f32) f32 {
+  const z = s * s;
+  return 2.0 * s * (1.0 + z * (0.3333333333 + z * (0.2 + z * (0.1428571429
+      + z * (0.1111111111 + z * (0.0909090909 + z * (0.0769230769
+      + z * 0.0666666667)))))));
+}
+fn sh_logf(x: f32) f32 {
+  if (x > 0.5 and x < 2.0) { return sh_logser((x - 1.0) / (x + 1.0)); }
+  return math.log_f32(x);
 }
 fn sh_expm1f(x: f32) f32 {
   const u = math.exp_f32(x);
   if (u == 1.0) { return x; }
   const um1 = u - 1.0;
   if (um1 == -1.0) { return -1.0; }
-  if (u - u != 0.0) { return u; }
-  return um1 * x / math.log_f32(u);
+  if (!sh_isfin(u)) { return u; }
+  return um1 * x / sh_logf(u);
 }
 fn sh_log1pf(x: f32) f32 {
-  const u = 1.0 + x;
-  if (u == 1.0) { return x; }
-  if (u - u != 0.0) { return math.log_f32(u); }
-  return math.log_f32(u) * x / (u - 1.0);
+  if (x > -0.5 and x < 1.0) { return sh_logser(x / (2.0 + x)); }
+  return math.log_f32(1.0 + x);
 }
 fn sh_logisticf(x: f32) f32 { return 1.0 / (1.0 + math.exp_f32(-x)); }
 fn sh_powf(a: f32, b: f32) f32 {
   if (b == 0.0) { return 1.0; }
+  if (sh_isnan(a) or sh_isnan(b)) { return sh_nan(); }
   if (a < 0.0) {
-    if (math.floor_f32(b) != b) { return sh_nan(); }
+    if (sh_nef(math.floor_f32(b), b)) { return sh_nan(); }
     const r = math.pow_f32(-a, b);
-    if (math.floor_f32(b * 0.5) * 2.0 != b) { return -r; }
+    if (sh_nef(math.floor_f32(b * 0.5) * 2.0, b)) { return -r; }
     return r;
   }
   return math.pow_f32(a, b);
 }
 fn sh_fmodf(x: f32, y: f32) f32 {
-  if (x != x or y != y or y == 0.0 or x - x != 0.0) { return sh_nan(); }
-  if (y - y != 0.0) { return x; }
-  var ax = math.abs_f32(x);
-  const ay = math.abs_f32(y);
+  if (sh_isnan(x) or sh_isnan(y) or y == 0.0 or sh_isinf(x)) { return sh_nan(); }
+  if (sh_isinf(y)) { return x; }
+  var ax = sh_absf(x);
+  const ay = sh_absf(y);
   while (ax >= ay) {
     var d = ay;
     while (d * 2.0 <= ax) { d = d * 2.0; }
@@ -323,24 +334,35 @@ fn sh_fmodf(x: f32, y: f32) f32 {
   return ax;
 }
 fn sh_f2i(x: f32) i32 {
-  if (x != x) { return 0; }
+  if (sh_isnan(x)) { return 0; }
   if (x >= 2147483648.0) { return 2147483647; }
   if (x <= -2147483648.0) { return -2147483647 - 1; }
   return @as(i32, x);
 }
+// Signed i32 `/`, `%` and `>>` on the PE do not follow two's-complement
+// truncating semantics for negative operands (7 % -2 gives -1, -7 >> 2
+// gives -1), so the helpers work on unsigned magnitudes and logical shifts.
+fn sh_umag(a: i32) u32 {
+  if (a < 0) { return @bitcast(u32, 0 - a); }
+  return @bitcast(u32, a);
+}
 fn sh_divi(a: i32, b: i32) i32 {
   if (b == 0) { return -1; }
   if (b == -1) { return 0 - a; }
-  return a / b;
+  const q = @bitcast(i32, sh_umag(a) / sh_umag(b));
+  if ((a < 0) != (b < 0)) { return 0 - q; }
+  return q;
 }
 fn sh_remi(a: i32, b: i32) i32 {
   if (b == 0) { return a; }
   if (b == -1) { return 0; }
-  return a % b;
+  const r = @bitcast(i32, sh_umag(a) % sh_umag(b));
+  if (a < 0) { return 0 - r; }
+  return r;
 }
 fn sh_shli(a: i32, b: i32) i32 {
   if (b < 0 or b >= 32) { return 0; }
-  return a << @as(u32, b);
+  return @bitcast(i32, @bitcast(u32, a) << @as(u32, b));
 }
 fn sh_shrli(a: i32, b: i32) i32 {
   if (b < 0 or b >= 32) { return 0; }
@@ -351,7 +373,8 @@ fn sh_shrai(a: i32, b: i32) i32 {
     if (a < 0) { return -1; }
     return 0;
   }
-  return a >> @as(u32, b);
+  if (a < 0) { return ~@bitcast(i32, @bitcast(u32, ~a) >> @as(u32, b)); }
+  return @bitcast(i32, @bitcast(u32, a) >> @as(u32, b));
 }
 fn sh_absi(a: i32) i32 {
   if (a < 0) { return 0 - a; }
@@ -505,7 +528,7 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
     }
     if (n == "abs") {
       if (f)
-        return call("math.abs_f32");
+        return call("sh_absf");
       if (i)
         return call("sh_absi");
       return unsupported("on i1 is not supported");
@@ -522,7 +545,7 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
     if (n == "exponential")
       return call("math.exp_f32");
     if (n == "log")
-      return call("math.log_f32");
+      return call("sh_logf");
     if (n == "sqrt")
       return call("math.sqrt_f32");
     if (n == "rsqrt") {
@@ -549,8 +572,7 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
       return call("math.floor_f32");
     if (n == "ceil")
       return call("math.ceil_f32");
-    // is_finite: x - x is 0 exactly for finite x, NaN otherwise.
-    out = "sh_b(" + x + " - " + x + " == " + f32Lit(0.0f) + ")";
+    out = "sh_b(sh_isfin(" + x + "))";
     return true;
   }
 
@@ -578,7 +600,10 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
       x = "@bitcast(u32, " + x + ")";
       y = "@bitcast(u32, " + y + ")";
     }
-    out = "sh_b(" + x + " " + sym + " " + y + ")";
+    if (f && dir == "NE")
+      out = "sh_b(sh_nef(" + x + ", " + y + "))";
+    else
+      out = "sh_b(" + x + " " + sym + " " + y + ")";
     return true;
   }
 
@@ -614,7 +639,7 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
     if (t == ET::F32 && ret == ET::I32)
       out = "sh_f2i(" + x + ")";
     else if (t == ET::F32 && ret == ET::I1)
-      out = "sh_b(" + x + " != " + f32Lit(0.0f) + ")";
+      out = "sh_b(sh_nef(" + x + ", " + f32Lit(0.0f) + "))";
     else if (ret == ET::F32)
       out = "@as(f32, " + x + ")";
     else if (t == ET::I32 && ret == ET::I1)
