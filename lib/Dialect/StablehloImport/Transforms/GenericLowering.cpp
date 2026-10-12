@@ -1036,6 +1036,7 @@ private:
                 const llvm::DenseSet<mlir::Value> *owned);
   bool lowerWhile(mlir::Operation *op, const std::string &ind,
                   llvm::DenseSet<mlir::Value> &dying);
+  bool lowerBranches(mlir::Operation *op, const std::string &ind);
   void copyInto(const PV &dst, const PV &src, const std::string &ind);
 };
 
@@ -1686,6 +1687,8 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
 
   if (nm == "stablehlo.while")
     return lowerWhile(op, ind, dying);
+  if (nm == "stablehlo.if" || nm == "stablehlo.case")
+    return lowerBranches(op, ind);
   if (nm == "stablehlo.gather")
     return lowerGather(op, ind);
   if (nm == "stablehlo.scatter")
@@ -2354,6 +2357,90 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind,
   code += ind + "}\n";
   for (unsigned k = 0; k < n; ++k)
     vals[op->getResult(k)] = st[k];
+  return true;
+}
+
+/// stablehlo.if / stablehlo.case: a CSL if / else-if chain on the PE. Each
+/// result gets one buffer, allocated before the branches so no branch's
+/// scratch lands in it; each branch computes its values (its scratch is
+/// released at the end of the branch, so the branches share it — only one
+/// runs) and copies them into the result buffers. A case index outside
+/// [0, N) runs the last branch, as the spec says.
+bool PeGen::lowerBranches(mlir::Operation *op, const std::string &ind) {
+  bool isIf = op->getName().getStringRef() == "stablehlo.if";
+  const char *name = isIf ? "stablehlo.if" : "stablehlo.case";
+  unsigned nb = op->getNumRegions();
+  if (op->getNumOperands() != 1 || nb == 0 || (isIf && nb != 2))
+    return fail(std::string(name) +
+                ": expects one predicate / index operand and its branches");
+  PV sel = vals.lookup(op->getOperand(0));
+  if (sel.t.n != 1 || sel.t.et != (isIf ? ET::I1 : ET::I32))
+    return fail(std::string(name) + (isIf ? ": predicate must be a scalar i1"
+                                          : ": index must be a scalar i32"));
+  std::vector<PV> res;
+  for (mlir::Value r : op->getResults()) {
+    TT t;
+    if (!typeOf(r, t))
+      return false;
+    res.push_back(newBuf(t));
+  }
+  std::string sv = fresh("xs");
+  code += ind + "var " + sv + ": i32 = " + atv(sel, zerosIdx(sel)) + ";\n";
+  std::string in2 = ind + "  ";
+  for (unsigned b = 0; b < nb; ++b) {
+    mlir::Region &reg = op->getRegion(b);
+    if (!reg.hasOneBlock() || reg.front().getNumArguments() != 0)
+      return fail(std::string(name) +
+                  ": branches must be one block without arguments");
+    mlir::Block &blk = reg.front();
+    // Branch order: `if` runs region 0 when the predicate is true.
+    std::string head;
+    if (isIf)
+      head = b == 0 ? "if (" + sv + " != 0) {\n" : "} else {\n";
+    else if (nb == 1)
+      head = "{\n";
+    else if (b == 0)
+      head = "if (" + sv + " == 0) {\n";
+    else if (b + 1 < nb)
+      head = "} else if (" + sv + " == " + std::to_string(b) + ") {\n";
+    else
+      head = "} else {\n";
+    code += ind + head;
+    std::vector<mlir::Operation *> ops;
+    llvm::DenseSet<mlir::Value> owned;
+    mlir::Operation *term = blk.mightHaveTerminator() ? blk.getTerminator()
+                                                      : nullptr;
+    if (!term || term->getNumOperands() != op->getNumResults())
+      return fail(std::string(name) + ": branch must return one value per "
+                                      "result");
+    for (mlir::Operation &o : blk) {
+      if (&o == term)
+        continue;
+      ops.push_back(&o);
+      for (mlir::Value r : o.getResults())
+        owned.insert(r);
+    }
+    llvm::DenseSet<mlir::Value> keep;
+    for (mlir::Value v : term->getOperands())
+      keep.insert(v);
+    if (!lowerSeq(ops, in2, keep, &owned))
+      return false;
+    for (unsigned k = 0; k < res.size(); ++k) {
+      PV v = vals.lookup(term->getOperand(k));
+      if (v.t.n != res[k].t.n || v.t.et != res[k].t.et)
+        return fail(std::string(name) + ": branch result type mismatch");
+      copyInto(res[k], v, in2);
+    }
+    llvm::DenseSet<mlir::Value> released;
+    for (mlir::Value v : term->getOperands())
+      if (owned.contains(v) && released.insert(v).second) {
+        release(vals[v]);
+        deadVals.insert(v);
+      }
+  }
+  code += ind + "}\n";
+  for (unsigned k = 0; k < res.size(); ++k)
+    vals[op->getResult(k)] = res[k];
   return true;
 }
 
