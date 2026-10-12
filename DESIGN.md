@@ -138,6 +138,23 @@ the long tail of elementwise math — goes to a second lowering
   host-visible dtype and shape of every argument and result ride on the
   program (`jax_inputs` / `jax_outputs` → `jax_meta.json`); the plugin packs
   and unpacks booleans and reports the real shapes.
+- **f64 on the wafer is computed in f32.** The PE has no double-precision
+  arithmetic, so an f64 tensor lives on the device as f32 words — the same
+  platform rule MetalHLO applies on Metal. The plugin advertises f64
+  buffers (`jax_meta.json` dtype `f64`), narrows each f64 argument to the
+  nearest f32 before the run and widens each f64 result afterwards; `convert`
+  between f32 and f64 is the identity on the device. Results therefore
+  carry f32 precision (relative error around 1e-7 per operation, more
+  through a factorization), and a value outside the f32 range overflows to
+  ±inf or underflows to zero as it is narrowed. An f64 *constant* is
+  checked at import time instead: one that would become infinite or zero
+  in f32 (say `1e300` or `1e-300`) is a typed error rather than a changed
+  program, as is a `bitcast_convert` from or to f64 (its bits are not on
+  the device). `CEREBRASSTABLEHLO_F64=error` turns the rule off, making f64
+  a typed error like any other unsupported element type. tlaloc's device
+  suite knows the rule as `TestBackend.f64IsDouble = false` on Cerebras
+  (as on Metal): checks that need double precision skip by name and the
+  f64 tolerances relax to f32 level.
 - **Constants.** Splats become scalar locals (CSL `var`s, so cslc never
   folds constant-only integer arithmetic at comptime — StableHLO integers
   wrap, cslc's comptime overflow is an error); any other dense constant is
@@ -181,6 +198,31 @@ the long tail of elementwise math — goes to a second lowering
   operand's last reader still copies its (smaller) window out, so the
   operand's buffer is freed at once. A strided view reaching a flat index
   is an internal typed error, not a silent wrong index.
+- **Linear algebra** runs as scalar loops on the PE, one matrix of the
+  batch at a time, with triangular inner loops (`@range` over a runtime
+  bound):
+  - `cholesky` is the unblocked column-by-column factorization. It reads
+    only the triangle `lower` names (the other may hold anything, NaN
+    included); the result's other triangle is zero. A pivot that is not
+    positive, or NaN, makes that whole matrix NaN — what XLA returns (the
+    spec leaves non-positive-definite input implementation-defined).
+  - `triangular_solve` substitutes one right-hand side at a time:
+    `left_side` solves op(a)·x = b column by column, otherwise
+    x·op(a) = b row by row (op(a)ᵀ·xᵀ = bᵀ); `ADJOINT` is `TRANSPOSE` for
+    real types. Only the named triangle is read, and with `unit_diagonal`
+    not the diagonal. The solution is written into b's array when the
+    solve is b's last reader. A zero on a read diagonal divides by zero
+    (±inf / NaN), as LAPACK's `trsm` does.
+  - `sort` is an insertion sort along `dimension`, every operand permuted
+    together, the comparator compiled to scalar code on (candidate,
+    predecessor) pairs. An element moves only when the comparator says
+    so, so the sort is stable whatever `is_stable` asks. `compare` with
+    `TOTALORDER` (JAX's float sort comparator) compares integer keys
+    ordered like IEEE totalOrder.
+  - LU, QR and eigh have no op of their own: tlaloc and JAX emit them as
+    `while` loops over the ops above (pivot search by reduce, row swaps by
+    dynamic slices, rank-1 updates, Jacobi rotations, a final `sort` of
+    the eigenvalues), and they run through the same machinery.
 - **Control flow** runs on the PE, in the same straight-line CSL:
   - `stablehlo.while` keeps one array per carried value. Each iteration
     evaluates the condition region, breaks when it is false, runs the body

@@ -107,22 +107,23 @@ option `--stablehlo-to-fabric="lowering=..."`.
 
 | area | supported | notes |
 |---|---|---|
-| element types | `f32`, `i32`, `i1` | i1 lives on the device as 0/1 words; the plugin packs/unpacks host booleans. Anything else (f64, bf16, i64, ui8, fp8, …) is a typed error naming the type. |
+| element types | `f32`, `f64` (computed in f32), `i32`, `i1` | i1 lives on the device as 0/1 words; the plugin packs/unpacks host booleans. f64 is held and computed as f32 on the wafer (DESIGN.md §3.4): arguments narrowed to the nearest f32, results widened; an f64 constant f32 cannot hold (it would become ±inf or 0) and `bitcast_convert` of f64 are typed errors; `CEREBRASSTABLEHLO_F64=error` makes any f64 a typed error. Anything else (bf16, i64, ui8, fp8, …) is a typed error naming the type. |
 | shapes | any static rank, rank-0 included | zero-element tensors loud-fail |
 | constants | splat and dense, any shape | splats inline as scalars; dense constants become captured host inputs |
 | arithmetic | `add` `subtract` `multiply` `divide` `remainder` `maximum` `minimum` `power` `atan2` `negate` `abs` `sign` | integer ops wrap; integer `divide`/`remainder` by 0 give -1 / the dividend; `INT_MIN / -1` wraps; f32 min/max propagate NaN; f32 `remainder` is exact (fmod) |
 | bitwise | `and` `or` `xor` `not` `shift_left` `shift_right_logical` `shift_right_arithmetic` | i32 and i1; shifts ≥ 32 follow the spec |
 | math | `exponential` `log` `sqrt` `rsqrt` `sine` `cosine` `tan` `tanh` `logistic` `exponential_minus_one` `log_plus_one` `floor` `ceil` `is_finite` | f32; CSL `<math>` plus helpers in the program prelude |
-| logic | `compare` (FLOAT / SIGNED / UNSIGNED, all six directions) `select` `clamp` | `TOTALORDER` compare loud-fails |
-| conversion | `convert` between f32 / i32 / i1, `bitcast_convert` f32 ↔ i32 | f32 → i32 truncates and saturates, NaN → 0 |
+| logic | `compare` (FLOAT / SIGNED / UNSIGNED / TOTALORDER, all six directions) `select` `clamp` | TOTALORDER (f32) compares integer keys in IEEE totalOrder |
+| conversion | `convert` between f32 / f64 / i32 / i1, `bitcast_convert` f32 ↔ i32 | f32 → i32 truncates and saturates, NaN → 0; f32 ↔ f64 is the identity on the device |
 | shape | `iota` `broadcast_in_dim` `reshape` `transpose` `slice` `pad` (edge, negative, interior) `concatenate` `reverse` | `broadcast_in_dim` / `transpose` / `slice` are strided views read in place (no buffer) |
-| reduction | `reduce` over any set of axes, any number of operands | the body is compiled to scalar code (sum / max / min / argmax-style compare+select bodies all work) |
+| reduction | `reduce` over any set of axes, any number of operands | the body is compiled to scalar code (sum / max / min / argmax-style compare+select bodies all work); it may read scalars defined outside it |
+| sorting | `sort` along any dimension, any number of operands | stable insertion sort; the comparator runs as scalar code (JAX's TOTALORDER float comparator, FLOAT / SIGNED comparators, descending orders) |
+| linear algebra | `cholesky` (lower / upper) `triangular_solve` (left_side, lower, transpose_a NO_TRANSPOSE / TRANSPOSE / ADJOINT, unit_diagonal) | any batch dims; only the named triangle is read; cholesky zeroes the other triangle and returns an all-NaN matrix for a non-positive or NaN pivot (as XLA); LU / QR / eigh arrive as `while` loops over the ops in this table |
 | contraction | `dot_general` with any batching and contracting dimensions | f32 or i32, accumulated in the result type |
 | indexing | `gather` `scatter` `dynamic_slice` `dynamic_update_slice` | i32 indices. gather / dynamic_slice / dynamic_update_slice clamp the start into the operand; scatter drops an update window that does not fit (as XLA does); any scatter update computation (set, add, max, multi-operand); operand / index batching dims supported |
 | control flow | `while` `if` `case` | rolled loops on the PE, static or data-dependent trip count; any condition and body the rest of this table covers, nested loops and branches, outer values read from regions; pass-through (loop-invariant) slots read their init in place; a case index outside [0, N) runs the last branch |
 
-Not yet: `sort`, `reduce_window`, `convolution`, the linalg ops
-(`cholesky`, `triangular_solve`), `chlo.*` special
+Not yet: `reduce_window`, `convolution`, `chlo.*` special
 functions — each a typed error naming the op. A result whose buffers
 exceed 40 KB, whose buffers plus estimated code exceed the 48 KB PE, or
 that touches a tensor of more than 2^15 - 1 elements is a typed error
@@ -139,12 +140,19 @@ too (no cross-PE splitting yet).
 `PjrtBoundedTrainingTest` (40 SGD steps over 31 programs),
 `PjrtEmbeddingSmokeTest` (gather forward, scatter-add gradient),
 `PjrtKvCacheWriteSmokeTest` (scatter into a cache argument, in place),
-`PjrtPagedAttentionSmokeTest`, and the f32 cases of `PjrtRngSmokeTest`,
-`PjrtVmapTest`, `PjrtConvTransposeSmokeTest`,
+`PjrtPagedAttentionSmokeTest`, `PjrtRngSmokeTest`, `PjrtLinalgTest` (8
+pass; the 3 checks that need double precision skip by name),
+`PjrtVmapTest` (all 10, batched cholesky / triangular solves / LU / QR /
+eigh included), `PjrtF64GradTest` (2 pass, 1 double-precision skip), and
+the f32 cases of `PjrtConvTransposeSmokeTest`,
 `PjrtBlockwisePagedAttentionTest`, `PjrtGatedDeltaOpsTest` and
 `PjrtSessionConcurrencyTest`. The rest of those classes stop at the typed
-errors above: f64, `sort`, linalg, `convolution`, or a KV cache / state
-too large for one PE (e.g. a 400x16x2x8 cache). (With the simulator,
+errors above: `convolution` (also `PjrtF64OpsTest`), or a KV cache /
+state too large for one PE (e.g. a 400x16x2x8 cache). Linear algebra is
+slow to simulate — one Gradle call for `PjrtLinalgTest` takes about 15
+minutes and the batched QR / eigh case of `PjrtVmapTest` about 36 — since
+every result recomputes its whole cone on one PE with scalar loops.
+(With the simulator,
 tlaloc skips its two dispatch-rate tests by name —
 `TestBackend.isWaferSimulator`.)
 
@@ -158,6 +166,10 @@ state handling (inits handed over, a body returning a view of its state,
 an init shared by two slots, zero-trip and data-dependent loops) and
 `case` / `if` (`lax.cond`, `lax.switch`, branches in loops and loops in
 branches) and LU / QR factorization loops.
+`test/linalg_simulator_test.py` covers `cholesky` (both triangles, batched,
+NaN in the unread triangle, non-positive-definite input), every
+`triangular_solve` attribute combination, `sort` (JAX's comparators, NaN,
+signed zeros, ties) and f64 computed in f32, against XLA:CPU.
 `test/stablehlo_text_compare.py <file>` runs any StableHLO text file on
 XLA:CPU and on the plugin with the same random inputs (e.g. a dumped
 tlaloc program retyped from f64 to f32: the 20 such LU / QR / eigh-loop
@@ -196,7 +208,8 @@ the subset we support. Run `python test/flax_probe.py` to refresh.
 ## Dtype / shape limitations
 
 - **Pattern lowering: f32 only** (i32 only as Embed indices). The
-  generic lowering adds i32 and i1 compute. No bf16, f16 or f64 yet.
+  generic lowering adds i32 and i1 compute, and f64 computed in f32. No
+  bf16 or f16 yet.
 - **Static shapes only.** Dynamic shape ops (`stablehlo.dynamic_*`)
   loud-fail.
 - **No batching dims** on `dot_general`. Standard 2-D matmul only.
