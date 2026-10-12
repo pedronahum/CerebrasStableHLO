@@ -12,6 +12,9 @@ against JAX's CPU backend, on the WSE simulator.
   a pass-through also read after the loop, a zero-trip loop.
 - case / if (lax.cond, lax.switch): out-of-range indices run the last
   branch; branches inside loops; loops inside branches.
+- Factorization loops shaped like tlaloc's LU / QR emitters: LU with
+  partial pivoting (argmax, row swaps by dynamic slices, rank-1 updates)
+  and Householder QR, each a fori_loop over the columns.
 
     CerebrasStableHLO/.venv/bin/python test/control_flow_simulator_test.py
 """
@@ -210,6 +213,58 @@ def main() -> int:
     check_all(names, got, want,
               {"switch 2": 8.0, "switch 7": 8.0, "loop in cond": 8.0,
                "cond in loop": 8.0, "switch -1 (clamped by jax)": 8.0})
+
+    # --- factorization loops (the shape of tlaloc's LU / QR emitters) -------
+    n = 5
+    g = rng.standard_normal((n, n)).astype(np.float32)
+
+    def factor(m):
+        rows = jnp.arange(n)
+
+        def lu_step(k, st):          # partial pivoting: argmax, row swap,
+            a, perm = st             # rank-1 update below the pivot
+            col = jnp.where(rows >= k, jnp.abs(a[:, k]), -1.0)
+            p = jnp.argmax(col).astype(jnp.int32)
+            rk = lax.dynamic_slice(a, (k, 0), (1, n))
+            rp = lax.dynamic_slice(a, (p, 0), (1, n))
+            a = lax.dynamic_update_slice(a, rp, (k, 0))
+            a = lax.dynamic_update_slice(a, rk, (p, 0))
+            pk, pp = perm[k], perm[p]
+            perm = perm.at[k].set(pp).at[p].set(pk)
+            piv = a[k, k]
+            l = jnp.where(rows > k, a[:, k] / piv, 0.0)
+            urow = jnp.where(rows >= k, a[k], 0.0)
+            a = a - l[:, None] * urow[None, :]
+            a = a + jnp.where(rows[None, :] == k, l[:, None], 0.0)
+            return a, perm
+        lu, perm = lax.fori_loop(0, n, lu_step, (m, rows.astype(jnp.int32)))
+
+        def qr_step(k, st):          # Householder column k
+            r, q = st
+            x = jnp.where(rows >= k, r[:, k], 0.0)
+            alpha = -jnp.sign(x[k] + (x[k] == 0)) * jnp.sqrt(jnp.sum(x * x))
+            vv = x - alpha * (rows == k)
+            vn = jnp.sum(vv * vv)
+            h = jnp.where(vn > 0, 2.0 / jnp.where(vn > 0, vn, 1.0), 0.0)
+            r = r - h * vv[:, None] * (vv @ r)[None, :]
+            q = q - h * (q @ vv)[:, None] * vv[None, :]
+            return r, q
+        r, q = lax.fori_loop(0, n - 1, qr_step,
+                             (m, jnp.eye(n, dtype=jnp.float32)))
+        return lu, perm, r, q
+
+    print("\n--- factorization loops ---")
+    got, want = run(factor, g)
+    # Pivot choices must agree exactly; the factors to rounding.
+    for nm_, gg, ww, tol in zip(["lu", "lu perm", "qr r", "qr q"], got, want,
+                                [1e-5, 0, 1e-5, 1e-5]):
+        if tol == 0:
+            check(nm_, gg, ww)
+            continue
+        ok = gg.shape == ww.shape and np.allclose(gg, ww, rtol=tol, atol=tol)
+        print(f"  {'OK ' if ok else 'BAD'} {nm_} (max|diff| "
+              f"{np.max(np.abs(gg - ww)):.2e})")
+        failures += not ok
 
     print(f"\n{'ALL OK' if failures == 0 else f'{failures} FAILED'}")
     return 0 if failures == 0 else 1
