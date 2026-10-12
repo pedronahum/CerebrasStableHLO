@@ -2042,6 +2042,13 @@ bool PeGen::lowerSeq(llvm::ArrayRef<mlir::Operation *> ops,
       release(vals[o]);
     for (mlir::Value o : wasDying)
       deadVals.insert(o);
+    // Results nothing reads (a dead op in a loop body, an unused result of a
+    // multi-result op) free their buffers right away.
+    for (mlir::Value r : op->getResults())
+      if (!last.count(r) && !keep.contains(r) && vals.count(r)) {
+        release(vals[r]);
+        deadVals.insert(r);
+      }
   }
   return true;
 }
@@ -2095,6 +2102,12 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind) {
   llvm::DenseSet<mlir::Value> cown, bown;
   split(cb, cops, cterm, cown);
   split(bb, bops, bterm, bown);
+  // The body may consume its state in place (a dynamic_update_slice or
+  // scatter of a carried cache writes straight into the state buffer):
+  // its arguments are released at their last use like any body value. The
+  // condition only reads the state.
+  for (unsigned k = 0; k < n; ++k)
+    bown.insert(bb.getArgument(k));
   if (!cterm || cterm->getNumOperands() != 1 || !bterm ||
       bterm->getNumOperands() != n)
     return fail("stablehlo.while: bad region terminators");
@@ -2118,9 +2131,11 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind) {
       release(c);
   }
   // Body, then the new state. A result that lives in another carried
-  // value's buffer (the body returns its arguments permuted, or a reshape
-  // of one) goes through a temporary first so no state is overwritten
-  // before it is read.
+  // value's buffer (the body returns its arguments permuted, a reshape of
+  // one, or a value computed in a state buffer freed earlier in the body)
+  // goes through a temporary first so no state is overwritten before it is
+  // read. The state buffers are reserved again first, so the temporaries
+  // land elsewhere.
   {
     llvm::DenseSet<mlir::Value> keep;
     for (mlir::Value v : bterm->getOperands())
@@ -2128,6 +2143,8 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind) {
     if (!lowerSeq(bops, in2, keep, &bown))
       return false;
     code += in2 + "// loop state <- body results\n";
+    for (unsigned k = 0; k < n; ++k)
+      ++bufs[st[k].buf].refs;
     std::vector<PV> res, temps;
     for (unsigned k = 0; k < n; ++k)
       res.push_back(vals.lookup(bterm->getOperand(k)));
@@ -2153,6 +2170,9 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind) {
     for (mlir::Value v : bterm->getOperands())
       if (bown.contains(v) && released.insert(v).second)
         release(vals[v]);
+    // After the loop each state buffer belongs to the while's result alone.
+    for (unsigned k = 0; k < n; ++k)
+      bufs[st[k].buf].refs = 1;
   }
   code += ind + "}\n";
   for (unsigned k = 0; k < n; ++k)
