@@ -189,8 +189,9 @@ the long tail of elementwise math — goes to a second lowering
     (or a view of one) goes through a temporary first. The body may consume
     its state in place, so a carried cache updated by
     `dynamic_update_slice` is written directly. An init the loop reads
-    last hands its array over as the state (a scratch buffer, or a host
-    input no live value shares) instead of being copied. A *pass-through*
+    last — and that neither region reads directly as an outer value —
+    hands its array over as the state (a scratch buffer, or a host input
+    no live value shares) instead of being copied. A *pass-through*
     slot — the body returns its argument k unchanged as result k, which is
     how tlaloc carries loop invariants such as a KV cache, a block table
     or the projected q/k/v — has no state array at all: condition, body
