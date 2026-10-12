@@ -4486,6 +4486,7 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
     auto simType = [](const std::string &d) {
       return d == "i32"    ? PJRT_Buffer_Type_S32
              : d == "pred" ? PJRT_Buffer_Type_PRED
+             : d == "f64"  ? PJRT_Buffer_Type_F64
                            : PJRT_Buffer_Type_F32;
     };
     const auto &art = loaded->sim_artifact;

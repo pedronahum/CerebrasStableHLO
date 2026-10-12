@@ -393,6 +393,19 @@ std::string execute(const Artifact &art,
     std::string name = "in" + std::to_string(i);
     std::ofstream f(inputDir + "/" + name + ".bin", std::ios::binary);
     if (!f) return "simulator: could not write input " + name;
+    // f64 (the device computes it in f32): narrowed to the nearest f32.
+    if (i < art.jaxInputs.size() && art.jaxInputs[i].hostDtype == "f64") {
+      size_t n = inputs[i].size() / 8;
+      std::vector<float> words(n);
+      for (size_t k = 0; k < n; ++k) {
+        double d;
+        std::memcpy(&d, inputs[i].data() + 8 * k, 8);
+        words[k] = (float)d;
+      }
+      f.write(reinterpret_cast<const char *>(words.data()),
+              (std::streamsize)(n * 4));
+      continue;
+    }
     if (i < art.jaxInputs.size() && art.jaxInputs[i].hostDtype == "pred") {
       std::vector<int32_t> words(inputs[i].size());
       for (size_t k = 0; k < inputs[i].size(); ++k)
@@ -458,6 +471,16 @@ std::string execute(const Artifact &art,
       return "simulator: output " + art.outputs[i].name +
              " short read (" + std::to_string(f.gcount()) + "/" +
              std::to_string(bytes) + ")";
+    if (i < art.jaxOutputs.size() && art.jaxOutputs[i].hostDtype == "f64") {
+      std::vector<uint8_t> wide((size_t)n * 8);
+      for (int64_t k = 0; k < n; ++k) {
+        float w;
+        std::memcpy(&w, outputs[i].data() + 4 * k, 4);
+        double d = w;
+        std::memcpy(wide.data() + 8 * k, &d, 8);
+      }
+      outputs[i] = std::move(wide);
+    }
     if (i < art.jaxOutputs.size() && art.jaxOutputs[i].hostDtype == "pred") {
       std::vector<uint8_t> packed((size_t)n);
       for (int64_t k = 0; k < n; ++k) {

@@ -75,8 +75,18 @@ constexpr int64_t kPeFixedBytes = 3 * 1024;
 
 enum class ET { F32, I32, I1 };
 
+/// f64 is computed as f32 (DESIGN.md §3.4, "f64 on the wafer"): the PE has no
+/// double-precision arithmetic. An f64 tensor lives on the device as f32
+/// words; the host side (jax_meta.json dtype "f64") narrows inputs to the
+/// nearest f32 and widens results. CEREBRASSTABLEHLO_F64=error turns the
+/// rule off: f64 is then a typed error like any unsupported element type.
+bool f64AsF32() {
+  const char *e = std::getenv("CEREBRASSTABLEHLO_F64");
+  return !(e && std::string(e) == "error");
+}
+
 std::optional<ET> etOf(mlir::Type t) {
-  if (t.isF32())
+  if (t.isF32() || (t.isF64() && f64AsF32()))
     return ET::F32;
   if (t.isInteger(32))
     return ET::I32;
@@ -86,8 +96,13 @@ std::optional<ET> etOf(mlir::Type t) {
 }
 
 const char *cslTy(ET e) { return e == ET::F32 ? "f32" : "i32"; }
-const char *dtypeName(ET e) {
-  return e == ET::F32 ? "f32" : e == ET::I32 ? "i32" : "pred";
+/// The host-visible dtype of a supported element type (jax_meta.json).
+std::string hostDtype(mlir::Type t) {
+  if (t.isF64())
+    return "f64";
+  if (t.isF32())
+    return "f32";
+  return t.isInteger(1) ? "pred" : "i32";
 }
 
 std::string typeStr(mlir::Type t) {
@@ -127,6 +142,30 @@ std::string f32Lit(float v) {
       s.insert(e, ".0");
   }
   return "@as(f32, " + s + ")";
+}
+
+/// A float constant as the f32 the device computes with. An f64 constant
+/// rounds to the nearest f32, but one whose meaning that would change — a
+/// finite value beyond the f32 range (it would become infinite) or a nonzero
+/// one below it (it would become zero) — is a typed error.
+bool constF32(const llvm::APFloat &ap, float &out, std::string &err) {
+  if (&ap.getSemantics() == &llvm::APFloat::IEEEsingle()) {
+    out = ap.convertToFloat();
+    return true;
+  }
+  llvm::APFloat v = ap;
+  bool loses = false;
+  v.convert(llvm::APFloat::IEEEsingle(), llvm::APFloat::rmNearestTiesToEven,
+            &loses);
+  out = v.convertToFloat();
+  if ((ap.isFinite() && std::isinf(out)) || (!ap.isZero() && out == 0.0f)) {
+    llvm::SmallString<32> txt;
+    ap.toString(txt);
+    err = "constant " + std::string(txt) +
+          " is outside the f32 range the device computes f64 in";
+    return false;
+  }
+  return true;
 }
 
 std::string i32Lit(int64_t v) {
@@ -692,6 +731,11 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
   if (n == "bitcast_convert") {
     if (!arity(1))
       return false;
+    // f64 is held as f32 on the device: its bits are not there to reinterpret.
+    for (mlir::Type ty : {op->getOperand(0).getType(), op->getResult(0).getType()})
+      if (mlir::getElementTypeOrSelf(ty).isF64())
+        return unsupported("of f64 is not supported (the device computes f64 "
+                           "in f32)");
     if (t == ret)
       out = a[0];
     else if (t == ET::F32 && ret == ET::I32)
@@ -769,6 +813,7 @@ struct Capture {
   mlir::Operation *op;
   unsigned idx;
   TT t;
+  mlir::Attribute value; // as the device's words (f64 narrowed to f32)
 };
 
 /// Program-wide state: inputs, captured constants.
@@ -992,8 +1037,8 @@ private:
     auto e = etOf(rt.getElementType());
     if (!e)
       return fail("element type " + typeStr(rt.getElementType()) +
-                  " is not supported (the generic lowering handles f32, i32 "
-                  "and i1)");
+                  " is not supported (the generic lowering handles f32, f64 "
+                  "(computed in f32), i32 and i1)");
     t.et = *e;
     t.shape.assign(rt.getShape().begin(), rt.getShape().end());
     t.n = 1;
@@ -1100,9 +1145,13 @@ bool PeGen::regionScalar(mlir::Region &r, llvm::ArrayRef<std::string> args,
           getAttr(&op, "value"));
       if (!da || !da.isSplat())
         return fail("reduction body constant must be a scalar");
-      if (rt.et == ET::F32)
-        expr = f32Lit(da.getSplatValue<llvm::APFloat>().convertToFloat());
-      else if (rt.et == ET::I32)
+      if (rt.et == ET::F32) {
+        float fv;
+        std::string ce;
+        if (!constF32(da.getSplatValue<llvm::APFloat>(), fv, ce))
+          return fail(ce);
+        expr = f32Lit(fv);
+      } else if (rt.et == ET::I32)
         expr = i32Lit(da.getSplatValue<llvm::APInt>().getSExtValue());
       else
         expr = i32Lit(da.getSplatValue<llvm::APInt>().getZExtValue());
@@ -1148,9 +1197,13 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
       return fail("stablehlo.constant without a dense value");
     if (da.isSplat()) {
       std::string lit;
-      if (t.et == ET::F32)
-        lit = f32Lit(da.getSplatValue<llvm::APFloat>().convertToFloat());
-      else if (t.et == ET::I32)
+      if (t.et == ET::F32) {
+        float fv;
+        std::string ce;
+        if (!constF32(da.getSplatValue<llvm::APFloat>(), fv, ce))
+          return fail(ce);
+        lit = f32Lit(fv);
+      } else if (t.et == ET::I32)
         lit = i32Lit(da.getSplatValue<llvm::APInt>().getSExtValue());
       else
         lit = i32Lit(da.getSplatValue<llvm::APInt>().getZExtValue());
@@ -1160,9 +1213,26 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     auto it = ps.captureIdx.find(op);
     unsigned idx;
     if (it == ps.captureIdx.end()) {
+      // The host writes the captured values as the device's 32-bit words:
+      // an f64 constant is narrowed here (constF32), once.
+      mlir::Attribute value = da;
+      if (da.getElementType().isF64()) {
+        std::vector<float> fs;
+        fs.reserve(t.n);
+        for (const llvm::APFloat &ap : da.getValues<llvm::APFloat>()) {
+          float fv;
+          std::string ce;
+          if (!constF32(ap, fv, ce))
+            return fail(ce);
+          fs.push_back(fv);
+        }
+        auto ft = mlir::RankedTensorType::get(
+            da.getType().getShape(), mlir::Float32Type::get(op->getContext()));
+        value = mlir::DenseElementsAttr::get(ft, llvm::ArrayRef<float>(fs));
+      }
       idx = ps.numArgs + ps.captures.size();
       ps.captureIdx[op] = idx;
-      ps.captures.push_back({op, idx, t});
+      ps.captures.push_back({op, idx, t, value});
     } else {
       idx = it->second;
     }
@@ -2586,6 +2656,7 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
   // Validate every argument type up front (an unused argument still has to
   // be a type the plugin can stage).
   std::vector<std::pair<ET, std::vector<int64_t>>> argMeta;
+  std::vector<std::string> argDtype;
   for (mlir::BlockArgument ba : body.getArguments()) {
     auto rt = mlir::dyn_cast<mlir::RankedTensorType>(ba.getType());
     std::optional<ET> e = rt ? etOf(rt.getElementType()) : std::nullopt;
@@ -2594,11 +2665,12 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
             (rt ? typeStr(rt.getElementType()) : typeStr(ba.getType())) +
             " is not supported (argument " +
             std::to_string(ba.getArgNumber()) + ": " + typeStr(ba.getType()) +
-            "; the generic lowering takes static-shape f32, i32 and i1 "
-            "tensors)";
+            "; the generic lowering takes static-shape f32, f64 (computed "
+            "in f32), i32 and i1 tensors)";
       return mlir::failure();
     }
     argMeta.push_back({*e, {rt.getShape().begin(), rt.getShape().end()}});
+    argDtype.push_back(hostDtype(rt.getElementType()));
   }
 
   std::vector<PeGen> pes;
@@ -2651,18 +2723,22 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
       b.create<fab::ProgramOp>(loc, b.getDenseI64ArrayAttr({fabW, fabH}));
   program->setAttr("num_jax_inputs", b.getI64IntegerAttr(ps.numArgs));
   program->setAttr("csl_prelude", b.getStringAttr(kPrelude));
-  auto ioDict = [&](ET et, llvm::ArrayRef<int64_t> shape) {
+  auto ioDict = [&](llvm::StringRef dtype, llvm::ArrayRef<int64_t> shape) {
     mlir::NamedAttrList nas;
-    nas.append("dtype", b.getStringAttr(dtypeName(et)));
+    nas.append("dtype", b.getStringAttr(dtype));
     nas.append("shape", b.getDenseI64ArrayAttr(shape));
     return b.getDictionaryAttr(nas);
   };
   {
     llvm::SmallVector<mlir::Attribute> ins, outs;
-    for (auto &m : argMeta)
-      ins.push_back(ioDict(m.first, m.second));
-    for (PeGen &pg : pes)
-      outs.push_back(ioDict(pg.outT.et, pg.outT.shape));
+    for (size_t k = 0; k < argMeta.size(); ++k)
+      ins.push_back(ioDict(argDtype[k], argMeta[k].second));
+    for (unsigned i = 0; i < pes.size(); ++i)
+      outs.push_back(ioDict(
+          hostDtype(mlir::cast<mlir::RankedTensorType>(
+                        ret.getOperand(i).getType())
+                        .getElementType()),
+          pes[i].outT.shape));
     program->setAttr("jax_inputs", b.getArrayAttr(ins));
     program->setAttr("jax_outputs", b.getArrayAttr(outs));
   }
@@ -2671,7 +2747,7 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
     for (const Capture &c : ps.captures) {
       mlir::NamedAttrList nas;
       nas.append("idx", b.getI64IntegerAttr(c.idx));
-      nas.append("value", getAttr(c.op, "value"));
+      nas.append("value", c.value);
       caps.push_back(b.getDictionaryAttr(nas));
     }
     program->setAttr("captured_constants", b.getArrayAttr(caps));
