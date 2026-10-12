@@ -429,7 +429,13 @@ std::string execute(const Artifact &art,
   std::string log;
   int rc = runSubprocess(
       {"limactl", "shell", vm, "--", "bash", "-lc",
-       std::string("cd '") + repoParent + "' && cs_python '" + runner +
+       // The simulator writes sim.log / simfab_traces / wio_flows_tmpdir.*
+       // into its working directory (the shared repo parent), so two
+       // concurrent runs trample each other (seen as SIGBUS). Serialize
+       // simulator runs machine-wide with a lock inside the VM.
+       std::string("cd '") + repoParent +
+           "' && flock /tmp/cerebrasstablehlo-simulator.lock cs_python '" +
+           runner +
            "' --artifact '" + art.artifactDir + "' --manifest '" +
            art.manifestPath + "' --input-dir '" + inputDir +
            "' --output-dir '" + outputDir + "'"},

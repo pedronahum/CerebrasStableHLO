@@ -762,12 +762,15 @@ private:
     return v.p + "[" + idx + "]";
   }
   /// Bind a scalar expression to a fresh local and return it as a splat.
+  /// A `var`, not a `const`: cslc folds expressions over comptime-known
+  /// operands and rejects an integer overflow there, while StableHLO
+  /// integer arithmetic wraps — runtime operands keep the wrapping.
   PV splatOf(const TT &t, const std::string &expr, const std::string &ind) {
     PV v;
     v.t = t;
     v.splat = true;
     v.s = fresh("xs");
-    code += ind + "const " + v.s + ": " + cslTy(t.et) + " = " + expr + ";\n";
+    code += ind + "var " + v.s + ": " + cslTy(t.et) + " = " + expr + ";\n";
     return v;
   }
 
@@ -923,7 +926,9 @@ bool PeGen::regionScalar(mlir::Region &r, llvm::ArrayRef<std::string> args,
                   "' is not supported by the generic lowering");
     }
     std::string nmv = fresh("xs");
-    code += ind + "const " + nmv + ": " + cslTy(rt.et) + " = " + expr + ";\n";
+    // `var` for the same reason as splatOf: no comptime folding of
+    // constant-only integer arithmetic.
+    code += ind + "var " + nmv + ": " + cslTy(rt.et) + " = " + expr + ";\n";
     names[op.getResult(0)] = nmv;
     ets[op.getResult(0)] = rt.et;
   }
@@ -944,16 +949,14 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     if (!da)
       return fail("stablehlo.constant without a dense value");
     if (da.isSplat()) {
-      PV v;
-      v.t = t;
-      v.splat = true;
+      std::string lit;
       if (t.et == ET::F32)
-        v.s = f32Lit(da.getSplatValue<llvm::APFloat>().convertToFloat());
+        lit = f32Lit(da.getSplatValue<llvm::APFloat>().convertToFloat());
       else if (t.et == ET::I32)
-        v.s = i32Lit(da.getSplatValue<llvm::APInt>().getSExtValue());
+        lit = i32Lit(da.getSplatValue<llvm::APInt>().getSExtValue());
       else
-        v.s = i32Lit(da.getSplatValue<llvm::APInt>().getZExtValue());
-      vals[op->getResult(0)] = v;
+        lit = i32Lit(da.getSplatValue<llvm::APInt>().getZExtValue());
+      vals[op->getResult(0)] = splatOf(t, lit, ind);
       return true;
     }
     auto it = ps.captureIdx.find(op);
