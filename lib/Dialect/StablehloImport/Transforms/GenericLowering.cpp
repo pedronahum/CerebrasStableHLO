@@ -1,0 +1,1698 @@
+//===- GenericLowering.cpp - StableHLO -> per-PE CSL regions ----*- C++ -*-===//
+//
+// The generic lowering of `--stablehlo-to-fabric` (DESIGN.md §3.4).
+//
+// Every function result gets its own PE. The PE runs straight-line CSL that
+// recomputes the result's whole dependence cone from the host inputs: each
+// StableHLO op becomes a loop nest over flat row-major buffers in the PE's
+// SRAM. The code travels to CerebrasHLO as a `fabric.kernel @fused` with two
+// string attributes (`csl_decls`, `csl_body`); the graph composer splices them
+// into pe.csl. Shared helpers (tanh, atan2, the integer-division edge cases,
+// ...) go once into the program's `csl_prelude`.
+//
+// Device representation:
+//   f32  -> f32 words
+//   i32  -> i32 words
+//   i1   -> i32 words holding 0 / 1 (the PJRT plugin packs / unpacks bytes)
+// Every tensor is flat; rank-0 tensors are one element. The host-visible
+// shapes and dtypes go to `jax_inputs` / `jax_outputs` on the program (the
+// translate tool writes them to jax_meta.json for the plugin).
+//
+// Constants: splats become CSL scalar literals; any other dense constant is
+// hoisted into a captured host input (`captured_constants`), loaded only onto
+// the PEs that read it.
+//
+// Anything outside the supported set is a typed error naming the op (DESIGN.md
+// C3) — never a silent fallthrough.
+//
+//===----------------------------------------------------------------------===//
+
+#include "cerebrasstablehlo/Dialect/StablehloImport/Transforms/GenericLowering.h"
+
+#include "cerebrashlo/Dialect/Fabric/IR/FabricDialect.h"
+#include "cerebrashlo/Dialect/Fabric/IR/FabricOps.h"
+#include "cerebrashlo/Dialect/Fabric/IR/FabricTypes.h"
+
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include <cfloat>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace cerebrasstablehlo {
+namespace stablehloimport {
+
+namespace {
+
+/// Data budget of one PE for the buffers a region allocates (inputs, scratch,
+/// result). The WSE PE has 48 KB of SRAM shared with code and the memcpy
+/// runtime; a region whose working set exceeds this is a typed error rather
+/// than a link failure deep inside cslc.
+constexpr int64_t kPeDataBudgetBytes = 40 * 1024;
+
+enum class ET { F32, I32, I1 };
+
+std::optional<ET> etOf(mlir::Type t) {
+  if (t.isF32())
+    return ET::F32;
+  if (t.isInteger(32))
+    return ET::I32;
+  if (t.isInteger(1))
+    return ET::I1;
+  return std::nullopt;
+}
+
+const char *cslTy(ET e) { return e == ET::F32 ? "f32" : "i32"; }
+const char *dtypeName(ET e) {
+  return e == ET::F32 ? "f32" : e == ET::I32 ? "i32" : "pred";
+}
+
+std::string typeStr(mlir::Type t) {
+  std::string s;
+  llvm::raw_string_ostream os(s);
+  os << t;
+  return s;
+}
+
+struct TT {
+  ET et = ET::F32;
+  std::vector<int64_t> shape;
+  int64_t n = 1;
+};
+
+std::vector<int64_t> stridesOf(const std::vector<int64_t> &shape) {
+  std::vector<int64_t> st(shape.size(), 1);
+  for (int d = (int)shape.size() - 2; d >= 0; --d)
+    st[d] = st[d + 1] * shape[d + 1];
+  return st;
+}
+
+std::string f32Lit(float v) {
+  uint32_t bits;
+  std::memcpy(&bits, &v, 4);
+  if (!std::isfinite(v) || (v == 0.0f && std::signbit(v)) ||
+      (v != 0.0f && std::fabs(v) < FLT_MIN))
+    return "@bitcast(f32, @as(u32, " + std::to_string(bits) + "))";
+  char buf[64];
+  std::snprintf(buf, sizeof buf, "%.9g", (double)v);
+  std::string s = buf;
+  size_t e = s.find('e');
+  if (s.find('.') == std::string::npos) {
+    if (e == std::string::npos)
+      s += ".0";
+    else
+      s.insert(e, ".0");
+  }
+  return "@as(f32, " + s + ")";
+}
+
+std::string i32Lit(int64_t v) {
+  return "@as(i32, " + std::to_string((int32_t)v) + ")";
+}
+
+std::string zeroOf(ET e) { return e == ET::F32 ? f32Lit(0.0f) : i32Lit(0); }
+
+mlir::Attribute getAttr(mlir::Operation *op, llvm::StringRef name) {
+  if (mlir::Attribute a = op->getAttr(name))
+    return a;
+  if (auto d = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
+          op->getPropertiesAsAttribute()))
+    return d.get(name);
+  return {};
+}
+
+bool readI64s(mlir::Attribute a, std::vector<int64_t> &out) {
+  out.clear();
+  if (!a)
+    return false;
+  if (auto da = mlir::dyn_cast<mlir::DenseI64ArrayAttr>(a)) {
+    out.assign(da.asArrayRef().begin(), da.asArrayRef().end());
+    return true;
+  }
+  if (auto ia = mlir::dyn_cast<mlir::DenseIntElementsAttr>(a)) {
+    for (const llvm::APInt &v : ia.getValues<llvm::APInt>())
+      out.push_back(v.getSExtValue());
+    return true;
+  }
+  if (auto arr = mlir::dyn_cast<mlir::ArrayAttr>(a)) {
+    for (mlir::Attribute e : arr) {
+      auto ie = mlir::dyn_cast<mlir::IntegerAttr>(e);
+      if (!ie)
+        return false;
+      out.push_back(ie.getInt());
+    }
+    return true;
+  }
+  return false;
+}
+
+/// Attribute rendered as text (enum attrs survive as opaque attributes or
+/// strings depending on how the module was printed).
+std::string attrText(mlir::Attribute a) {
+  if (!a)
+    return "";
+  if (auto s = mlir::dyn_cast<mlir::StringAttr>(a))
+    return s.getValue().str();
+  std::string s;
+  llvm::raw_string_ostream os(s);
+  os << a;
+  return s;
+}
+
+/// The comparison keyword (EQ/NE/LT/LE/GT/GE) inside an attribute's text.
+std::string enumWord(const std::string &text,
+                     std::initializer_list<const char *> words) {
+  for (const char *w : words) {
+    size_t p = text.find(w);
+    while (p != std::string::npos) {
+      size_t e = p + std::strlen(w);
+      bool lb = p == 0 || !std::isalnum((unsigned char)text[p - 1]);
+      bool rb = e >= text.size() || !std::isalnum((unsigned char)text[e]);
+      if (lb && rb)
+        return w;
+      p = text.find(w, p + 1);
+    }
+  }
+  return "";
+}
+
+// The CSL helpers shared by all @fused stages (pe.csl already imports
+// `math`). Each is a direct transcription of the scalar semantics the
+// StableHLO spec gives the op, including the NaN / infinity / signed-zero and
+// integer edge cases.
+const char *kPrelude = R"CSL(// ---- StableHLO scalar helpers (CerebrasStableHLO generic lowering) ----
+fn sh_nan() f32 { return @bitcast(f32, @as(u32, 0x7fc00000)); }
+fn sh_sbit(x: f32) bool { return (@bitcast(u32, x) >> 31) != 0; }
+fn sh_maxf(a: f32, b: f32) f32 {
+  if (a != a) { return a; }
+  if (b != b) { return b; }
+  if (a > b) { return a; }
+  if (b > a) { return b; }
+  if (sh_sbit(a)) { return b; }
+  return a;
+}
+fn sh_minf(a: f32, b: f32) f32 {
+  if (a != a) { return a; }
+  if (b != b) { return b; }
+  if (a < b) { return a; }
+  if (b < a) { return b; }
+  if (sh_sbit(a)) { return a; }
+  return b;
+}
+fn sh_signf(x: f32) f32 {
+  if (x > 0.0) { return 1.0; }
+  if (x < 0.0) { return -1.0; }
+  return x;
+}
+fn sh_tanhf(x: f32) f32 {
+  const ax = math.abs_f32(x);
+  if (ax < 0.625) {
+    const z = x * x;
+    return x + x * z * ((((-5.70498872745e-3 * z + 2.06390887954e-2) * z
+        - 5.37397155531e-2) * z + 1.33314422036e-1) * z - 3.33332819422e-1);
+  }
+  if (ax > 9.0) {
+    if (x > 0.0) { return 1.0; }
+    return -1.0;
+  }
+  const e = math.exp_f32(2.0 * ax);
+  const r = 1.0 - 2.0 / (e + 1.0);
+  if (x < 0.0) { return -r; }
+  return r;
+}
+fn sh_atanf(xx: f32) f32 {
+  var x = math.abs_f32(xx);
+  var y: f32 = 0.0;
+  if (x > 2.414213562373095) {
+    y = 1.5707963267948966;
+    x = -1.0 / x;
+  } else if (x > 0.4142135623730950) {
+    y = 0.7853981633974483;
+    x = (x - 1.0) / (x + 1.0);
+  }
+  const z = x * x;
+  y = y + ((((8.05374449538e-2 * z - 1.38776856032e-1) * z
+      + 1.99777106478e-1) * z - 3.33329491539e-1) * z * x + x);
+  if (xx < 0.0) { return -y; }
+  return y;
+}
+fn sh_atan2f(y: f32, x: f32) f32 {
+  const pi: f32 = 3.14159265358979;
+  if (x != x or y != y) { return sh_nan(); }
+  const xinf = x - x != 0.0;
+  const yinf = y - y != 0.0;
+  if (yinf) {
+    var r: f32 = 1.5707963267948966;
+    if (xinf) {
+      if (x > 0.0) { r = 0.7853981633974483; } else { r = 2.356194490192345; }
+    }
+    if (y < 0.0) { return -r; }
+    return r;
+  }
+  if (xinf) {
+    var r: f32 = 0.0;
+    if (x < 0.0) { r = pi; }
+    if (sh_sbit(y)) { return -r; }
+    return r;
+  }
+  if (x == 0.0) {
+    if (y == 0.0) {
+      var r: f32 = 0.0;
+      if (sh_sbit(x)) { r = pi; }
+      if (sh_sbit(y)) { return -r; }
+      return r;
+    }
+    if (y > 0.0) { return 1.5707963267948966; }
+    return -1.5707963267948966;
+  }
+  const a = sh_atanf(y / x);
+  if (x > 0.0) { return a; }
+  if (sh_sbit(y)) { return a - pi; }
+  return a + pi;
+}
+fn sh_expm1f(x: f32) f32 {
+  const u = math.exp_f32(x);
+  if (u == 1.0) { return x; }
+  const um1 = u - 1.0;
+  if (um1 == -1.0) { return -1.0; }
+  if (u - u != 0.0) { return u; }
+  return um1 * x / math.log_f32(u);
+}
+fn sh_log1pf(x: f32) f32 {
+  const u = 1.0 + x;
+  if (u == 1.0) { return x; }
+  if (u - u != 0.0) { return math.log_f32(u); }
+  return math.log_f32(u) * x / (u - 1.0);
+}
+fn sh_logisticf(x: f32) f32 { return 1.0 / (1.0 + math.exp_f32(-x)); }
+fn sh_powf(a: f32, b: f32) f32 {
+  if (b == 0.0) { return 1.0; }
+  if (a < 0.0) {
+    if (math.floor_f32(b) != b) { return sh_nan(); }
+    const r = math.pow_f32(-a, b);
+    if (math.floor_f32(b * 0.5) * 2.0 != b) { return -r; }
+    return r;
+  }
+  return math.pow_f32(a, b);
+}
+fn sh_fmodf(x: f32, y: f32) f32 {
+  if (x != x or y != y or y == 0.0 or x - x != 0.0) { return sh_nan(); }
+  if (y - y != 0.0) { return x; }
+  var ax = math.abs_f32(x);
+  const ay = math.abs_f32(y);
+  while (ax >= ay) {
+    var d = ay;
+    while (d * 2.0 <= ax) { d = d * 2.0; }
+    ax = ax - d;
+  }
+  if (sh_sbit(x)) { return -ax; }
+  return ax;
+}
+fn sh_f2i(x: f32) i32 {
+  if (x != x) { return 0; }
+  if (x >= 2147483648.0) { return 2147483647; }
+  if (x <= -2147483648.0) { return -2147483647 - 1; }
+  return @as(i32, x);
+}
+fn sh_divi(a: i32, b: i32) i32 {
+  if (b == 0) { return -1; }
+  if (b == -1) { return 0 - a; }
+  return a / b;
+}
+fn sh_remi(a: i32, b: i32) i32 {
+  if (b == 0) { return a; }
+  if (b == -1) { return 0; }
+  return a % b;
+}
+fn sh_shli(a: i32, b: i32) i32 {
+  if (b < 0 or b >= 32) { return 0; }
+  return a << @as(u32, b);
+}
+fn sh_shrli(a: i32, b: i32) i32 {
+  if (b < 0 or b >= 32) { return 0; }
+  return @bitcast(i32, @bitcast(u32, a) >> @as(u32, b));
+}
+fn sh_shrai(a: i32, b: i32) i32 {
+  if (b < 0 or b >= 32) {
+    if (a < 0) { return -1; }
+    return 0;
+  }
+  return a >> @as(u32, b);
+}
+fn sh_absi(a: i32) i32 {
+  if (a < 0) { return 0 - a; }
+  return a;
+}
+fn sh_signi(a: i32) i32 {
+  if (a > 0) { return 1; }
+  if (a < 0) { return -1; }
+  return 0;
+}
+fn sh_b(c: bool) i32 {
+  if (c) { return 1; }
+  return 0;
+}
+)CSL";
+
+std::string opShort(mlir::Operation *op) {
+  llvm::StringRef n = op->getName().getStringRef();
+  n.consume_front("stablehlo.");
+  return n.str();
+}
+
+/// One scalar expression for an elementwise op. `a` are the operand
+/// expressions, `aet` their element types, `ret` the result's.
+bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
+                llvm::ArrayRef<ET> aet, ET ret, std::string &out,
+                std::string &err) {
+  std::string n = opShort(op);
+  llvm::StringRef full = op->getName().getStringRef();
+  auto unsupported = [&](const std::string &why) {
+    err = "'" + full.str() + "' " + why;
+    return false;
+  };
+  ET t = aet.empty() ? ret : aet[0];
+  bool f = t == ET::F32, i = t == ET::I32, b = t == ET::I1;
+  auto bin = [&](const char *sym) {
+    out = "(" + a[0] + " " + sym + " " + a[1] + ")";
+    return true;
+  };
+  auto call = [&](const std::string &fn) {
+    out = fn + "(";
+    for (size_t k = 0; k < a.size(); ++k)
+      out += (k ? ", " : "") + a[k];
+    out += ")";
+    return true;
+  };
+  size_t na = a.size();
+  auto arity = [&](size_t want) {
+    if (na == want)
+      return true;
+    err = "'" + full.str() + "' expects " + std::to_string(want) +
+          " operands";
+    return false;
+  };
+
+  if (n == "add" || n == "subtract" || n == "multiply" || n == "divide" ||
+      n == "remainder" || n == "maximum" || n == "minimum" || n == "power" ||
+      n == "atan2" || n == "and" || n == "or" || n == "xor" ||
+      n == "shift_left" || n == "shift_right_logical" ||
+      n == "shift_right_arithmetic") {
+    if (!arity(2))
+      return false;
+    if (n == "add")
+      return f || i ? bin("+") : bin("|");
+    if (n == "multiply")
+      return f || i ? bin("*") : bin("&");
+    if (n == "subtract") {
+      if (b)
+        return unsupported("on i1 is not supported");
+      return bin("-");
+    }
+    if (n == "divide") {
+      if (f)
+        return bin("/");
+      if (i)
+        return call("sh_divi");
+      return unsupported("on i1 is not supported");
+    }
+    if (n == "remainder") {
+      if (f)
+        return call("sh_fmodf");
+      if (i)
+        return call("sh_remi");
+      return unsupported("on i1 is not supported");
+    }
+    if (n == "maximum") {
+      if (f)
+        return call("sh_maxf");
+      if (b)
+        return bin("|");
+      out = "(if (" + a[0] + " > " + a[1] + ") " + a[0] + " else " + a[1] +
+            ")";
+      return true;
+    }
+    if (n == "minimum") {
+      if (f)
+        return call("sh_minf");
+      if (b)
+        return bin("&");
+      out = "(if (" + a[0] + " < " + a[1] + ") " + a[0] + " else " + a[1] +
+            ")";
+      return true;
+    }
+    if (n == "power") {
+      if (f)
+        return call("sh_powf");
+      return unsupported("on integers is not supported yet");
+    }
+    if (n == "atan2") {
+      if (f)
+        return call("sh_atan2f");
+      return unsupported("needs a float operand");
+    }
+    if (n == "and" || n == "or" || n == "xor") {
+      if (f)
+        return unsupported("needs integer or boolean operands");
+      return bin(n == "and" ? "&" : n == "or" ? "|" : "^");
+    }
+    if (!i)
+      return unsupported("is only supported on i32");
+    if (n == "shift_left")
+      return call("sh_shli");
+    if (n == "shift_right_logical")
+      return call("sh_shrli");
+    return call("sh_shrai");
+  }
+
+  if (n == "negate" || n == "abs" || n == "sign" || n == "not" ||
+      n == "exponential" || n == "log" || n == "sqrt" || n == "rsqrt" ||
+      n == "sine" || n == "cosine" || n == "tan" || n == "tanh" ||
+      n == "logistic" || n == "exponential_minus_one" ||
+      n == "log_plus_one" || n == "floor" || n == "ceil" ||
+      n == "is_finite") {
+    if (!arity(1))
+      return false;
+    const std::string &x = a[0];
+    if (n == "not") {
+      if (f)
+        return unsupported("needs integer or boolean operands");
+      out = b ? "(" + x + " ^ @as(i32, 1))" : "(~" + x + ")";
+      return true;
+    }
+    if (n == "negate") {
+      if (f)
+        out = "(-" + x + ")";
+      else if (i)
+        out = "(@as(i32, 0) - " + x + ")";
+      else
+        return unsupported("on i1 is not supported");
+      return true;
+    }
+    if (n == "abs") {
+      if (f)
+        return call("math.abs_f32");
+      if (i)
+        return call("sh_absi");
+      return unsupported("on i1 is not supported");
+    }
+    if (n == "sign") {
+      if (f)
+        return call("sh_signf");
+      if (i)
+        return call("sh_signi");
+      return unsupported("on i1 is not supported");
+    }
+    if (!f)
+      return unsupported("needs a float operand");
+    if (n == "exponential")
+      return call("math.exp_f32");
+    if (n == "log")
+      return call("math.log_f32");
+    if (n == "sqrt")
+      return call("math.sqrt_f32");
+    if (n == "rsqrt") {
+      out = "(" + f32Lit(1.0f) + " / math.sqrt_f32(" + x + "))";
+      return true;
+    }
+    if (n == "sine")
+      return call("math.sin_f32");
+    if (n == "cosine")
+      return call("math.cos_f32");
+    if (n == "tan") {
+      out = "(math.sin_f32(" + x + ") / math.cos_f32(" + x + "))";
+      return true;
+    }
+    if (n == "tanh")
+      return call("sh_tanhf");
+    if (n == "logistic")
+      return call("sh_logisticf");
+    if (n == "exponential_minus_one")
+      return call("sh_expm1f");
+    if (n == "log_plus_one")
+      return call("sh_log1pf");
+    if (n == "floor")
+      return call("math.floor_f32");
+    if (n == "ceil")
+      return call("math.ceil_f32");
+    // is_finite: x - x is 0 exactly for finite x, NaN otherwise.
+    out = "sh_b(" + x + " - " + x + " == " + f32Lit(0.0f) + ")";
+    return true;
+  }
+
+  if (n == "compare") {
+    if (!arity(2))
+      return false;
+    std::string dir = enumWord(attrText(getAttr(op, "comparison_direction")),
+                               {"EQ", "NE", "GE", "GT", "LE", "LT"});
+    if (dir.empty())
+      return unsupported("has no recognizable comparison_direction");
+    std::string ct = enumWord(attrText(getAttr(op, "compare_type")),
+                              {"TOTALORDER", "FLOAT", "SIGNED", "UNSIGNED"});
+    if (ct == "TOTALORDER")
+      return unsupported("with compare_type TOTALORDER is not supported");
+    if (ct == "FLOAT" && !f)
+      return unsupported("FLOAT comparison of non-float operands");
+    const char *sym = dir == "EQ"   ? "=="
+                      : dir == "NE" ? "!="
+                      : dir == "GE" ? ">="
+                      : dir == "GT" ? ">"
+                      : dir == "LE" ? "<="
+                                    : "<";
+    std::string x = a[0], y = a[1];
+    if (ct == "UNSIGNED" && i) {
+      x = "@bitcast(u32, " + x + ")";
+      y = "@bitcast(u32, " + y + ")";
+    }
+    out = "sh_b(" + x + " " + sym + " " + y + ")";
+    return true;
+  }
+
+  if (n == "select") {
+    if (!arity(3))
+      return false;
+    out = "(if (" + a[0] + " != 0) " + a[1] + " else " + a[2] + ")";
+    return true;
+  }
+
+  if (n == "clamp") {
+    if (!arity(3))
+      return false;
+    ET vt = aet[1];
+    if (vt == ET::F32)
+      out = "sh_minf(sh_maxf(" + a[1] + ", " + a[0] + "), " + a[2] + ")";
+    else if (vt == ET::I32)
+      out = "(if (" + a[1] + " < " + a[0] + ") " + a[0] + " else (if (" +
+            a[1] + " > " + a[2] + ") " + a[2] + " else " + a[1] + "))";
+    else
+      return unsupported("on i1 is not supported");
+    return true;
+  }
+
+  if (n == "convert") {
+    if (!arity(1))
+      return false;
+    const std::string &x = a[0];
+    if (t == ret) {
+      out = x;
+      return true;
+    }
+    if (t == ET::F32 && ret == ET::I32)
+      out = "sh_f2i(" + x + ")";
+    else if (t == ET::F32 && ret == ET::I1)
+      out = "sh_b(" + x + " != " + f32Lit(0.0f) + ")";
+    else if (ret == ET::F32)
+      out = "@as(f32, " + x + ")";
+    else if (t == ET::I32 && ret == ET::I1)
+      out = "sh_b(" + x + " != 0)";
+    else
+      out = x; // i1 -> i32: already 0 / 1
+    return true;
+  }
+
+  if (n == "bitcast_convert") {
+    if (!arity(1))
+      return false;
+    if (t == ret)
+      out = a[0];
+    else if (t == ET::F32 && ret == ET::I32)
+      out = "@bitcast(i32, " + a[0] + ")";
+    else if (t == ET::I32 && ret == ET::F32)
+      out = "@bitcast(f32, " + a[0] + ")";
+    else
+      return unsupported("between these element types is not supported");
+    return true;
+  }
+
+  err = "op '" + full.str() + "' is not supported by the generic lowering";
+  return false;
+}
+
+bool isElementwise(llvm::StringRef name) {
+  static const char *kNames[] = {
+      "add", "subtract", "multiply", "divide", "remainder", "maximum",
+      "minimum", "power", "atan2", "and", "or", "xor", "shift_left",
+      "shift_right_logical", "shift_right_arithmetic", "negate", "abs",
+      "sign", "not", "exponential", "log", "sqrt", "rsqrt", "sine",
+      "cosine", "tan", "tanh", "logistic", "exponential_minus_one",
+      "log_plus_one", "floor", "ceil", "is_finite", "compare", "select",
+      "clamp", "convert", "bitcast_convert"};
+  if (!name.consume_front("stablehlo."))
+    return false;
+  for (const char *k : kNames)
+    if (name == k)
+      return true;
+  return false;
+}
+
+/// A value on the PE: either a scalar expression (a splat — every element
+/// equal) or a flat buffer.
+struct PV {
+  TT t;
+  bool splat = false;
+  std::string s; // splat: scalar expression
+  std::string p; // buffer: array / pointer name
+  int buf = -1;  // pool buffer backing it (-1: input or none)
+};
+
+/// A dense (non-splat) constant hoisted into a host input.
+struct Capture {
+  mlir::Operation *op;
+  unsigned idx;
+  TT t;
+};
+
+/// Program-wide state: inputs, captured constants.
+struct ProgramState {
+  unsigned numArgs = 0;
+  std::vector<TT> argTypes;
+  std::vector<Capture> captures;
+  llvm::DenseMap<mlir::Operation *, unsigned> captureIdx;
+};
+
+/// Generates the CSL for one PE (one function result).
+class PeGen {
+public:
+  PeGen(ProgramState &ps) : ps(ps) {}
+
+  bool run(mlir::Block &body, mlir::Value result, std::string &err);
+
+  std::string decls, code;
+  /// Kernel operands: the host-input index (`in<idx>`) behind each
+  /// `@@IN<k>@@` placeholder.
+  std::vector<unsigned> operandIdx;
+  TT outT;
+  int64_t dataBytes = 0;
+
+private:
+  struct Buf {
+    bool isF;
+    int64_t cap;
+    int refs;
+  };
+  ProgramState &ps;
+  std::vector<Buf> bufs;
+  llvm::DenseMap<mlir::Value, PV> vals;
+  int tmp = 0;
+  std::string err_;
+
+  bool fail(const std::string &m) {
+    err_ = m;
+    return false;
+  }
+  std::string bufName(int id) {
+    return "gb@@PE@@_" + std::to_string(id);
+  }
+  std::string fresh(const char *p) { return p + std::to_string(tmp++); }
+
+  int alloc(ET et, int64_t n) {
+    bool isF = et == ET::F32;
+    int best = -1;
+    for (int k = 0; k < (int)bufs.size(); ++k) {
+      if (bufs[k].refs || bufs[k].isF != isF)
+        continue;
+      if (best < 0) {
+        best = k;
+        continue;
+      }
+      int64_t cb = bufs[best].cap, ck = bufs[k].cap;
+      bool bFits = cb >= n, kFits = ck >= n;
+      if ((kFits && (!bFits || ck < cb)) || (!kFits && !bFits && ck > cb))
+        best = k;
+    }
+    if (best < 0) {
+      bufs.push_back({isF, n, 0});
+      best = (int)bufs.size() - 1;
+    }
+    bufs[best].cap = std::max(bufs[best].cap, n);
+    bufs[best].refs = 1;
+    return best;
+  }
+  void release(const PV &v) {
+    if (v.buf >= 0 && bufs[v.buf].refs > 0)
+      --bufs[v.buf].refs;
+  }
+  PV newBuf(const TT &t) {
+    PV v;
+    v.t = t;
+    v.buf = alloc(t.et, t.n);
+    v.p = bufName(v.buf);
+    return v;
+  }
+  /// Element access at a flat index expression.
+  static std::string at(const PV &v, const std::string &idx) {
+    if (v.splat)
+      return v.s;
+    if (v.t.n == 1)
+      return v.p + "[0]";
+    return v.p + "[" + idx + "]";
+  }
+  /// Bind a scalar expression to a fresh local and return it as a splat.
+  PV splatOf(const TT &t, const std::string &expr, const std::string &ind) {
+    PV v;
+    v.t = t;
+    v.splat = true;
+    v.s = fresh("xs");
+    code += ind + "const " + v.s + ": " + cslTy(t.et) + " = " + expr + ";\n";
+    return v;
+  }
+
+  /// Nested loops over `shape`; `inner` receives one index expression per
+  /// dimension ("0" for an extent-1 dimension, which gets no loop).
+  void nest(const std::vector<int64_t> &shape, const std::string &ind,
+            const std::function<void(const std::vector<std::string> &,
+                                     const std::string &)> &inner) {
+    std::vector<std::string> ivs;
+    std::string cur = ind;
+    int opened = 0;
+    for (int64_t d : shape) {
+      if (d == 1) {
+        ivs.push_back("0");
+        continue;
+      }
+      std::string iv = fresh("xi");
+      code += cur + "for (@range(i32, " + std::to_string(d) + ")) |" + iv +
+              "| {\n";
+      cur += "  ";
+      ivs.push_back(iv);
+      ++opened;
+    }
+    inner(ivs, cur);
+    for (int k = opened; k > 0; --k) {
+      cur.resize(cur.size() - 2);
+      code += cur + "}\n";
+    }
+  }
+  static std::string linear(const std::vector<std::string> &terms,
+                            const std::vector<int64_t> &strides) {
+    std::string s;
+    for (size_t d = 0; d < terms.size(); ++d) {
+      if (terms[d] == "0" || strides[d] == 0)
+        continue;
+      if (!s.empty())
+        s += " + ";
+      s += strides[d] == 1 ? terms[d]
+                           : terms[d] + "*" + std::to_string(strides[d]);
+    }
+    return s.empty() ? "0" : s;
+  }
+
+  bool typeOf(mlir::Value v, TT &t) {
+    auto rt = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    if (!rt || !rt.hasStaticShape())
+      return fail("value of type " + typeStr(v.getType()) +
+                  " is not a static-shape ranked tensor");
+    auto e = etOf(rt.getElementType());
+    if (!e)
+      return fail("element type " + typeStr(rt.getElementType()) +
+                  " is not supported (the generic lowering handles f32, i32 "
+                  "and i1)");
+    t.et = *e;
+    t.shape.assign(rt.getShape().begin(), rt.getShape().end());
+    t.n = 1;
+    for (int64_t d : t.shape)
+      t.n *= d;
+    if (t.n == 0)
+      return fail("zero-element tensor " + typeStr(v.getType()) +
+                  " is not supported");
+    return true;
+  }
+
+  bool lowerOp(mlir::Operation *op, const std::string &ind,
+               llvm::DenseSet<mlir::Value> &dying);
+  bool regionScalar(mlir::Region &r, llvm::ArrayRef<std::string> args,
+                    std::vector<std::string> &results, const std::string &ind);
+  unsigned inputOperand(unsigned hostIdx, ET et, const std::string &ind,
+                        std::string &ptr);
+  llvm::DenseMap<unsigned, std::string> inputPtr;
+};
+
+unsigned PeGen::inputOperand(unsigned hostIdx, ET et, const std::string &ind,
+                             std::string &ptr) {
+  auto it = inputPtr.find(hostIdx);
+  if (it != inputPtr.end()) {
+    ptr = it->second;
+    return 0;
+  }
+  unsigned k = operandIdx.size();
+  operandIdx.push_back(hostIdx);
+  ptr = "xa" + std::to_string(k);
+  code += ind + "const " + ptr + ": [*]" + cslTy(et) + " = @ptrcast([*]" +
+          cslTy(et) + ", &@@IN" + std::to_string(k) + "@@);\n";
+  inputPtr[hostIdx] = ptr;
+  return k;
+}
+
+bool PeGen::regionScalar(mlir::Region &r, llvm::ArrayRef<std::string> args,
+                         std::vector<std::string> &results,
+                         const std::string &ind) {
+  if (!r.hasOneBlock())
+    return fail("reduction body must have exactly one block");
+  mlir::Block &blk = r.front();
+  if (blk.getNumArguments() != args.size())
+    return fail("reduction body argument count mismatch");
+  llvm::DenseMap<mlir::Value, std::string> names;
+  llvm::DenseMap<mlir::Value, ET> ets;
+  for (unsigned k = 0; k < args.size(); ++k) {
+    TT t;
+    if (!typeOf(blk.getArgument(k), t))
+      return false;
+    if (t.n != 1)
+      return fail("reduction body arguments must be scalars");
+    names[blk.getArgument(k)] = args[k];
+    ets[blk.getArgument(k)] = t.et;
+  }
+  for (mlir::Operation &op : blk) {
+    llvm::StringRef nm = op.getName().getStringRef();
+    if (nm == "stablehlo.return") {
+      for (mlir::Value v : op.getOperands()) {
+        auto it = names.find(v);
+        if (it == names.end())
+          return fail("reduction body returns a value defined outside it");
+        results.push_back(it->second);
+      }
+      return true;
+    }
+    if (op.getNumResults() != 1)
+      return fail("reduction body op '" + nm.str() +
+                  "' must have one result");
+    TT rt;
+    if (!typeOf(op.getResult(0), rt))
+      return false;
+    std::string expr;
+    if (nm == "stablehlo.constant") {
+      auto da = mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(
+          getAttr(&op, "value"));
+      if (!da || !da.isSplat())
+        return fail("reduction body constant must be a scalar");
+      if (rt.et == ET::F32)
+        expr = f32Lit(da.getSplatValue<llvm::APFloat>().convertToFloat());
+      else if (rt.et == ET::I32)
+        expr = i32Lit(da.getSplatValue<llvm::APInt>().getSExtValue());
+      else
+        expr = i32Lit(da.getSplatValue<llvm::APInt>().getZExtValue());
+    } else if (isElementwise(nm)) {
+      std::vector<std::string> a;
+      std::vector<ET> aet;
+      for (mlir::Value v : op.getOperands()) {
+        auto it = names.find(v);
+        if (it == names.end())
+          return fail("reduction body reads a value defined outside it");
+        a.push_back(it->second);
+        aet.push_back(ets[v]);
+      }
+      std::string e2;
+      if (!scalarExpr(&op, a, aet, rt.et, expr, e2))
+        return fail("in a reduction body: " + e2);
+    } else {
+      return fail("reduction body op '" + nm.str() +
+                  "' is not supported by the generic lowering");
+    }
+    std::string nmv = fresh("xs");
+    code += ind + "const " + nmv + ": " + cslTy(rt.et) + " = " + expr + ";\n";
+    names[op.getResult(0)] = nmv;
+    ets[op.getResult(0)] = rt.et;
+  }
+  return fail("reduction body has no stablehlo.return");
+}
+
+bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
+                    llvm::DenseSet<mlir::Value> &dying) {
+  llvm::StringRef nm = op->getName().getStringRef();
+  auto operand = [&](unsigned k) -> PV { return vals.lookup(op->getOperand(k)); };
+
+  if (nm == "stablehlo.constant") {
+    TT t;
+    if (!typeOf(op->getResult(0), t))
+      return false;
+    auto da = mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(
+        getAttr(op, "value"));
+    if (!da)
+      return fail("stablehlo.constant without a dense value");
+    if (da.isSplat()) {
+      PV v;
+      v.t = t;
+      v.splat = true;
+      if (t.et == ET::F32)
+        v.s = f32Lit(da.getSplatValue<llvm::APFloat>().convertToFloat());
+      else if (t.et == ET::I32)
+        v.s = i32Lit(da.getSplatValue<llvm::APInt>().getSExtValue());
+      else
+        v.s = i32Lit(da.getSplatValue<llvm::APInt>().getZExtValue());
+      vals[op->getResult(0)] = v;
+      return true;
+    }
+    auto it = ps.captureIdx.find(op);
+    unsigned idx;
+    if (it == ps.captureIdx.end()) {
+      idx = ps.numArgs + ps.captures.size();
+      ps.captureIdx[op] = idx;
+      ps.captures.push_back({op, idx, t});
+    } else {
+      idx = it->second;
+    }
+    PV v;
+    v.t = t;
+    inputOperand(idx, t.et, ind, v.p);
+    dataBytes += t.n * 4;
+    vals[op->getResult(0)] = v;
+    return true;
+  }
+
+  if (op->getNumResults() < 1)
+    return fail("op '" + nm.str() + "' has no results");
+
+  if (isElementwise(nm)) {
+    TT t;
+    if (!typeOf(op->getResult(0), t))
+      return false;
+    std::vector<ET> aet;
+    bool allSplat = true;
+    for (unsigned k = 0; k < op->getNumOperands(); ++k) {
+      PV a = operand(k);
+      aet.push_back(a.t.et);
+      if (!a.splat)
+        allSplat = false;
+      if (a.t.n != t.n && a.t.n != 1)
+        return fail("'" + nm.str() + "' operand " + std::to_string(k) +
+                    " shape does not match its result");
+    }
+    std::vector<std::string> sa;
+    for (unsigned k = 0; k < op->getNumOperands(); ++k)
+      sa.push_back(at(operand(k), "xe"));
+    std::string expr, e2;
+    if (allSplat) {
+      if (!scalarExpr(op, sa, aet, t.et, expr, e2))
+        return fail(e2);
+      vals[op->getResult(0)] = splatOf(t, expr, ind);
+      return true;
+    }
+    // In place: a same-size operand that dies here can hand its buffer to
+    // the result (each element is read before it is overwritten).
+    for (unsigned k = 0; k < op->getNumOperands(); ++k) {
+      mlir::Value ov = op->getOperand(k);
+      if (dying.contains(ov) && vals[ov].t.n == t.n) {
+        release(vals[ov]);
+        dying.erase(ov);
+      }
+    }
+    PV r = newBuf(t);
+    if (!scalarExpr(op, sa, aet, t.et, expr, e2))
+      return fail(e2);
+    if (t.n == 1) {
+      code += ind + r.p + "[0] = " + expr + ";\n";
+    } else {
+      code += ind + "for (@range(i32, " + std::to_string(t.n) +
+              ")) |xe| {\n" + ind + "  " + r.p + "[xe] = " + expr + ";\n" +
+              ind + "}\n";
+    }
+    // `xe` is reused by every flat loop; make sure it never collides with a
+    // generated name (fresh() never yields it).
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+
+  if (nm == "stablehlo.reshape") {
+    TT t;
+    if (!typeOf(op->getResult(0), t))
+      return false;
+    PV v = operand(0);
+    if (v.t.n != t.n)
+      return fail("stablehlo.reshape changes the element count");
+    v.t = t;
+    if (v.buf >= 0)
+      ++bufs[v.buf].refs;
+    vals[op->getResult(0)] = v;
+    return true;
+  }
+
+  if (nm == "stablehlo.broadcast_in_dim") {
+    TT t;
+    if (!typeOf(op->getResult(0), t))
+      return false;
+    PV in = operand(0);
+    if (in.splat) {
+      PV v = in;
+      v.t = t;
+      vals[op->getResult(0)] = v;
+      return true;
+    }
+    if (in.t.n == 1) {
+      vals[op->getResult(0)] = splatOf(t, in.p + "[0]", ind);
+      return true;
+    }
+    std::vector<int64_t> bd;
+    if (!readI64s(getAttr(op, "broadcast_dimensions"), bd) ||
+        bd.size() != in.t.shape.size())
+      return fail("stablehlo.broadcast_in_dim: bad broadcast_dimensions");
+    auto ist = stridesOf(in.t.shape);
+    auto ost = stridesOf(t.shape);
+    PV r = newBuf(t);
+    nest(t.shape, ind,
+         [&](const std::vector<std::string> &iv, const std::string &in2) {
+           std::vector<std::string> terms;
+           std::vector<int64_t> st;
+           for (size_t d = 0; d < bd.size(); ++d) {
+             terms.push_back(in.t.shape[d] == 1 ? "0" : iv[bd[d]]);
+             st.push_back(ist[d]);
+           }
+           code += in2 + r.p + "[" + linear(iv, ost) + "] = " +
+                   at(in, linear(terms, st)) + ";\n";
+         });
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+
+  if (nm == "stablehlo.iota") {
+    TT t;
+    if (!typeOf(op->getResult(0), t))
+      return false;
+    auto da = mlir::dyn_cast_or_null<mlir::IntegerAttr>(
+        getAttr(op, "iota_dimension"));
+    if (!da || da.getInt() < 0 || da.getInt() >= (int64_t)t.shape.size())
+      return fail("stablehlo.iota: bad iota_dimension");
+    if (t.et == ET::I1)
+      return fail("stablehlo.iota of i1 is not supported");
+    int64_t dim = da.getInt();
+    auto ost = stridesOf(t.shape);
+    PV r = newBuf(t);
+    nest(t.shape, ind,
+         [&](const std::vector<std::string> &iv, const std::string &in2) {
+           std::string x = iv[dim];
+           if (t.et == ET::F32)
+             x = "@as(f32, " + x + ")";
+           else if (x == "0")
+             x = i32Lit(0);
+           code += in2 + r.p + "[" + linear(iv, ost) + "] = " + x + ";\n";
+         });
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+
+  if (nm == "stablehlo.transpose") {
+    TT t;
+    if (!typeOf(op->getResult(0), t))
+      return false;
+    PV in = operand(0);
+    std::vector<int64_t> perm;
+    if (!readI64s(getAttr(op, "permutation"), perm) ||
+        perm.size() != t.shape.size())
+      return fail("stablehlo.transpose: bad permutation");
+    if (in.splat) {
+      PV v = in;
+      v.t = t;
+      vals[op->getResult(0)] = v;
+      return true;
+    }
+    auto ist = stridesOf(in.t.shape);
+    auto ost = stridesOf(t.shape);
+    PV r = newBuf(t);
+    nest(t.shape, ind,
+         [&](const std::vector<std::string> &iv, const std::string &in2) {
+           std::vector<int64_t> st;
+           for (size_t k = 0; k < perm.size(); ++k)
+             st.push_back(ist[perm[k]]);
+           code += in2 + r.p + "[" + linear(iv, ost) + "] = " +
+                   at(in, linear(iv, st)) + ";\n";
+         });
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+
+  if (nm == "stablehlo.slice") {
+    TT t;
+    if (!typeOf(op->getResult(0), t))
+      return false;
+    PV in = operand(0);
+    std::vector<int64_t> starts, strides;
+    if (!readI64s(getAttr(op, "start_indices"), starts) ||
+        starts.size() != t.shape.size())
+      return fail("stablehlo.slice: bad start_indices");
+    if (!readI64s(getAttr(op, "strides"), strides))
+      strides.assign(t.shape.size(), 1);
+    if (in.splat) {
+      PV v = in;
+      v.t = t;
+      vals[op->getResult(0)] = v;
+      return true;
+    }
+    auto ist = stridesOf(in.t.shape);
+    auto ost = stridesOf(t.shape);
+    PV r = newBuf(t);
+    nest(t.shape, ind,
+         [&](const std::vector<std::string> &iv, const std::string &in2) {
+           std::string idx;
+           int64_t base = 0;
+           for (size_t d = 0; d < iv.size(); ++d) {
+             base += starts[d] * ist[d];
+             if (iv[d] == "0")
+               continue;
+             idx += (idx.empty() ? "" : " + ") + iv[d] + "*" +
+                    std::to_string(strides[d] * ist[d]);
+           }
+           if (idx.empty())
+             idx = std::to_string(base);
+           else if (base)
+             idx += " + " + std::to_string(base);
+           code += in2 + r.p + "[" + linear(iv, ost) + "] = " + at(in, idx) +
+                   ";\n";
+         });
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+
+  if (nm == "stablehlo.reverse") {
+    TT t;
+    if (!typeOf(op->getResult(0), t))
+      return false;
+    PV in = operand(0);
+    std::vector<int64_t> dims;
+    if (!readI64s(getAttr(op, "dimensions"), dims))
+      return fail("stablehlo.reverse: bad dimensions");
+    if (in.splat) {
+      PV v = in;
+      vals[op->getResult(0)] = v;
+      return true;
+    }
+    auto st = stridesOf(t.shape);
+    PV r = newBuf(t);
+    nest(t.shape, ind,
+         [&](const std::vector<std::string> &iv, const std::string &in2) {
+           std::vector<std::string> terms = iv;
+           for (int64_t d : dims)
+             if (d >= 0 && d < (int64_t)iv.size() && iv[d] != "0")
+               terms[d] = "(" + std::to_string(t.shape[d] - 1) + " - " +
+                          iv[d] + ")";
+           code += in2 + r.p + "[" + linear(iv, st) + "] = " +
+                   at(in, linear(terms, st)) + ";\n";
+         });
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+
+  if (nm == "stablehlo.pad") {
+    TT t;
+    if (!typeOf(op->getResult(0), t))
+      return false;
+    PV in = operand(0);
+    PV pv = operand(1);
+    std::vector<int64_t> lo, hi, interior;
+    if (!readI64s(getAttr(op, "edge_padding_low"), lo) ||
+        !readI64s(getAttr(op, "edge_padding_high"), hi) ||
+        lo.size() != t.shape.size())
+      return fail("stablehlo.pad: bad padding attributes");
+    if (!readI64s(getAttr(op, "interior_padding"), interior))
+      interior.assign(t.shape.size(), 0);
+    PV r = newBuf(t);
+    std::string padv = at(pv, "0");
+    code += ind + "for (@range(i32, " + std::to_string(t.n) + ")) |xe| {\n" +
+            ind + "  " + r.p + "[xe] = " + padv + ";\n" + ind + "}\n";
+    auto ist = stridesOf(in.t.shape);
+    auto ost = stridesOf(t.shape);
+    nest(in.t.shape, ind,
+         [&](const std::vector<std::string> &iv, const std::string &in2) {
+           std::string cond, oidx;
+           int64_t base = 0;
+           for (size_t d = 0; d < iv.size(); ++d) {
+             base += lo[d] * ost[d];
+             std::string pos = std::to_string(lo[d]);
+             if (iv[d] != "0") {
+               std::string term =
+                   iv[d] + "*" + std::to_string((interior[d] + 1) * ost[d]);
+               oidx += (oidx.empty() ? "" : " + ") + term;
+               pos = "(" + std::to_string(lo[d]) + " + " + iv[d] + "*" +
+                     std::to_string(interior[d] + 1) + ")";
+             }
+             // Negative edge padding crops: keep only in-range positions.
+             bool mayCrop = lo[d] < 0 || hi[d] < 0;
+             if (mayCrop)
+               cond += std::string(cond.empty() ? "" : " and ") + pos +
+                       " >= 0 and " + pos + " < " +
+                       std::to_string(t.shape[d]);
+           }
+           std::string full = oidx.empty() ? std::to_string(base)
+                                           : oidx + " + " +
+                                                 std::to_string(base);
+           std::string asg = r.p + "[" + full + "] = " +
+                             at(in, linear(iv, ist)) + ";";
+           if (cond.empty())
+             code += in2 + asg + "\n";
+           else
+             code += in2 + "if (" + cond + ") { " + asg + " }\n";
+         });
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+
+  if (nm == "stablehlo.concatenate") {
+    TT t;
+    if (!typeOf(op->getResult(0), t))
+      return false;
+    auto da = mlir::dyn_cast_or_null<mlir::IntegerAttr>(
+        getAttr(op, "dimension"));
+    if (!da)
+      return fail("stablehlo.concatenate: missing dimension");
+    int64_t dim = da.getInt();
+    auto ost = stridesOf(t.shape);
+    PV r = newBuf(t);
+    int64_t off = 0;
+    for (unsigned k = 0; k < op->getNumOperands(); ++k) {
+      PV in = operand(k);
+      auto ist = stridesOf(in.t.shape);
+      int64_t o = off;
+      nest(in.t.shape, ind,
+           [&](const std::vector<std::string> &iv, const std::string &in2) {
+             std::string oi = linear(iv, ost);
+             if (o)
+               oi += " + " + std::to_string(o * ost[dim]);
+             code += in2 + r.p + "[" + oi + "] = " +
+                     at(in, linear(iv, ist)) + ";\n";
+           });
+      off += in.t.shape[dim];
+    }
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+
+  if (nm == "stablehlo.dot_general") {
+    TT t;
+    if (!typeOf(op->getResult(0), t))
+      return false;
+    PV l = operand(0);
+    PV rr = operand(1);
+    if (t.et == ET::I1 || l.t.et != t.et || rr.t.et != t.et)
+      return fail("stablehlo.dot_general: mixed or i1 element types are "
+                  "not supported");
+    mlir::Attribute dnA = getAttr(op, "dot_dimension_numbers");
+    auto dn = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(dnA);
+    std::vector<int64_t> lb, rb, lc, rc;
+    auto rd = [&](const char *k, std::vector<int64_t> &o) {
+      mlir::Attribute a = dn ? dn.get(k) : getAttr(op, k);
+      if (!a) {
+        o.clear();
+        return true;
+      }
+      return readI64s(a, o);
+    };
+    if (!dnA && !getAttr(op, "lhs_contracting_dimensions"))
+      return fail("stablehlo.dot_general: missing dot_dimension_numbers");
+    if (dnA && !dn)
+      return fail("stablehlo.dot_general: unrecognized dot_dimension_numbers "
+                  "attribute " + attrText(dnA));
+    if (!rd("lhs_batching_dimensions", lb) ||
+        !rd("rhs_batching_dimensions", rb) ||
+        !rd("lhs_contracting_dimensions", lc) ||
+        !rd("rhs_contracting_dimensions", rc) || lb.size() != rb.size() ||
+        lc.size() != rc.size())
+      return fail("stablehlo.dot_general: bad dimension numbers");
+    auto in = [](int64_t v, const std::vector<int64_t> &s) {
+      for (int64_t x : s)
+        if (x == v)
+          return true;
+      return false;
+    };
+    std::vector<int64_t> lf, rf;
+    for (int64_t d = 0; d < (int64_t)l.t.shape.size(); ++d)
+      if (!in(d, lb) && !in(d, lc))
+        lf.push_back(d);
+    for (int64_t d = 0; d < (int64_t)rr.t.shape.size(); ++d)
+      if (!in(d, rb) && !in(d, rc))
+        rf.push_back(d);
+    if (lb.size() + lf.size() + rf.size() != t.shape.size())
+      return fail("stablehlo.dot_general: result rank mismatch");
+    std::vector<int64_t> cshape;
+    for (int64_t d : lc)
+      cshape.push_back(l.t.shape[d]);
+    auto lst = stridesOf(l.t.shape), rst = stridesOf(rr.t.shape);
+    auto ost = stridesOf(t.shape);
+    PV r = newBuf(t);
+    nest(t.shape, ind,
+         [&](const std::vector<std::string> &iv, const std::string &in2) {
+           std::vector<std::string> lt(l.t.shape.size(), "0"),
+               rt(rr.t.shape.size(), "0");
+           size_t o = 0;
+           for (size_t k = 0; k < lb.size(); ++k, ++o) {
+             lt[lb[k]] = iv[o];
+             rt[rb[k]] = iv[o];
+           }
+           for (int64_t d : lf)
+             lt[d] = iv[o++];
+           for (int64_t d : rf)
+             rt[d] = iv[o++];
+           std::string acc = fresh("xr");
+           code += in2 + "var " + acc + ": " + cslTy(t.et) + " = " +
+                   zeroOf(t.et) + ";\n";
+           nest(cshape, in2,
+                [&](const std::vector<std::string> &cv,
+                    const std::string &in3) {
+                  for (size_t k = 0; k < lc.size(); ++k) {
+                    lt[lc[k]] = cv[k];
+                    rt[rc[k]] = cv[k];
+                  }
+                  code += in3 + acc + " = " + acc + " + " +
+                          at(l, linear(lt, lst)) + " * " +
+                          at(rr, linear(rt, rst)) + ";\n";
+                });
+           code += in2 + r.p + "[" + linear(iv, ost) + "] = " + acc + ";\n";
+         });
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+
+  if (nm == "stablehlo.reduce") {
+    unsigned nres = op->getNumResults();
+    if (op->getNumOperands() != 2 * nres || op->getNumRegions() != 1)
+      return fail("stablehlo.reduce: expects N inputs, N inits and a body");
+    std::vector<int64_t> dims;
+    if (!readI64s(getAttr(op, "dimensions"), dims))
+      return fail("stablehlo.reduce: bad dimensions");
+    PV in0 = operand(0);
+    const std::vector<int64_t> &ishape = in0.t.shape;
+    std::vector<int64_t> keep, red, kshape, rshape;
+    for (int64_t d = 0; d < (int64_t)ishape.size(); ++d) {
+      bool isRed = false;
+      for (int64_t x : dims)
+        isRed |= x == d;
+      (isRed ? red : keep).push_back(d);
+      (isRed ? rshape : kshape).push_back(ishape[d]);
+    }
+    std::vector<PV> outs;
+    for (unsigned k = 0; k < nres; ++k) {
+      TT t;
+      if (!typeOf(op->getResult(k), t))
+        return false;
+      if (t.n != (int64_t)[&] {
+            int64_t p = 1;
+            for (int64_t s : kshape)
+              p *= s;
+            return p;
+          }())
+        return fail("stablehlo.reduce: result shape mismatch");
+      outs.push_back(newBuf(t));
+    }
+    auto ist = stridesOf(ishape);
+    auto ost = stridesOf(kshape);
+    bool ok = true;
+    nest(kshape, ind,
+         [&](const std::vector<std::string> &kv, const std::string &in2) {
+           std::vector<std::string> accs;
+           for (unsigned k = 0; k < nres; ++k) {
+             std::string acc = fresh("xr");
+             accs.push_back(acc);
+             code += in2 + "var " + acc + ": " + cslTy(outs[k].t.et) +
+                     " = " + at(operand(nres + k), "0") + ";\n";
+           }
+           nest(rshape, in2,
+                [&](const std::vector<std::string> &rv,
+                    const std::string &in3) {
+                  std::vector<std::string> full(ishape.size(), "0");
+                  for (size_t k = 0; k < keep.size(); ++k)
+                    full[keep[k]] = kv[k];
+                  for (size_t k = 0; k < red.size(); ++k)
+                    full[red[k]] = rv[k];
+                  std::vector<std::string> args = accs;
+                  for (unsigned k = 0; k < nres; ++k) {
+                    std::string x = fresh("xs");
+                    code += in3 + "const " + x + ": " +
+                            cslTy(operand(k).t.et) + " = " +
+                            at(operand(k), linear(full, ist)) + ";\n";
+                    args.push_back(x);
+                  }
+                  std::vector<std::string> res;
+                  if (!regionScalar(op->getRegion(0), args, res, in3)) {
+                    ok = false;
+                    return;
+                  }
+                  if (res.size() != nres) {
+                    ok = false;
+                    err_ = "stablehlo.reduce: body result count mismatch";
+                    return;
+                  }
+                  for (unsigned k = 0; k < nres; ++k)
+                    code += in3 + accs[k] + " = " + res[k] + ";\n";
+                });
+           for (unsigned k = 0; k < nres; ++k)
+             code += in2 + outs[k].p + "[" + linear(kv, ost) + "] = " +
+                     accs[k] + ";\n";
+         });
+    if (!ok)
+      return false;
+    for (unsigned k = 0; k < nres; ++k)
+      vals[op->getResult(k)] = outs[k];
+    return true;
+  }
+
+  return fail("op '" + nm.str() + "' is not supported by the generic lowering");
+}
+
+bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
+  // The cone: every op the result depends on, in program order.
+  llvm::DenseSet<mlir::Operation *> cone;
+  std::vector<mlir::Value> work{result};
+  while (!work.empty()) {
+    mlir::Value v = work.back();
+    work.pop_back();
+    mlir::Operation *def = v.getDefiningOp();
+    if (!def || cone.contains(def))
+      continue;
+    cone.insert(def);
+    for (mlir::Value o : def->getOperands())
+      work.push_back(o);
+  }
+  std::vector<mlir::Operation *> ops;
+  for (mlir::Operation &op : body)
+    if (cone.contains(&op))
+      ops.push_back(&op);
+
+  // Last use of every value (the result itself is never released).
+  llvm::DenseMap<mlir::Value, size_t> last;
+  for (size_t k = 0; k < ops.size(); ++k)
+    for (mlir::Value o : ops[k]->getOperands())
+      last[o] = k;
+
+  std::string ind = "  ";
+  // Host inputs the cone reads.
+  for (mlir::BlockArgument ba : body.getArguments()) {
+    bool used = result == ba;
+    for (mlir::Operation *op : ops)
+      for (mlir::Value o : op->getOperands())
+        used |= o == ba;
+    if (!used)
+      continue;
+    TT t;
+    if (!typeOf(ba, t)) {
+      err = err_;
+      return false;
+    }
+    PV v;
+    v.t = t;
+    inputOperand(ba.getArgNumber(), t.et, ind, v.p);
+    dataBytes += t.n * 4;
+    vals[ba] = v;
+  }
+
+  for (size_t k = 0; k < ops.size(); ++k) {
+    mlir::Operation *op = ops[k];
+    llvm::DenseSet<mlir::Value> dying;
+    for (mlir::Value o : op->getOperands())
+      if (last.lookup(o) == k && o != result)
+        dying.insert(o);
+    code += ind + "// " + op->getName().getStringRef().str() + "\n";
+    if (!lowerOp(op, ind, dying)) {
+      err = err_;
+      return false;
+    }
+    for (mlir::Value o : dying)
+      release(vals[o]);
+  }
+
+  // Copy the result into the stage output.
+  PV &rv = vals[result];
+  outT = rv.t;
+  {
+    TT t;
+    if (!typeOf(result, t)) {
+      err = err_;
+      return false;
+    }
+    outT = t;
+  }
+  code += ind + "const xo: [*]" + cslTy(outT.et) + " = @ptrcast([*]" +
+          cslTy(outT.et) + ", &@@OUT@@);\n";
+  if (outT.n == 1)
+    code += ind + "xo[0] = " + at(rv, "0") + ";\n";
+  else
+    code += ind + "for (@range(i32, " + std::to_string(outT.n) +
+            ")) |xe| {\n" + ind + "  xo[xe] = " + at(rv, "xe") + ";\n" +
+            ind + "}\n";
+
+  // Module-scope buffers: full size on this PE, one element elsewhere.
+  for (size_t k = 0; k < bufs.size(); ++k) {
+    decls += "var " + bufName(k) + " = @zeros([if (pe_id == @@PE@@) " +
+             std::to_string(bufs[k].cap) + " else 1]" +
+             (bufs[k].isF ? "f32" : "i32") + ");\n";
+    dataBytes += bufs[k].cap * 4;
+  }
+  dataBytes += outT.n * 4;
+  return true;
+}
+
+} // namespace
+
+mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
+                                 mlir::func::FuncOp entry, int64_t fabW,
+                                 int64_t fabH, std::string &err) {
+  namespace fab = cerebrashlo::fabric;
+  mlir::MLIRContext *ctx = module.getContext();
+  if (entry.getBlocks().size() != 1) {
+    err = "entry function must have exactly one block";
+    return mlir::failure();
+  }
+  mlir::Block &body = entry.getBlocks().front();
+  auto ret = mlir::dyn_cast<mlir::func::ReturnOp>(body.getTerminator());
+  if (!ret || ret.getNumOperands() == 0) {
+    err = "entry function must return at least one tensor";
+    return mlir::failure();
+  }
+
+  ProgramState ps;
+  ps.numArgs = entry.getNumArguments();
+  // Validate every argument type up front (an unused argument still has to
+  // be a type the plugin can stage).
+  std::vector<std::pair<ET, std::vector<int64_t>>> argMeta;
+  for (mlir::BlockArgument ba : body.getArguments()) {
+    auto rt = mlir::dyn_cast<mlir::RankedTensorType>(ba.getType());
+    std::optional<ET> e = rt ? etOf(rt.getElementType()) : std::nullopt;
+    if (!rt || !rt.hasStaticShape() || !e) {
+      err = "argument element type " +
+            (rt ? typeStr(rt.getElementType()) : typeStr(ba.getType())) +
+            " is not supported (argument " +
+            std::to_string(ba.getArgNumber()) + ": " + typeStr(ba.getType()) +
+            "; the generic lowering takes static-shape f32, i32 and i1 "
+            "tensors)";
+      return mlir::failure();
+    }
+    argMeta.push_back({*e, {rt.getShape().begin(), rt.getShape().end()}});
+  }
+
+  std::vector<PeGen> pes;
+  pes.reserve(ret.getNumOperands());
+  for (unsigned i = 0; i < ret.getNumOperands(); ++i) {
+    pes.emplace_back(ps);
+    std::string e;
+    if (!pes.back().run(body, ret.getOperand(i), e)) {
+      err = e;
+      return mlir::failure();
+    }
+    if (pes.back().dataBytes > kPeDataBudgetBytes) {
+      err = "result " + std::to_string(i) + " needs about " +
+            std::to_string(pes.back().dataBytes / 1024) +
+            " KB of buffers on one PE (budget " +
+            std::to_string(kPeDataBudgetBytes / 1024) +
+            " KB); the generic lowering keeps each result's computation on "
+            "a single PE";
+      return mlir::failure();
+    }
+  }
+
+  mlir::OpBuilder b(ctx);
+  b.setInsertionPointToStart(module.getBody());
+  mlir::Location loc = entry.getLoc();
+  auto program =
+      b.create<fab::ProgramOp>(loc, b.getDenseI64ArrayAttr({fabW, fabH}));
+  program->setAttr("num_jax_inputs", b.getI64IntegerAttr(ps.numArgs));
+  program->setAttr("csl_prelude", b.getStringAttr(kPrelude));
+  auto ioDict = [&](ET et, llvm::ArrayRef<int64_t> shape) {
+    mlir::NamedAttrList nas;
+    nas.append("dtype", b.getStringAttr(dtypeName(et)));
+    nas.append("shape", b.getDenseI64ArrayAttr(shape));
+    return b.getDictionaryAttr(nas);
+  };
+  {
+    llvm::SmallVector<mlir::Attribute> ins, outs;
+    for (auto &m : argMeta)
+      ins.push_back(ioDict(m.first, m.second));
+    for (PeGen &pg : pes)
+      outs.push_back(ioDict(pg.outT.et, pg.outT.shape));
+    program->setAttr("jax_inputs", b.getArrayAttr(ins));
+    program->setAttr("jax_outputs", b.getArrayAttr(outs));
+  }
+  if (!ps.captures.empty()) {
+    llvm::SmallVector<mlir::Attribute> caps;
+    for (const Capture &c : ps.captures) {
+      mlir::NamedAttrList nas;
+      nas.append("idx", b.getI64IntegerAttr(c.idx));
+      nas.append("value", getAttr(c.op, "value"));
+      caps.push_back(b.getDictionaryAttr(nas));
+    }
+    program->setAttr("captured_constants", b.getArrayAttr(caps));
+  }
+
+  auto hostEt = [&](unsigned idx) -> ET {
+    if (idx < ps.numArgs)
+      return argMeta[idx].first;
+    for (const Capture &c : ps.captures)
+      if (c.idx == idx)
+        return c.t.et;
+    return ET::F32;
+  };
+  auto hostN = [&](unsigned idx) -> int64_t {
+    int64_t n = 1;
+    if (idx < ps.numArgs) {
+      for (int64_t d : argMeta[idx].second)
+        n *= d;
+      return n;
+    }
+    for (const Capture &c : ps.captures)
+      if (c.idx == idx)
+        return c.t.n;
+    return 1;
+  };
+
+  b.setInsertionPointToStart(&program.getBody().emplaceBlock());
+  for (unsigned i = 0; i < pes.size(); ++i) {
+    PeGen &pg = pes[i];
+    auto rect = b.create<fab::RectOp>(loc, mlir::TypeRange{},
+                                      b.getDenseI64ArrayAttr({1, 1}),
+                                      mlir::DenseI64ArrayAttr{});
+    mlir::OpBuilder::InsertionGuard guard(b);
+    b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
+    llvm::SmallVector<mlir::Value> operands;
+    for (unsigned idx : pg.operandIdx) {
+      mlir::Type elt = hostEt(idx) == ET::F32 ? (mlir::Type)b.getF32Type()
+                                              : (mlir::Type)b.getI32Type();
+      auto dt = fab::DTensorType::get(ctx, elt, {hostN(idx)}, {});
+      operands.push_back(
+          b.create<fab::DistOp>(loc, dt, "in" + std::to_string(idx)));
+    }
+    mlir::Type relt = pg.outT.et == ET::F32 ? (mlir::Type)b.getF32Type()
+                                            : (mlir::Type)b.getI32Type();
+    auto resDt = fab::DTensorType::get(ctx, relt, {pg.outT.n}, {});
+    auto kernel = b.create<fab::KernelOp>(
+        loc, mlir::TypeRange{resDt}, mlir::SymbolRefAttr::get(ctx, "fused"),
+        operands);
+    kernel->setAttr("csl_decls", b.getStringAttr(pg.decls));
+    kernel->setAttr("csl_body", b.getStringAttr(pg.code));
+    b.create<fab::CollectOp>(loc, "out" + std::to_string(i),
+                             kernel.getResult(0));
+    b.create<fab::YieldOp>(loc);
+  }
+  return mlir::success();
+}
+
+} // namespace stablehloimport
+} // namespace cerebrasstablehlo

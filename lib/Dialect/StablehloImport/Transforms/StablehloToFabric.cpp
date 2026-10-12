@@ -30,6 +30,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "cerebrasstablehlo/Dialect/StablehloImport/Transforms/Passes.h"
+#include "cerebrasstablehlo/Dialect/StablehloImport/Transforms/GenericLowering.h"
 
 #include "cerebrashlo/Dialect/Fabric/IR/FabricDialect.h"
 #include "cerebrashlo/Dialect/Fabric/IR/FabricOps.h"
@@ -39,6 +40,7 @@
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Diagnostics.h"
 #include "mlir/Support/LLVM.h"
 
 #include "llvm/ADT/StringRef.h"
@@ -104,7 +106,23 @@ struct StablehloToFabricPass
   void runOnOperation() override {
     mlir::ModuleOp module = getOperation();
     mlir::MLIRContext *ctx = module.getContext();
-    mlir::Location loc = module.getLoc();
+
+    std::string mode = loweringMode;
+    if (mode.empty())
+      if (const char *e = std::getenv("CEREBRASSTABLEHLO_LOWERING"))
+        mode = e;
+    if (mode.empty())
+      mode = "auto";
+    if (mode != "auto" && mode != "patterns" && mode != "generic") {
+      module.emitError() << "--stablehlo-to-fabric: unknown lowering '"
+                         << mode << "' (expected auto, patterns or generic)";
+      return signalPassFailure();
+    }
+    if (mode == "patterns") {
+      if (mlir::failed(runPatterns()))
+        signalPassFailure();
+      return;
+    }
 
     int64_t fabW = 0, fabH = 0;
     if (!parseFabricDims(fabricDimsStr, fabW, fabH)) {
@@ -112,6 +130,95 @@ struct StablehloToFabricPass
           << "--stablehlo-to-fabric: invalid --fabric-dims='"
           << fabricDimsStr << "' (expected 'W,H' positive integers)";
       return signalPassFailure();
+    }
+    auto findEntry = [&]() {
+      mlir::func::FuncOp entry;
+      for (auto &op : *module.getBody())
+        if (auto f = mlir::dyn_cast<mlir::func::FuncOp>(&op)) {
+          if (f.getName() == "main") return f;
+          if (!entry) entry = f;
+        }
+      return entry;
+    };
+
+    // auto: the pattern lowering first (it owns the hand-tuned kernels and
+    // the fused transformer patterns); when it rejects the program, the
+    // generic lowering gets an untouched copy of the entry function. The
+    // pattern lowering's diagnostics are held back unless both fail.
+    std::string patternsErr;
+    if (mode == "auto") {
+      mlir::func::FuncOp entry = findEntry();
+      if (!entry) {
+        module.emitError() << "--stablehlo-to-fabric: no func.func in module";
+        return signalPassFailure();
+      }
+      mlir::Operation *saved = entry->clone();
+      mlir::LogicalResult r = mlir::success();
+      {
+        mlir::ScopedDiagnosticHandler capture(
+            ctx, [&](mlir::Diagnostic &d) {
+              if (patternsErr.empty() &&
+                  d.getSeverity() == mlir::DiagnosticSeverity::Error)
+                patternsErr = d.str();
+              return mlir::success();
+            });
+        r = runPatterns();
+      }
+      if (mlir::succeeded(r)) {
+        saved->destroy();
+        return;
+      }
+      // Undo whatever the pattern lowering did: drop any fabric.program it
+      // built and put the pristine entry function back.
+      llvm::SmallVector<mlir::Operation *> drop;
+      for (auto &op : *module.getBody())
+        if (mlir::isa<cerebrashlo::fabric::ProgramOp>(&op)) drop.push_back(&op);
+      for (mlir::Operation *op : drop) op->erase();
+      mlir::func::FuncOp mutated = findEntry();
+      if (mutated) {
+        module.getBody()->getOperations().insert(
+            mlir::Block::iterator(mutated.getOperation()), saved);
+        mutated.erase();
+      } else {
+        module.getBody()->push_back(saved);
+      }
+    }
+
+    mlir::func::FuncOp entry = findEntry();
+    if (!entry) {
+      module.emitError() << "--stablehlo-to-fabric: no func.func in module";
+      return signalPassFailure();
+    }
+    std::string err;
+    if (mlir::failed(lowerGeneric(module, entry, fabW, fabH, err))) {
+      auto diag = entry.emitError()
+                  << "--stablehlo-to-fabric: " << err
+                  << " (see CerebrasStableHLO/COVERAGE.md)";
+      if (!patternsErr.empty())
+        diag.attachNote() << "the pattern lowering also rejected the "
+                             "program: "
+                          << patternsErr;
+      return signalPassFailure();
+    }
+    llvm::SmallVector<mlir::Operation *> toErase;
+    for (auto &op : *module.getBody())
+      if (mlir::isa<mlir::func::FuncOp>(&op)) toErase.push_back(&op);
+    for (auto *op : toErase) op->erase();
+  }
+
+  /// The pattern lowering: hand-written CerebrasHLO kernels, op by op, plus
+  /// the fused transformer patterns (S0-S4).
+  mlir::LogicalResult runPatterns() {
+    mlir::ModuleOp module = getOperation();
+    mlir::MLIRContext *ctx = module.getContext();
+    mlir::Location loc = module.getLoc();
+
+    int64_t fabW = 0, fabH = 0;
+    if (!parseFabricDims(fabricDimsStr, fabW, fabH)) {
+      module.emitError()
+          << "--stablehlo-to-fabric: invalid --fabric-dims='"
+          << fabricDimsStr << "' (expected 'W,H' positive integers)";
+      return mlir::failure();
     }
 
     // Find @main. Per DESIGN.md §2, JAX names the entry function `main`;
@@ -126,13 +233,13 @@ struct StablehloToFabricPass
     }
     if (!entry) {
       module.emitError() << "--stablehlo-to-fabric: no func.func in module";
-      return signalPassFailure();
+      return mlir::failure();
     }
     if (entry.getBlocks().size() != 1) {
       entry.emitError() << "--stablehlo-to-fabric: entry function must have "
                            "exactly one block (got "
                         << entry.getBlocks().size() << ")";
-      return signalPassFailure();
+      return mlir::failure();
     }
     mlir::Block &body = entry.getBlocks().front();
 
@@ -150,7 +257,7 @@ struct StablehloToFabricPass
     if (!term) {
       entry.emitError() << "--stablehlo-to-fabric: entry function missing "
                            "func.return terminator";
-      return signalPassFailure();
+      return mlir::failure();
     }
     auto ret = mlir::cast<mlir::func::ReturnOp>(term);
 
@@ -2682,7 +2789,7 @@ struct StablehloToFabricPass
                            "return arity to equal argument arity (got "
                         << ret.getNumOperands() << " vs "
                         << entry.getNumArguments() << ")";
-        return signalPassFailure();
+        return mlir::failure();
       }
       for (unsigned i = 0; i < ret.getNumOperands(); ++i) {
         auto ba = mlir::dyn_cast<mlir::BlockArgument>(ret.getOperand(i));
@@ -2690,7 +2797,7 @@ struct StablehloToFabricPass
           ret.emitError() << "--stablehlo-to-fabric (S0): return operand "
                           << i << " must be block arg #" << i
                           << " (identity only)";
-          return signalPassFailure();
+          return mlir::failure();
         }
       }
     }
@@ -2709,7 +2816,7 @@ struct StablehloToFabricPass
             << "--stablehlo-to-fabric: arg " << i
             << " must be a static-shape f32 or i32 tensor (got "
             << entry.getArgument(i).getType() << ")";
-        return signalPassFailure();
+        return mlir::failure();
       }
       argDtypes[i] = std::move(dt);
     }
@@ -2894,7 +3001,7 @@ struct StablehloToFabricPass
       if (op.getNumResults() != 1) {
         op.emitError() << "--stablehlo-to-fabric: " << opName
                        << " must produce exactly 1 result";
-        return signalPassFailure();
+        return mlir::failure();
       }
       // Validate every operand is something we can reference: either a
       // block arg, a prior op's result, or an op we've already
@@ -2912,7 +3019,7 @@ struct StablehloToFabricPass
           op.emitError() << "--stablehlo-to-fabric: " << opName
                          << " operand " << i
                          << " is not a function arg or a prior op result";
-          return signalPassFailure();
+          return mlir::failure();
         }
       }
       // Validate operand element types are f32. Operand shape comes
@@ -2922,7 +3029,7 @@ struct StablehloToFabricPass
       if (!resTy || !resTy.hasStaticShape() || !resTy.getElementType().isF32()) {
         op.emitError() << "--stablehlo-to-fabric: " << opName
                        << " result must be a static-shape f32 tensor";
-        return signalPassFailure();
+        return mlir::failure();
       }
 
       OpPlan p;
@@ -2933,7 +3040,7 @@ struct StablehloToFabricPass
         if (op.getNumOperands() != 2) {
           op.emitError() << "--stablehlo-to-fabric: " << opName
                          << " expects 2 operands";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto la = shapeOfOperand(op.getOperand(0));
         auto rb = shapeOfOperand(op.getOperand(1));
@@ -2941,7 +3048,7 @@ struct StablehloToFabricPass
           op.emitError() << "--stablehlo-to-fabric (S1a): " << opName
                          << " operands must share shape with the result "
                             "(no broadcasting)";
-          return signalPassFailure();
+          return mlir::failure();
         }
         p.kernelName = *kn;
       } else if (opName == "stablehlo.dot_general") {
@@ -2960,14 +3067,14 @@ struct StablehloToFabricPass
         if (op.getNumOperands() != 2) {
           op.emitError() << "--stablehlo-to-fabric: stablehlo.dot_general "
                             "expects 2 operands";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto la = shapeOfOperand(op.getOperand(0));
         auto rb = shapeOfOperand(op.getOperand(1));
         if (la.size() < 2 || rb.size() < 2) {
           op.emitError() << "--stablehlo-to-fabric: dot_general operands "
                             "must be rank ≥ 2";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto dn = op.getAttrOfType<mlir::DictionaryAttr>(
             "dot_dimension_numbers");
@@ -2978,7 +3085,7 @@ struct StablehloToFabricPass
             !readDdnList(&op, dn, "rhs_contracting_dimensions", rhs_c)) {
           op.emitError() << "--stablehlo-to-fabric: could not parse "
                             "dot_dimension_numbers";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto isIn = [](int64_t v, const std::vector<int64_t> &s) {
           for (int64_t x : s) if (x == v) return true;
@@ -3000,7 +3107,7 @@ struct StablehloToFabricPass
           op.emitError() << "--stablehlo-to-fabric: dot_general contracting "
                             "dim products don't match (lhs=" << K
                          << ", rhs=" << Kr << ")";
-          return signalPassFailure();
+          return mlir::failure();
         }
         p.kernelName = "gemm";
         p.gemmM = M;
@@ -3015,7 +3122,7 @@ struct StablehloToFabricPass
         if (op.getNumOperands() != 1) {
           op.emitError() << "--stablehlo-to-fabric: stablehlo.reshape "
                             "expects 1 operand";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto la = shapeOfOperand(op.getOperand(0));
         int64_t inEls = 1, outEls = 1;
@@ -3025,7 +3132,7 @@ struct StablehloToFabricPass
           op.emitError() << "--stablehlo-to-fabric: reshape changes "
                             "element count (" << inEls << " → " << outEls
                          << "); only metadata-only reshapes supported";
-          return signalPassFailure();
+          return mlir::failure();
         }
         p.kernelName = "reshape";
       } else if (opName == "stablehlo.broadcast_in_dim") {
@@ -3041,14 +3148,14 @@ struct StablehloToFabricPass
         if (op.getNumOperands() != 1) {
           op.emitError() << "--stablehlo-to-fabric: broadcast_in_dim "
                             "expects 1 operand";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto bds = op.getAttrOfType<mlir::DenseI64ArrayAttr>(
             "broadcast_dimensions");
         if (!bds) {
           op.emitError() << "--stablehlo-to-fabric: broadcast_in_dim "
                             "missing broadcast_dimensions";
-          return signalPassFailure();
+          return mlir::failure();
         }
         // CerebrasHLO has two broadcast kernels:
         //   mode 0 (tile, leading new axes): O[i] = X[i % inCount]
@@ -3080,13 +3187,13 @@ struct StablehloToFabricPass
         if (op.getNumOperands() != 1) {
           op.emitError() << "--stablehlo-to-fabric: stablehlo.transpose "
                             "expects 1 operand";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto perm = op.getAttrOfType<mlir::DenseI64ArrayAttr>("permutation");
         if (!perm) {
           op.emitError() << "--stablehlo-to-fabric: stablehlo.transpose "
                             "missing permutation attribute";
-          return signalPassFailure();
+          return mlir::failure();
         }
         p.kernelName = "transpose";
         llvm::SmallVector<int64_t> perms(perm.asArrayRef().begin(),
@@ -3097,7 +3204,7 @@ struct StablehloToFabricPass
         if (!inType) {
           op.emitError() << "--stablehlo-to-fabric: stablehlo.transpose "
                             "expects ranked tensor input";
-          return signalPassFailure();
+          return mlir::failure();
         }
         p.transposeInShape = llvm::SmallVector<int64_t>(
             inType.getShape().begin(), inType.getShape().end());
@@ -3108,13 +3215,13 @@ struct StablehloToFabricPass
           op.emitError() << "--stablehlo-to-fabric: stablehlo.concatenate "
                             "supports 2 or 3 inputs (got "
                          << op.getNumOperands() << ")";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto dim = op.getAttrOfType<mlir::IntegerAttr>("dimension");
         if (!dim) {
           op.emitError() << "--stablehlo-to-fabric: stablehlo.concatenate "
                             "missing dimension attribute";
-          return signalPassFailure();
+          return mlir::failure();
         }
         p.kernelName = "concat";
         p.concatAxis = dim.getInt();
@@ -3125,7 +3232,7 @@ struct StablehloToFabricPass
         if (op.getNumOperands() != 1) {
           op.emitError() << "--stablehlo-to-fabric: stablehlo.slice "
                             "expects 1 operand";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto starts = op.getAttrOfType<mlir::DenseI64ArrayAttr>(
             "start_indices");
@@ -3136,13 +3243,13 @@ struct StablehloToFabricPass
             starts.size() != 2 || limits.size() != 2 || strides.size() != 2) {
           op.emitError() << "--stablehlo-to-fabric: only rank-2 slices "
                             "supported (start/limit/strides rank 2)";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto inT = mlir::dyn_cast<mlir::RankedTensorType>(
             op.getOperand(0).getType());
         if (!inT || inT.getShape().size() != 2) {
           op.emitError() << "--stablehlo-to-fabric: slice expects 2-D input";
-          return signalPassFailure();
+          return mlir::failure();
         }
         int64_t inCols = inT.getShape()[1];
         llvm::SmallVector<int64_t> window = {
@@ -3158,7 +3265,7 @@ struct StablehloToFabricPass
         if (op.getNumOperands() != 2 || op.getNumRegions() != 1) {
           op.emitError() << "--stablehlo-to-fabric: stablehlo.reduce "
                             "expects 2 operands and 1 body region";
-          return signalPassFailure();
+          return mlir::failure();
         }
         // Body must be a single binary op (add/maximum/minimum) followed
         // by stablehlo.return.
@@ -3166,7 +3273,7 @@ struct StablehloToFabricPass
         if (!reduceBody.hasOneBlock()) {
           op.emitError() << "--stablehlo-to-fabric: reduce body must "
                             "have exactly one block";
-          return signalPassFailure();
+          return mlir::failure();
         }
         std::string kind;
         for (mlir::Operation &b : reduceBody.front()) {
@@ -3177,7 +3284,7 @@ struct StablehloToFabricPass
         if (kind.empty()) {
           op.emitError() << "--stablehlo-to-fabric: reduce body must be "
                             "add (sum) / maximum (max) / minimum (min)";
-          return signalPassFailure();
+          return mlir::failure();
         }
         // Init operand must be a constant we can ignore; the kernel
         // uses the per-kind identity. Don't pass init to the kernel.
@@ -3186,13 +3293,13 @@ struct StablehloToFabricPass
             initOp->getName().getStringRef() != "stablehlo.constant") {
           op.emitError() << "--stablehlo-to-fabric: reduce init must be a "
                             "stablehlo.constant";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto dims = op.getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
         if (!dims || dims.size() != 1) {
           op.emitError() << "--stablehlo-to-fabric: only single-axis "
                             "reduce is supported";
-          return signalPassFailure();
+          return mlir::failure();
         }
         auto inT = mlir::dyn_cast<mlir::RankedTensorType>(
             op.getOperand(0).getType());
@@ -3201,7 +3308,7 @@ struct StablehloToFabricPass
           op.emitError() << "--stablehlo-to-fabric: reduce only supports "
                             "rank-≥2 input over the last axis (got rank "
                          << (inT ? (int)inT.getShape().size() : -1) << ")";
-          return signalPassFailure();
+          return mlir::failure();
         }
         // Inputs to the kernel: just the data tensor (init is folded).
         p.kernelOperands.push_back(op.getOperand(0));
@@ -3231,7 +3338,7 @@ struct StablehloToFabricPass
                "didn't fire — check operand shapes and constant values. "
                "Standalone support for shape/unary ops is the S4 coverage "
                "push (see DESIGN.md §6, CerebrasStableHLO/COVERAGE.md).";
-        return signalPassFailure();
+        return mlir::failure();
       }
       plan.push_back(std::move(p));
     }
@@ -3253,7 +3360,7 @@ struct StablehloToFabricPass
       if (ret.getNumOperands() == 0) {
         ret.emitError() << "--stablehlo-to-fabric: function returns "
                            "nothing — expected at least one tensor";
-        return signalPassFailure();
+        return mlir::failure();
       }
       // Multi-result functions: the importer emits one fabric.collect
       // per return value (with name "out<i>"), and the CerebrasHLO
@@ -3268,7 +3375,7 @@ struct StablehloToFabricPass
                  "from a non-identity function is not supported (got "
                  "arg as return value " << i << "). Wrap it in a "
                  "no-op (e.g. add 0) or use a separate identity path.";
-          return signalPassFailure();
+          return mlir::failure();
         }
         mlir::Operation *defOp = v.getDefiningOp();
         if (!planSet.contains(defOp)) {
@@ -3278,7 +3385,7 @@ struct StablehloToFabricPass
                  "absorbed by a higher-level pattern matcher. The "
                  "return must reference a pattern's root, not an "
                  "intermediate. See CerebrasStableHLO/COVERAGE.md.";
-          return signalPassFailure();
+          return mlir::failure();
         }
         opToReturnIdx[defOp].push_back(i);
       }
@@ -3513,6 +3620,7 @@ struct StablehloToFabricPass
     for (auto &op : *module.getBody())
       if (mlir::isa<mlir::func::FuncOp>(&op)) toErase.push_back(&op);
     for (auto *op : toErase) op->erase();
+    return mlir::success();
   }
 };
 

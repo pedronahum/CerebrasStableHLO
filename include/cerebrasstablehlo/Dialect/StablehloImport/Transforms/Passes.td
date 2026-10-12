@@ -29,6 +29,13 @@ def StablehloToFabric : Pass<"stablehlo-to-fabric", "::mlir::ModuleOp"> {
            /*default=*/"\"11,6\"",
            "Wafer fabric dims as comma-separated [W,H]. "
            "Sets the `dims` attribute of the emitted fabric.program.">,
+    Option<"loweringMode", "lowering", "std::string",
+           /*default=*/"\"\"",
+           "Which lowering to use: `patterns` (the op-by-op and fused-"
+           "pattern kernels), `generic` (per-result straight-line CSL "
+           "regions), or `auto` (patterns first, generic when they reject "
+           "the program). Empty means $CEREBRASSTABLEHLO_LOWERING, else "
+           "`auto`.">,
   ];
 }
 
