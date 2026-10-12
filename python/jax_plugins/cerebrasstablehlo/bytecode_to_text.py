@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert MLIR bytecode (stdin) to MLIR text (stdout).
+"""Convert MLIR bytecode, or pretty-printed MLIR text, (stdin) to generic-form MLIR text (stdout).
 
 Used by the CerebrasStableHLO PJRT plugin to deserialize VHLO portable
 artifacts that JAX hands us. Calls JAX's own deserializer (so we always
@@ -16,12 +16,21 @@ import sys
 
 
 def main():
-    bytecode = sys.stdin.buffer.read()
+    data = sys.stdin.buffer.read()
     from jax._src.interpreters.mlir import make_ir_context
     from jaxlib.mlir._mlir_libs import _stablehlo
 
     ctx = make_ir_context()
-    module = _stablehlo.deserialize_portable_artifact(ctx, bytecode)
+    if data[:4] == b"ML\xefR":
+        # VHLO portable artifact (what JAX serializes).
+        module = _stablehlo.deserialize_portable_artifact(ctx, data)
+    else:
+        # MLIR text in the dialects' custom (pretty) syntax, as a frontend
+        # that emits StableHLO text directly (e.g. Tlaloc) sends it. Parse
+        # it with JAX's registered stablehlo/chlo/sdy dialects so the
+        # generic-form print below works the same way.
+        from jaxlib.mlir import ir
+        module = ir.Module.parse(data.decode("utf-8"), context=ctx)
     # Print in generic operation form so unregistered-dialect ops parse
     # through allowUnknownOperations() on our side.
     text = module.operation.get_asm(print_generic_op_form=True)

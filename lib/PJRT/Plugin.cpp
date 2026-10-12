@@ -46,6 +46,8 @@
 #include <optional>
 #include <string>
 #include <sys/wait.h>
+#include <dlfcn.h>
+#include <unistd.h>
 #include <unistd.h>
 #include <vector>
 
@@ -4294,10 +4296,53 @@ bool looksLikeMlirBytecode(const char *data, size_t n) {
 // Shell out to the JAX-side bytecode_to_text.py helper. Pipes the bytecode
 // to its stdin and reads MLIR text from stdout. Returns the text on success
 // or an empty string on failure (with `err` populated).
+// The repository root, from this plugin library's own path
+// (<repo>/build/lib/PJRT/libPJRTCerebrasStableHLO.dylib), or "" if unknown.
+std::string pluginRepoRoot() {
+  Dl_info info;
+  if (!dladdr(reinterpret_cast<void *>(&pluginRepoRoot), &info) ||
+      !info.dli_fname)
+    return "";
+  std::string path = info.dli_fname;
+  for (int up = 0; up < 4; ++up) {
+    size_t slash = path.rfind('/');
+    if (slash == std::string::npos) return "";
+    path.resize(slash);
+  }
+  return path;
+}
+
+// Helper locations: the env vars the JAX entry point sets, else the repo's
+// own `.venv` Python and in-tree script (for frontends that load the plugin
+// directly, e.g. Tlaloc).
+std::string helperPython() {
+  if (const char *e = std::getenv("CEREBRASSTABLEHLO_PYTHON")) return e;
+  std::string root = pluginRepoRoot();
+  std::string py = root + "/.venv/bin/python";
+  return (!root.empty() && ::access(py.c_str(), X_OK) == 0) ? py : "";
+}
+
+std::string helperScript() {
+  if (const char *e = std::getenv("CEREBRASSTABLEHLO_BYTECODE_TO_TEXT"))
+    return e;
+  std::string root = pluginRepoRoot();
+  std::string script =
+      root + "/python/jax_plugins/cerebrasstablehlo/bytecode_to_text.py";
+  return (!root.empty() && ::access(script.c_str(), R_OK) == 0) ? script : "";
+}
+
+// MLIR text that uses a dialect's custom (pretty) syntax — `%0 =
+// stablehlo.add ...` — rather than the generic form our parser reads.
+bool looksLikePrettyStablehlo(llvm::StringRef text) {
+  return text.contains("= stablehlo.") || text.contains("= chlo.");
+}
+
 std::string runBytecodeToText(const char *bytecode, size_t n,
                               std::string &err) {
-  const char *py = std::getenv("CEREBRASSTABLEHLO_PYTHON");
-  const char *script = std::getenv("CEREBRASSTABLEHLO_BYTECODE_TO_TEXT");
+  std::string pyPath = helperPython();
+  std::string scriptPath = helperScript();
+  const char *py = pyPath.empty() ? nullptr : pyPath.c_str();
+  const char *script = scriptPath.empty() ? nullptr : scriptPath.c_str();
   if (!py || !script) {
     err = "VHLO bytecode received but CEREBRASSTABLEHLO_PYTHON / "
           "CEREBRASSTABLEHLO_BYTECODE_TO_TEXT env vars are not set "
@@ -4380,6 +4425,17 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
       return makeError(PJRT_Error_Code_INVALID_ARGUMENT,
                        "Compile: VHLO bytecode → MLIR text conversion "
                        "failed: " + err);
+    source = source_owned;
+  } else if (looksLikePrettyStablehlo(source)) {
+    // Pretty-printed StableHLO (a frontend emitting text directly): the
+    // helper parses it with the real dialects and prints the generic form.
+    std::string err;
+    source_owned = runBytecodeToText(args->program->code,
+                                     args->program->code_size, err);
+    if (source_owned.empty())
+      return makeError(PJRT_Error_Code_INVALID_ARGUMENT,
+                       "Compile: pretty-printed StableHLO → generic MLIR "
+                       "conversion failed: " + err);
     source = source_owned;
   }
 
