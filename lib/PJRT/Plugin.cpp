@@ -1048,6 +1048,7 @@ size_t elementBytes(PJRT_Buffer_Type t) {
   case PJRT_Buffer_Type_PRED:
   case PJRT_Buffer_Type_S8:
   case PJRT_Buffer_Type_U8:
+  case PJRT_Buffer_Type_F8E4M3FN:
     return 1;
   case PJRT_Buffer_Type_S16:
   case PJRT_Buffer_Type_U16:
@@ -4484,10 +4485,14 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
       } catch (...) { /* skip non-conforming names */ }
     }
     auto simType = [](const std::string &d) {
-      return d == "i32"    ? PJRT_Buffer_Type_S32
-             : d == "pred" ? PJRT_Buffer_Type_PRED
-             : d == "f64"  ? PJRT_Buffer_Type_F64
-                           : PJRT_Buffer_Type_F32;
+      return d == "i32"        ? PJRT_Buffer_Type_S32
+             : d == "pred"     ? PJRT_Buffer_Type_PRED
+             : d == "f64"      ? PJRT_Buffer_Type_F64
+             : d == "bf16"     ? PJRT_Buffer_Type_BF16
+             : d == "f8e4m3fn" ? PJRT_Buffer_Type_F8E4M3FN
+             : d == "i8"       ? PJRT_Buffer_Type_S8
+             : d == "u8"       ? PJRT_Buffer_Type_U8
+                               : PJRT_Buffer_Type_F32;
     };
     const auto &art = loaded->sim_artifact;
     if (!art.jaxInputs.empty() || !art.jaxOutputs.empty()) {

@@ -85,6 +85,26 @@ bool f64AsF32() {
   return !(e && std::string(e) == "error");
 }
 
+/// Narrow element types (DESIGN.md §3.4, "Narrow types"): computed in the
+/// device word of their family and rounded back after every op that makes
+/// new values. bf16, f8E4M3FN and f4E2M1FN live in f32 words holding values
+/// the type can represent exactly; i8 / ui8 in i32 words holding the value
+/// sign- / zero-extended.
+enum class NK { None, BF16, F8E4M3FN, F4E2M1FN, I8, U8 };
+
+NK nkOf(mlir::Type t) {
+  if (t.isBF16())
+    return NK::BF16;
+  if (mlir::isa<mlir::Float8E4M3FNType>(t))
+    return NK::F8E4M3FN;
+  if (mlir::isa<mlir::Float4E2M1FNType>(t))
+    return NK::F4E2M1FN;
+  if (auto it = mlir::dyn_cast<mlir::IntegerType>(t))
+    if (it.getWidth() == 8)
+      return it.isUnsigned() ? NK::U8 : NK::I8;
+  return NK::None;
+}
+
 std::optional<ET> etOf(mlir::Type t) {
   if (t.isF32() || (t.isF64() && f64AsF32()))
     return ET::F32;
@@ -92,6 +112,17 @@ std::optional<ET> etOf(mlir::Type t) {
     return ET::I32;
   if (t.isInteger(1))
     return ET::I1;
+  switch (nkOf(t)) {
+  case NK::BF16:
+  case NK::F8E4M3FN:
+  case NK::F4E2M1FN:
+    return ET::F32;
+  case NK::I8:
+  case NK::U8:
+    return ET::I32;
+  case NK::None:
+    break;
+  }
   return std::nullopt;
 }
 
@@ -102,7 +133,42 @@ std::string hostDtype(mlir::Type t) {
     return "f64";
   if (t.isF32())
     return "f32";
+  switch (nkOf(t)) {
+  case NK::BF16:
+    return "bf16";
+  case NK::F8E4M3FN:
+    return "f8e4m3fn";
+  case NK::F4E2M1FN:
+    return "f4e2m1fn";
+  case NK::I8:
+    return "i8";
+  case NK::U8:
+    return "u8";
+  case NK::None:
+    break;
+  }
   return t.isInteger(1) ? "pred" : "i32";
+}
+
+/// The scalar expression rounding `x` (a device word) to the narrow type:
+/// round-to-nearest-even for the floats (f8E4M3FN, which has no infinity,
+/// gives NaN past 448, as XLA's convert does), two's-complement wrap for the
+/// integers. Empty when the type has no rounding the device implements.
+std::string snapExpr(NK k, const std::string &x) {
+  switch (k) {
+  case NK::BF16:
+    return "sh_rbf16(" + x + ")";
+  case NK::F8E4M3FN:
+    return "sh_rf8e4m3(" + x + ")";
+  case NK::I8:
+    return "sh_wrapi8(" + x + ")";
+  case NK::U8:
+    return "(" + x + " & 0xff)";
+  case NK::F4E2M1FN:
+  case NK::None:
+    break;
+  }
+  return "";
 }
 
 std::string typeStr(mlir::Type t) {
@@ -114,6 +180,7 @@ std::string typeStr(mlir::Type t) {
 
 struct TT {
   ET et = ET::F32;
+  NK nk = NK::None;
   std::vector<int64_t> shape;
   int64_t n = 1;
 };
@@ -475,6 +542,80 @@ fn sh_clampi(x: i32, hi: i32) i32 {
   if (x > hi) { return hi; }
   return x;
 }
+// Narrow element types (bf16, f8E4M3FN, f4E2M1FN, i8, ui8): values live in
+// f32 / i32 words and are rounded back to the type after every op that
+// makes new ones (GenericLowering.cpp, snapExpr).
+// bf16: round to nearest even; NaN stays a quiet NaN.
+fn sh_rbf16(x: f32) f32 {
+  const b = @bitcast(u32, x);
+  if ((b & 0x7fffffff) > 0x7f800000) { return @bitcast(f32, (b | 0x00400000) & 0xffff0000); }
+  return @bitcast(f32, (b + 0x7fff + ((b >> 16) & 1)) & 0xffff0000);
+}
+// f8E4M3FN: round to nearest even (subnormals are multiples of 2^-9); no
+// infinity, so anything rounding past 448 (and +-inf) is NaN. A NaN keeps
+// the sign (0x7f / 0xff).
+fn sh_rf8e4m3(x: f32) f32 {
+  const b = @bitcast(u32, x);
+  if (sh_isnan(x)) { return @bitcast(f32, 0x7fc00000 | (b & 0x80000000)); }
+  const ab = b & 0x7fffffff;
+  const a = @bitcast(f32, ab);
+  var r: f32 = 0.0;
+  if (a < 0.015625) {
+    var lo = math.floor_f32(a * 512.0);
+    const fr = a * 512.0 - lo;
+    if (fr > 0.5 or (fr == 0.5 and sh_nef(math.floor_f32(lo * 0.5) * 2.0, lo))) { lo = lo + 1.0; }
+    r = lo * 0.001953125;
+  } else {
+    r = @bitcast(f32, (ab + 0x7ffff + ((ab >> 20) & 1)) & 0xfff00000);
+    if (r > 448.0) { return @bitcast(f32, 0x7fc00000 | (b & 0x80000000)); }
+  }
+  return @bitcast(f32, @bitcast(u32, r) | (b & 0x80000000));
+}
+// The f32 value of an f8E4M3FN byte (the low 8 bits of `x`).
+fn sh_dec_e4m3(x: i32) f32 {
+  const u = @bitcast(u32, x) & 0xff;
+  const e = (u >> 3) & 0xf;
+  const m = u & 7;
+  var v: f32 = 0.0;
+  if (e == 15 and m == 7) { return @bitcast(f32, 0x7fc00000 | ((u & 0x80) << 24)); }
+  if (e == 0) { v = @as(f32, @bitcast(i32, m)) * 0.001953125; }
+  else { v = @bitcast(f32, ((e + 120) << 23) | (m << 20)); }
+  if ((u & 0x80) != 0) { return -v; }
+  return v;
+}
+// The f8E4M3FN byte (0..255) of a value, rounded to nearest even first.
+fn sh_enc_e4m3(x: f32) i32 {
+  const r = sh_rf8e4m3(x);
+  const sg = (@bitcast(u32, x) >> 24) & 0x80;
+  if (sh_isnan(r)) { return @bitcast(i32, sg | 0x7f); }
+  const a = @bitcast(u32, r) & 0x7fffffff;
+  var code: u32 = 0;
+  if (a >= 0x3c800000) { code = (((a >> 23) - 120) << 3) | ((a >> 20) & 7); }
+  else { code = @bitcast(u32, @as(i32, @bitcast(f32, a) * 512.0)); }
+  return @bitcast(i32, sg | code);
+}
+// The f32 value of an f4E2M1FN code (the low 4 bits of `x`).
+fn sh_dec_e2m1(x: i32) f32 {
+  const u = @bitcast(u32, x) & 0xf;
+  const e = (u >> 1) & 3;
+  var v: f32 = 0.0;
+  if (e == 0) { v = @as(f32, @bitcast(i32, u & 1)) * 0.5; }
+  else { v = @bitcast(f32, ((e + 126) << 23) | ((u & 1) << 22)); }
+  if ((u & 8) != 0) { return -v; }
+  return v;
+}
+fn sh_wrapi8(x: i32) i32 {
+  const lo = x & 0xff;
+  if (lo >= 128) { return lo - 256; }
+  return lo;
+}
+// Float to a narrow integer: truncated, saturated to [lo, hi], NaN to 0.
+fn sh_f2isat(x: f32, lo: f32, hi: f32) i32 {
+  if (sh_isnan(x)) { return 0; }
+  if (x <= lo) { return @as(i32, lo); }
+  if (x >= hi) { return @as(i32, hi); }
+  return @as(i32, x);
+}
 // Special functions (chlo.lgamma / digamma / polygamma), expanded the way
 // XLA legalizes them: Lanczos (g = 7, n = 9) with the reflection formula
 // below 0.5, and the Hurwitz zeta by Euler-Maclaurin for polygamma.
@@ -612,6 +753,10 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
   };
   ET t = aet.empty() ? ret : aet[0];
   bool f = t == ET::F32, i = t == ET::I32, b = t == ET::I1;
+  NK snk = op->getNumOperands()
+               ? nkOf(mlir::getElementTypeOrSelf(op->getOperand(0).getType()))
+               : NK::None;
+  NK rnk = nkOf(mlir::getElementTypeOrSelf(op->getResult(0).getType()));
   auto bin = [&](const char *sym) {
     out = "(" + a[0] + " " + sym + " " + a[1] + ")";
     return true;
@@ -699,8 +844,14 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
       return unsupported("is only supported on i32");
     if (n == "shift_left")
       return call("sh_shli");
-    if (n == "shift_right_logical")
+    if (n == "shift_right_logical") {
+      // i8 lives sign-extended: shift its 8-bit pattern.
+      if (snk == NK::I8) {
+        out = "sh_shrli((" + a[0] + " & 0xff), " + a[1] + ")";
+        return true;
+      }
       return call("sh_shrli");
+    }
     return call("sh_shrai");
   }
 
@@ -840,6 +991,12 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
     if (!arity(1))
       return false;
     const std::string &x = a[0];
+    if (t == ET::F32 && (rnk == NK::I8 || rnk == NK::U8)) {
+      // Saturating, as XLA converts a float to an integer.
+      out = rnk == NK::I8 ? "sh_f2isat(" + x + ", -128.0, 127.0)"
+                          : "sh_f2isat(" + x + ", 0.0, 255.0)";
+      return true;
+    }
     if (t == ret) {
       out = x;
       return true;
@@ -865,6 +1022,20 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
       if (mlir::getElementTypeOrSelf(ty).isF64())
         return unsupported("of f64 is not supported (the device computes f64 "
                            "in f32)");
+    if (snk != NK::None || rnk != NK::None) {
+      // f8E4M3FN <-> its byte; i8 <-> ui8 (the result is wrapped after).
+      bool sByte = snk == NK::I8 || snk == NK::U8;
+      bool rByte = rnk == NK::I8 || rnk == NK::U8;
+      if (sByte && rnk == NK::F8E4M3FN)
+        out = "sh_dec_e4m3(" + a[0] + ")";
+      else if (snk == NK::F8E4M3FN && rByte)
+        out = "sh_enc_e4m3(" + a[0] + ")";
+      else if (sByte && rByte)
+        out = a[0];
+      else
+        return unsupported("between these element types is not supported");
+      return true;
+    }
     if (t == ret)
       out = a[0];
     else if (t == ET::F32 && ret == ET::I32)
@@ -1180,8 +1351,10 @@ private:
     if (!e)
       return fail("element type " + typeStr(rt.getElementType()) +
                   " is not supported (the generic lowering handles f32, f64 "
-                  "(computed in f32), i32 and i1)");
+                  "(computed in f32), bf16, f8E4M3FN, f4E2M1FN, i32, i8, ui8 "
+                  "and i1)");
     t.et = *e;
+    t.nk = nkOf(rt.getElementType());
     t.shape.assign(rt.getShape().begin(), rt.getShape().end());
     t.n = 1;
     for (int64_t d : t.shape)
@@ -1218,6 +1391,8 @@ private:
   bool lowerSort(mlir::Operation *op, const std::string &ind,
                  llvm::DenseSet<mlir::Value> &dying);
   bool lowerReduceWindow(mlir::Operation *op, const std::string &ind);
+  bool lowerUnpackBitcast(mlir::Operation *op, const std::string &ind);
+  bool snapResults(mlir::Operation *op, const std::string &ind);
   bool lowerConvolution(mlir::Operation *op, const std::string &ind);
   llvm::DenseMap<unsigned, std::string> inputPtr;
   /// Region header (host-input pointers), emitted before `code`.
@@ -1306,7 +1481,7 @@ bool PeGen::regionScalar(mlir::Region &r, llvm::ArrayRef<std::string> args,
         if (!constF32(da.getSplatValue<llvm::APFloat>(), fv, ce))
           return fail(ce);
         expr = f32Lit(fv);
-      } else if (rt.et == ET::I32)
+      } else if (rt.et == ET::I32 && rt.nk != NK::U8)
         expr = i32Lit(da.getSplatValue<llvm::APInt>().getSExtValue());
       else
         expr = i32Lit(da.getSplatValue<llvm::APInt>().getZExtValue());
@@ -1366,7 +1541,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
         if (!constF32(da.getSplatValue<llvm::APFloat>(), fv, ce))
           return fail(ce);
         lit = f32Lit(fv);
-      } else if (t.et == ET::I32)
+      } else if (t.et == ET::I32 && t.nk != NK::U8)
         lit = i32Lit(da.getSplatValue<llvm::APInt>().getSExtValue());
       else
         lit = i32Lit(da.getSplatValue<llvm::APInt>().getZExtValue());
@@ -1379,7 +1554,18 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
       // The host writes the captured values as the device's 32-bit words:
       // an f64 constant is narrowed here (constF32), once.
       mlir::Attribute value = da;
-      if (da.getElementType().isF64()) {
+      if (t.nk == NK::I8 || t.nk == NK::U8) {
+        // Narrow integers: i32 words, sign- / zero-extended.
+        std::vector<int32_t> is;
+        is.reserve(t.n);
+        for (const llvm::APInt &ap : da.getValues<llvm::APInt>())
+          is.push_back((int32_t)(t.nk == NK::U8 ? ap.getZExtValue()
+                                                : ap.getSExtValue()));
+        auto it = mlir::RankedTensorType::get(
+            da.getType().getShape(),
+            mlir::IntegerType::get(op->getContext(), 32));
+        value = mlir::DenseElementsAttr::get(it, llvm::ArrayRef<int32_t>(is));
+      } else if (da.getElementType().isF64() || t.nk != NK::None) {
         std::vector<float> fs;
         fs.reserve(t.n);
         for (const llvm::APFloat &ap : da.getValues<llvm::APFloat>()) {
@@ -1410,10 +1596,27 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
   if (op->getNumResults() < 1)
     return fail("op '" + nm.str() + "' has no results");
 
+  if (nm == "stablehlo.bitcast_convert" &&
+      mlir::cast<mlir::ShapedType>(op->getResult(0).getType()).getRank() !=
+          mlir::cast<mlir::ShapedType>(op->getOperand(0).getType())
+              .getRank())
+    return lowerUnpackBitcast(op, ind);
+
   if (isElementwise(nm)) {
     TT t;
     if (!typeOf(op->getResult(0), t))
       return false;
+    // A narrow result is rounded to its type in the same expression.
+    bool exact = nm == "stablehlo.select" || nm == "stablehlo.maximum" ||
+                 nm == "stablehlo.minimum" || nm == "stablehlo.clamp";
+    auto rnd = [&](const std::string &e) {
+      return t.nk == NK::None || exact ? e : snapExpr(t.nk, e);
+    };
+    if (t.nk != NK::None && !exact && snapExpr(t.nk, "x").empty())
+      return fail("'" + nm.str() + "' producing " +
+                  typeStr(mlir::getElementTypeOrSelf(op->getResult(0))) +
+                  " is not supported (f4E2M1FN values only come from a "
+                  "bitcast_convert of bytes)");
     std::vector<ET> aet;
     bool allSplat = true;
     for (unsigned k = 0; k < op->getNumOperands(); ++k) {
@@ -1438,7 +1641,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     if (allSplat) {
       if (!scalarExpr(op, sa, aet, t.et, expr, e2))
         return fail(e2);
-      vals[op->getResult(0)] = splatOf(t, expr, ind);
+      vals[op->getResult(0)] = splatOf(t, rnd(expr), ind);
       return true;
     }
     // In place: a same-size operand that dies here can hand its buffer to
@@ -1466,7 +1669,8 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
                ok = false;
                return;
              }
-             code += in2 + sto(r.p, linear(iv, ost)) + " = " + ex + ";\n";
+             code += in2 + sto(r.p, linear(iv, ost)) + " = " + rnd(ex) +
+                     ";\n";
            });
       if (!ok)
         return fail(e2);
@@ -1475,6 +1679,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     }
     if (!scalarExpr(op, sa, aet, t.et, expr, e2))
       return fail(e2);
+    expr = rnd(expr);
     if (t.n == 1) {
       code += ind + r.p + "[0] = " + expr + ";\n";
     } else {
@@ -2996,6 +3201,86 @@ bool PeGen::lowerConvolution(mlir::Operation *op, const std::string &ind) {
   return true;
 }
 
+/// Rounds the narrow-typed results of an op that makes new values (a dot,
+/// a reduction, a convolution, iota, a scatter combiner, ...) back to their
+/// type, in place: the op computed them in f32 / i32 (XLA's convention for
+/// bf16 dots and reductions: accumulate wide, round the result). Elementwise
+/// ops round inline; ops that only move or select values need nothing.
+bool PeGen::snapResults(mlir::Operation *op, const std::string &ind) {
+  llvm::StringRef nm = op->getName().getStringRef();
+  static const char *kMoves[] = {
+      "stablehlo.constant", "stablehlo.reshape", "stablehlo.broadcast_in_dim",
+      "stablehlo.transpose", "stablehlo.slice", "stablehlo.reverse",
+      "stablehlo.pad", "stablehlo.concatenate", "stablehlo.gather",
+      "stablehlo.dynamic_slice", "stablehlo.dynamic_update_slice",
+      "stablehlo.sort", "stablehlo.while", "stablehlo.if", "stablehlo.case",
+      "stablehlo.bitcast_convert"};
+  if (isElementwise(nm))
+    return true;
+  for (const char *m : kMoves)
+    if (nm == m)
+      return true;
+  for (mlir::Value r : op->getResults()) {
+    auto it = vals.find(r);
+    if (it == vals.end() || it->second.t.nk == NK::None)
+      continue;
+    PV v = it->second;
+    std::string e = snapExpr(v.t.nk, "x");
+    if (e.empty())
+      return fail("'" + nm.str() + "' producing " +
+                  typeStr(mlir::getElementTypeOrSelf(r.getType())) +
+                  " is not supported (f4E2M1FN values only come from a "
+                  "bitcast_convert of bytes)");
+    if (v.splat) {
+      vals[r] = splatOf(v.t, snapExpr(v.t.nk, v.s), ind);
+      continue;
+    }
+    if (!isPlain(v))
+      return fail("internal error: rounding a view result of '" + nm.str() +
+                  "'");
+    if (v.t.n == 1)
+      code += ind + v.p + "[0] = " + snapExpr(v.t.nk, v.p + "[0]") + ";\n";
+    else
+      code += ind + forRange(v.t.n) + " |xe| {\n" + ind + "  " +
+              sto(v.p, "xe") + " = " + snapExpr(v.t.nk, v.p + "[xe]") +
+              ";\n" + ind + "}\n";
+  }
+  return true;
+}
+
+/// A bitcast_convert that widens the rank: each byte (ui8 / i8) unpacks into
+/// two f4E2M1FN values, low nibble first.
+bool PeGen::lowerUnpackBitcast(mlir::Operation *op, const std::string &ind) {
+  TT t;
+  if (!typeOf(op->getResult(0), t))
+    return false;
+  PV in = vals.lookup(op->getOperand(0));
+  std::vector<int64_t> want = in.t.shape;
+  want.push_back(2);
+  if ((in.t.nk != NK::U8 && in.t.nk != NK::I8) || t.nk != NK::F4E2M1FN ||
+      t.shape != want)
+    return fail("stablehlo.bitcast_convert from " +
+                typeStr(op->getOperand(0).getType()) + " to " +
+                typeStr(op->getResult(0).getType()) +
+                " is not supported (only bytes to pairs of f4E2M1FN)");
+  auto ost = stridesOf(t.shape);
+  PV r = newBuf(t);
+  nest(in.t.shape, ind,
+       [&](const std::vector<std::string> &iv, const std::string &in2) {
+         std::string x = fresh("xs");
+         code += in2 + "const " + x + ": u32 = @bitcast(u32, " + atv(in, iv) +
+                 ");\n";
+         for (int j = 0; j < 2; ++j) {
+           std::vector<std::string> ov = iv;
+           ov.push_back(std::to_string(j));
+           code += in2 + sto(r.p, linear(ov, ost)) + " = sh_dec_e2m1(" +
+                   "@bitcast(i32, " + x + (j ? " >> 4" : "") + "));\n";
+         }
+       });
+  vals[op->getResult(0)] = r;
+  return true;
+}
+
 /// Every value `op` reads: its operands and the values its regions use that
 /// are defined outside it (a while body may read outer values directly).
 static void forEachUse(mlir::Operation *op,
@@ -3037,7 +3322,7 @@ bool PeGen::lowerSeq(llvm::ArrayRef<mlir::Operation *> ops,
     });
     llvm::DenseSet<mlir::Value> wasDying = dying;
     code += ind + "// " + op->getName().getStringRef().str() + "\n";
-    if (!lowerOp(op, ind, dying))
+    if (!lowerOp(op, ind, dying) || !snapResults(op, ind))
       return false;
     if (viewMisuse)
       return fail("internal error: a strided view reached flat indexing in "
@@ -3467,18 +3752,26 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
   for (mlir::BlockArgument ba : body.getArguments()) {
     auto rt = mlir::dyn_cast<mlir::RankedTensorType>(ba.getType());
     std::optional<ET> e = rt ? etOf(rt.getElementType()) : std::nullopt;
-    if (!rt || !rt.hasStaticShape() || !e) {
+    if (!rt || !rt.hasStaticShape() || !e ||
+        nkOf(rt.getElementType()) == NK::F4E2M1FN) {
       err = "argument element type " +
             (rt ? typeStr(rt.getElementType()) : typeStr(ba.getType())) +
             " is not supported (argument " +
             std::to_string(ba.getArgNumber()) + ": " + typeStr(ba.getType()) +
             "; the generic lowering takes static-shape f32, f64 (computed "
-            "in f32), i32 and i1 tensors)";
+            "in f32), bf16, f8E4M3FN, i32, i8, ui8 and i1 tensors)";
       return mlir::failure();
     }
     argMeta.push_back({*e, {rt.getShape().begin(), rt.getShape().end()}});
     argDtype.push_back(hostDtype(rt.getElementType()));
   }
+
+  for (mlir::Value r : ret.getOperands())
+    if (nkOf(mlir::getElementTypeOrSelf(r.getType())) == NK::F4E2M1FN) {
+      err = "result element type f4E2M1FN is not supported (the host side "
+            "stages bf16, f8E4M3FN, i8 and ui8 but no sub-byte types)";
+      return mlir::failure();
+    }
 
   std::vector<PeGen> pes;
   pes.reserve(ret.getNumOperands());

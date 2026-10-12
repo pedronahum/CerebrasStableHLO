@@ -2,11 +2,13 @@
 #include "Simulator.h"
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <set>
 #include <sstream>
 #include <string>
@@ -192,6 +194,122 @@ std::string parseManifest(const std::string &manifestPath, Artifact &art) {
 std::string getEnvOr(const char *name, const std::string &fallback) {
   if (const char *e = std::getenv(name)) return e;
   return fallback;
+}
+
+/// Bytes per element of a jax_meta.json host dtype.
+size_t hostElementBytes(const std::string &dt) {
+  if (dt == "f64")
+    return 8;
+  if (dt == "bf16")
+    return 2;
+  if (dt == "pred" || dt == "i8" || dt == "u8" || dt == "f8e4m3fn")
+    return 1;
+  return 4;
+}
+
+bool isNarrowHostDtype(const std::string &dt) {
+  return dt == "bf16" || dt == "f8e4m3fn" || dt == "i8" || dt == "u8";
+}
+
+float f32FromBits(uint32_t b) {
+  float f;
+  std::memcpy(&f, &b, 4);
+  return f;
+}
+uint32_t bitsOfF32(float f) {
+  uint32_t b;
+  std::memcpy(&b, &f, 4);
+  return b;
+}
+
+/// The f32 value of an f8E4M3FN byte.
+float f8e4m3fnToF32(uint8_t v) {
+  uint32_t e = (v >> 3) & 0xf, m = v & 7;
+  float r;
+  if (e == 15 && m == 7)
+    r = std::numeric_limits<float>::quiet_NaN();
+  else if (e == 0)
+    r = (float)m / 512.0f;
+  else
+    r = f32FromBits(((e + 120) << 23) | (m << 20));
+  return (v & 0x80) ? -r : r;
+}
+
+/// The f8E4M3FN byte nearest `f` (ties to even); NaN past 448 (the type has
+/// no infinity), as XLA's convert gives it.
+uint8_t f32ToF8e4m3fn(float f) {
+  uint32_t b = bitsOfF32(f);
+  uint8_t sg = (b >> 24) & 0x80;
+  if (std::isnan(f))
+    return sg | 0x7f;
+  uint32_t a = b & 0x7fffffff;
+  float af = f32FromBits(a);
+  uint32_t code;
+  if (af < 0.015625f) {
+    double t = (double)af * 512.0;
+    double lo = std::floor(t), fr = t - lo;
+    uint32_t q = (uint32_t)lo;
+    if (fr > 0.5 || (fr == 0.5 && (q & 1)))
+      ++q;
+    code = q; // 8 is the smallest normal's code
+  } else {
+    uint32_t r = (a + 0x7ffff + ((a >> 20) & 1)) & 0xfff00000;
+    if (f32FromBits(r) > 448.0f)
+      return sg | 0x7f;
+    code = (((r >> 23) - 120) << 3) | ((r >> 20) & 7);
+  }
+  return sg | (uint8_t)code;
+}
+
+/// bf16 / f8E4M3FN / i8 / ui8 host bytes as the device's 32-bit words.
+std::vector<uint32_t> narrowToWords(const std::string &dt,
+                                    const std::vector<uint8_t> &bytes) {
+  std::vector<uint32_t> w;
+  if (dt == "bf16") {
+    w.resize(bytes.size() / 2);
+    for (size_t k = 0; k < w.size(); ++k) {
+      uint16_t h;
+      std::memcpy(&h, bytes.data() + 2 * k, 2);
+      w[k] = (uint32_t)h << 16;
+    }
+    return w;
+  }
+  w.resize(bytes.size());
+  for (size_t k = 0; k < bytes.size(); ++k) {
+    if (dt == "f8e4m3fn")
+      w[k] = bitsOfF32(f8e4m3fnToF32(bytes[k]));
+    else if (dt == "i8")
+      w[k] = (uint32_t)(int32_t)(int8_t)bytes[k];
+    else
+      w[k] = bytes[k];
+  }
+  return w;
+}
+
+/// The device's 32-bit words back as bf16 / f8E4M3FN / i8 / ui8 host bytes.
+/// The device keeps these values representable, so the float narrowing is
+/// exact (it still rounds to nearest even, and keeps NaN a NaN).
+std::vector<uint8_t> wordsToNarrow(const std::string &dt,
+                                   const std::vector<uint8_t> &words) {
+  size_t n = words.size() / 4;
+  std::vector<uint8_t> out(n * hostElementBytes(dt));
+  for (size_t k = 0; k < n; ++k) {
+    uint32_t w;
+    std::memcpy(&w, words.data() + 4 * k, 4);
+    if (dt == "bf16") {
+      uint16_t h;
+      if ((w & 0x7fffffff) > 0x7f800000)
+        h = (uint16_t)((w >> 16) | 0x40);
+      else
+        h = (uint16_t)((w + 0x7fff + ((w >> 16) & 1)) >> 16);
+      std::memcpy(out.data() + 2 * k, &h, 2);
+    } else if (dt == "f8e4m3fn") {
+      out[k] = f32ToF8e4m3fn(f32FromBits(w));
+    } else {
+      out[k] = (uint8_t)(w & 0xff);
+    }
+  }
+  return out;
 }
 
 } // namespace
@@ -395,7 +513,7 @@ std::string execute(const Artifact &art,
       const std::string &dt = art.jaxInputs[i].hostDtype;
       size_t elems = 1;
       for (int64_t d : art.jaxInputs[i].shape) elems *= (size_t)d;
-      size_t want = elems * (dt == "f64" ? 8 : dt == "pred" ? 1 : 4);
+      size_t want = elems * hostElementBytes(dt);
       if (inputs[i].size() != want)
         return "simulator execute: argument " + std::to_string(i) + " has " +
                std::to_string(inputs[i].size()) + " bytes; its " + dt +
@@ -420,6 +538,16 @@ std::string execute(const Artifact &art,
       std::vector<int32_t> words(inputs[i].size());
       for (size_t k = 0; k < inputs[i].size(); ++k)
         words[k] = inputs[i][k] ? 1 : 0;
+      f.write(reinterpret_cast<const char *>(words.data()),
+              (std::streamsize)(words.size() * 4));
+      continue;
+    }
+    // Narrow types travel as the device's 32-bit words: bf16 / f8E4M3FN
+    // widened to the f32 of the same value, i8 / ui8 sign- / zero-extended.
+    if (i < art.jaxInputs.size() &&
+        isNarrowHostDtype(art.jaxInputs[i].hostDtype)) {
+      std::vector<uint32_t> words =
+          narrowToWords(art.jaxInputs[i].hostDtype, inputs[i]);
       f.write(reinterpret_cast<const char *>(words.data()),
               (std::streamsize)(words.size() * 4));
       continue;
@@ -490,6 +618,11 @@ std::string execute(const Artifact &art,
         std::memcpy(wide.data() + 8 * k, &d, 8);
       }
       outputs[i] = std::move(wide);
+    }
+    if (i < art.jaxOutputs.size() &&
+        isNarrowHostDtype(art.jaxOutputs[i].hostDtype)) {
+      outputs[i] = wordsToNarrow(art.jaxOutputs[i].hostDtype, outputs[i]);
+      continue;
     }
     if (i < art.jaxOutputs.size() && art.jaxOutputs[i].hostDtype == "pred") {
       std::vector<uint8_t> packed((size_t)n);
