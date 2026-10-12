@@ -4483,13 +4483,32 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
         shapeByIdx.emplace(idx, b.shape);
       } catch (...) { /* skip non-conforming names */ }
     }
-    for (auto &kv : shapeByIdx) {
-      loaded->executable->input_dims.push_back(kv.second);
-      loaded->executable->input_types.push_back(PJRT_Buffer_Type_F32);
-    }
-    for (const auto &b : loaded->sim_artifact.outputs) {
-      loaded->executable->output_dims.push_back(b.shape);
-      loaded->executable->output_types.push_back(PJRT_Buffer_Type_F32);
+    auto simType = [](const std::string &d) {
+      return d == "i32"    ? PJRT_Buffer_Type_S32
+             : d == "pred" ? PJRT_Buffer_Type_PRED
+                           : PJRT_Buffer_Type_F32;
+    };
+    const auto &art = loaded->sim_artifact;
+    if (!art.jaxInputs.empty() || !art.jaxOutputs.empty()) {
+      // Generic-lowered artifact: jax_meta.json carries the host-visible
+      // dtype and shape of every argument and result.
+      for (const auto &b : art.jaxInputs) {
+        loaded->executable->input_dims.push_back(b.shape);
+        loaded->executable->input_types.push_back(simType(b.hostDtype));
+      }
+      for (const auto &b : art.jaxOutputs) {
+        loaded->executable->output_dims.push_back(b.shape);
+        loaded->executable->output_types.push_back(simType(b.hostDtype));
+      }
+    } else {
+      for (auto &kv : shapeByIdx) {
+        loaded->executable->input_dims.push_back(kv.second);
+        loaded->executable->input_types.push_back(PJRT_Buffer_Type_F32);
+      }
+      for (const auto &b : art.outputs) {
+        loaded->executable->output_dims.push_back(b.shape);
+        loaded->executable->output_types.push_back(PJRT_Buffer_Type_F32);
+      }
     }
     loaded->executable->num_outputs = loaded->sim_artifact.outputs.size();
     auto *client = getImpl<ClientImpl>(args->client->impl);
@@ -6999,8 +7018,8 @@ pjrt_loaded_executable_execute(PJRT_LoadedExecutable_Execute_Args *args) {
       return makeError(PJRT_Error_Code_UNKNOWN, err);
     for (size_t i = 0; i < out_bytes.size(); ++i) {
       auto *clone = new BufferImpl();
-      clone->dims = loaded->sim_artifact.outputs[i].shape;
-      clone->element_type = PJRT_Buffer_Type_F32;
+      clone->dims = loaded->executable->output_dims[i];
+      clone->element_type = loaded->executable->output_types[i];
       clone->data = std::move(out_bytes[i]);
       clone->device = device_handle;
       clone->memory = memory_handle;

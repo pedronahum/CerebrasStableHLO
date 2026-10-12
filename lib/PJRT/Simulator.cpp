@@ -343,6 +343,18 @@ std::string compile(const std::string &mlirSource,
         out.capturedConstIdxs.push_back(n);
       }
     }
+    std::string ioErr;
+    if (metaJson.find("\"jax_inputs\"") != std::string::npos &&
+        !parseBufferList(metaJson, "jax_inputs", out.jaxInputs, ioErr))
+      return "jax_meta.json: " + ioErr;
+    if (metaJson.find("\"jax_outputs\"") != std::string::npos &&
+        !parseBufferList(metaJson, "jax_outputs", out.jaxOutputs, ioErr))
+      return "jax_meta.json: " + ioErr;
+    if (!out.jaxOutputs.empty() &&
+        out.jaxOutputs.size() != out.outputs.size())
+      return "jax_meta.json lists " + std::to_string(out.jaxOutputs.size()) +
+             " results but the manifest has " +
+             std::to_string(out.outputs.size());
   }
   return "";
 }
@@ -375,11 +387,20 @@ std::string execute(const Artifact &art,
   std::string outputDir = workDir + "/outputs";
   fs::create_directories(inputDir);
   fs::create_directories(outputDir);
-  // Write each JAX-supplied input under its arg-index name.
+  // Write each JAX-supplied input under its arg-index name. Booleans
+  // (one byte per element on the host) travel as one 32-bit 0/1 word.
   for (size_t i = 0; i < inputs.size(); ++i) {
     std::string name = "in" + std::to_string(i);
     std::ofstream f(inputDir + "/" + name + ".bin", std::ios::binary);
     if (!f) return "simulator: could not write input " + name;
+    if (i < art.jaxInputs.size() && art.jaxInputs[i].hostDtype == "pred") {
+      std::vector<int32_t> words(inputs[i].size());
+      for (size_t k = 0; k < inputs[i].size(); ++k)
+        words[k] = inputs[i][k] ? 1 : 0;
+      f.write(reinterpret_cast<const char *>(words.data()),
+              (std::streamsize)(words.size() * 4));
+      continue;
+    }
     f.write(reinterpret_cast<const char *>(inputs[i].data()),
             (std::streamsize)inputs[i].size());
   }
@@ -431,6 +452,15 @@ std::string execute(const Artifact &art,
       return "simulator: output " + art.outputs[i].name +
              " short read (" + std::to_string(f.gcount()) + "/" +
              std::to_string(bytes) + ")";
+    if (i < art.jaxOutputs.size() && art.jaxOutputs[i].hostDtype == "pred") {
+      std::vector<uint8_t> packed((size_t)n);
+      for (int64_t k = 0; k < n; ++k) {
+        int32_t w;
+        std::memcpy(&w, outputs[i].data() + 4 * k, 4);
+        packed[k] = w != 0;
+      }
+      outputs[i] = std::move(packed);
+    }
   }
   return "";
 }

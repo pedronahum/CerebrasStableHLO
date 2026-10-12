@@ -198,9 +198,20 @@ int main(int argc, char **argv) {
                << "\n";
         return 1;
       }
-      for (APFloat v : val.getValues<APFloat>()) {
-        float fv = v.convertToFloat();
-        bf.write(reinterpret_cast<const char *>(&fv), 4);
+      // Raw little-endian 32-bit words: f32 as is; integers (i32, and i1
+      // as 0 / 1) as int32 — the device keeps every element in one word.
+      if (isa<FloatType>(rt.getElementType())) {
+        for (APFloat v : val.getValues<APFloat>()) {
+          float fv = v.convertToFloat();
+          bf.write(reinterpret_cast<const char *>(&fv), 4);
+        }
+      } else {
+        bool isBool = rt.getElementType().isInteger(1);
+        for (const APInt &v : val.getValues<APInt>()) {
+          int32_t iv = isBool ? (int32_t)v.getZExtValue()
+                              : (int32_t)v.getSExtValue();
+          bf.write(reinterpret_cast<const char *>(&iv), 4);
+        }
       }
       bf.flush();
       // Append to the jax_meta.json captured array.
@@ -224,9 +235,34 @@ int main(int argc, char **argv) {
     sys::path::append(metaPath, "jax_meta.json");
     std::string body;
     llvm::raw_string_ostream mos(body);
+    // The generic lowering records the host-visible dtype and shape of
+    // every argument and result (the device keeps tensors flat, booleans
+    // as 32-bit words); the plugin stages buffers from these.
+    auto ioJson = [&](StringRef key) -> std::string {
+      auto arr = program->getAttrOfType<ArrayAttr>(key);
+      if (!arr)
+        return "";
+      std::string out;
+      llvm::raw_string_ostream js(out);
+      js << ",\n  \"" << key << "\": [";
+      bool first = true;
+      for (Attribute a : arr) {
+        auto d = cast<DictionaryAttr>(a);
+        js << (first ? "" : ", ") << "{\"dtype\": \""
+           << cast<StringAttr>(d.get("dtype")).getValue() << "\", \"shape\": [";
+        first = false;
+        auto sh = cast<DenseI64ArrayAttr>(d.get("shape"));
+        for (size_t i = 0; i < sh.size(); ++i)
+          js << (i ? ", " : "") << sh[i];
+        js << "]}";
+      }
+      js << "]";
+      return out;
+    };
     mos << "{\n  \"num_jax_inputs\": "
         << (numJaxInputs < 0 ? 0 : numJaxInputs) << ",\n"
-        << "  \"captured_constants\": " << capturedJson << "\n}\n";
+        << "  \"captured_constants\": " << capturedJson
+        << ioJson("jax_inputs") << ioJson("jax_outputs") << "\n}\n";
     mos.flush();
     if (failed(writeFile(metaPath, body)))
       return 1;

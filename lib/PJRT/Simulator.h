@@ -56,6 +56,13 @@ struct Artifact {
   ///   look up the right `.bin` file.
   int numJaxInputs = -1;
   std::vector<int> capturedConstIdxs;
+  /// Host-visible dtype ("f32" / "i32" / "pred") and shape of every JAX
+  /// argument and result, from jax_meta.json. Written by the generic
+  /// lowering, which keeps tensors flat on the device and booleans as
+  /// 32-bit words; empty for pattern-lowered artifacts (f32 throughout,
+  /// manifest shapes).
+  std::vector<BufferSpec> jaxInputs;
+  std::vector<BufferSpec> jaxOutputs;
   /// Directory containing `constants/in<idx>.bin` files (= the CSL
   /// output dir written by cerebrasstablehlo-translate).
   std::string cslDir;
