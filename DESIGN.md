@@ -147,8 +147,10 @@ the long tail of elementwise math — goes to a second lowering
   1]`). `scatter` and `dynamic_update_slice` take over their operand's
   array when they are its last reader — a pool buffer, or a host input
   (the host refills the inputs before every run) that no live value
-  shares — so a KV-cache write does not copy the cache. A region whose
-  data exceeds 40 KB, or whose data plus estimated code (~30 bytes per
+  shares — so a KV-cache write does not copy the cache. When the result's
+  final buffer is a pool buffer no larger than the stage output, it lives
+  in the output array itself (no final copy, no separate buffer). A
+  region whose data exceeds 40 KB, or whose data plus estimated code (~30 bytes per
   CSL line, measured on WSE-3) exceeds the 48 KB SRAM, is a typed error.
 - **Loops.** Loop counters and flat indices are i16, the PE's native
   width (a tensor over 2^15 - 1 elements is a typed error). Two cslc
@@ -165,13 +167,55 @@ the long tail of elementwise math — goes to a second lowering
   the implementation) and runs its update computation as scalar code,
   so set / add / max / multi-operand scatters share one path; operand and
   index batching dimensions are supported. Indices are i32.
-- **Control flow.** `stablehlo.while` keeps one buffer per carried value
-  on the PE. Each iteration evaluates the condition region, breaks when it
-  is false, runs the body (which may read outer values and nest loops),
-  and copies the results back into the state; a result held in another
-  carried value's buffer goes through a temporary first. The body may
-  consume its state in place, so a carried cache updated by
-  `dynamic_update_slice` is written directly.
+- **Strided views.** `broadcast_in_dim`, `transpose` and `slice` allocate
+  nothing: the result is a view `p[off + Σ i_d·stride_d]` of the
+  operand's array (stride 0 on broadcast dimensions), and views of views
+  compose. Consumers index views per dimension (elementwise ops switch
+  from one flat loop to a loop nest when an operand is strided;
+  dot_general, reduce, gather, scatter updates, dynamic slices,
+  concatenate, pad, reverse and every copy read through the same
+  accessor). A reshape keeps a contiguous view and copies a strided one.
+  A view holds a reference on the array it reads, so nothing reuses or
+  updates that array in place while the view is alive, and a view is never
+  written or handed over as a result buffer. A slice that is its
+  operand's last reader still copies its (smaller) window out, so the
+  operand's buffer is freed at once. A strided view reaching a flat index
+  is an internal typed error, not a silent wrong index.
+- **Control flow** runs on the PE, in the same straight-line CSL:
+  - `stablehlo.while` keeps one array per carried value. Each iteration
+    evaluates the condition region, breaks when it is false, runs the body
+    (which may read outer values and nest loops), and copies the results
+    back into the state; a result held in another carried value's array
+    (or a view of one) goes through a temporary first. The body may consume
+    its state in place, so a carried cache updated by
+    `dynamic_update_slice` is written directly. An init the loop reads
+    last hands its array over as the state (a scratch buffer, or a host
+    input no live value shares) instead of being copied. A *pass-through*
+    slot — the body returns its argument k unchanged as result k, which is
+    how tlaloc carries loop invariants such as a KV cache, a block table
+    or the projected q/k/v — has no state array at all: condition, body
+    and loop result read the init directly, and a reference on its array
+    keeps it from being reused while the result is alive.
+  - `stablehlo.if` / `stablehlo.case` become an if / else-if chain on the
+    predicate or index; a case index outside [0, N) runs the last branch
+    (the spec). Result arrays are allocated before the branches; each
+    branch computes its values with its own scratch (released at the end
+    of the branch, so the branches share it) and copies them in.
+  - Loops stay rolled, whether or not their trip count is known at import
+    time. Unrolling a static-trip loop multiplies the region's code, and
+    code is the scarce resource on a PE (48 KB shared with data; the
+    stage-2 tlaloc programs already hit cslc's "ran out of PE memory" when
+    LLVM unrolled small loop nests, see **Loops**). A static trip count
+    gives no codegen advantage the rolled loop lacks: the condition is a
+    handful of scalar instructions per iteration.
+  - Data-dependent loops (trip counts from runtime values, e.g. a block
+    range from a block table or sequence lengths) run the same way, on the
+    device, over device-resident state — the PE evaluates the condition
+    itself. A host-driven loop (one launch per iteration, the host reading
+    the condition back) was considered and rejected for this lowering: on
+    the simulator a launch costs about a second, and it would only help a
+    body that does not fit one PE, which needs the cone split across PEs
+    anyway (below).
 
 The pass option `lowering=auto|patterns|generic` (default: the
 `CEREBRASSTABLEHLO_LOWERING` env var, else `auto`) selects the lowering.

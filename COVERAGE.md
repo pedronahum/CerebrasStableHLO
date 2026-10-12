@@ -115,14 +115,14 @@ option `--stablehlo-to-fabric="lowering=..."`.
 | math | `exponential` `log` `sqrt` `rsqrt` `sine` `cosine` `tan` `tanh` `logistic` `exponential_minus_one` `log_plus_one` `floor` `ceil` `is_finite` | f32; CSL `<math>` plus helpers in the program prelude |
 | logic | `compare` (FLOAT / SIGNED / UNSIGNED, all six directions) `select` `clamp` | `TOTALORDER` compare loud-fails |
 | conversion | `convert` between f32 / i32 / i1, `bitcast_convert` f32 ↔ i32 | f32 → i32 truncates and saturates, NaN → 0 |
-| shape | `iota` `broadcast_in_dim` `reshape` `transpose` `slice` `pad` (edge, negative, interior) `concatenate` `reverse` | |
+| shape | `iota` `broadcast_in_dim` `reshape` `transpose` `slice` `pad` (edge, negative, interior) `concatenate` `reverse` | `broadcast_in_dim` / `transpose` / `slice` are strided views read in place (no buffer) |
 | reduction | `reduce` over any set of axes, any number of operands | the body is compiled to scalar code (sum / max / min / argmax-style compare+select bodies all work) |
 | contraction | `dot_general` with any batching and contracting dimensions | f32 or i32, accumulated in the result type |
 | indexing | `gather` `scatter` `dynamic_slice` `dynamic_update_slice` | i32 indices. gather / dynamic_slice / dynamic_update_slice clamp the start into the operand; scatter drops an update window that does not fit (as XLA does); any scatter update computation (set, add, max, multi-operand); operand / index batching dims supported |
-| control flow | `while` | state in PE buffers; any condition and body the rest of this table covers, nested loops, outer values read from the body |
+| control flow | `while` `if` `case` | rolled loops on the PE, static or data-dependent trip count; any condition and body the rest of this table covers, nested loops and branches, outer values read from regions; pass-through (loop-invariant) slots read their init in place; a case index outside [0, N) runs the last branch |
 
 Not yet: `sort`, `reduce_window`, `convolution`, the linalg ops
-(`cholesky`, `triangular_solve`), `case` / `if`, `chlo.*` special
+(`cholesky`, `triangular_solve`), `chlo.*` special
 functions — each a typed error naming the op. A result whose buffers
 exceed 40 KB, whose buffers plus estimated code exceed the 48 KB PE, or
 that touches a tensor of more than 2^15 - 1 elements is a typed error
@@ -151,7 +151,13 @@ tlaloc skips its two dispatch-rate tests by name —
 `test/generic_lowering_simulator_test.py` checks the generic lowering
 against JAX's CPU backend on the simulator, special values included;
 `test/indexing_simulator_test.py` does the same for gather / scatter /
-dynamic slices (negative and out-of-range indices) and `while` loops.
+dynamic slices (negative and out-of-range indices) and `while` loops;
+`test/control_flow_simulator_test.py` covers strided views (broadcast /
+transpose / slice read in place by every kind of consumer), `while`
+state handling (inits handed over, a body returning a view of its state,
+an init shared by two slots, zero-trip and data-dependent loops) and
+`case` / `if` (`lax.cond`, `lax.switch`, branches in loops and loops in
+branches).
 
 ## Flax / Flax NNX coverage
 
