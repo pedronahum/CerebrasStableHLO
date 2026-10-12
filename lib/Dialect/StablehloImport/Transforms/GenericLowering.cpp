@@ -475,6 +475,122 @@ fn sh_clampi(x: i32, hi: i32) i32 {
   if (x > hi) { return hi; }
   return x;
 }
+// Special functions (chlo.lgamma / digamma / polygamma), expanded the way
+// XLA legalizes them: Lanczos (g = 7, n = 9) with the reflection formula
+// below 0.5, and the Hurwitz zeta by Euler-Maclaurin for polygamma.
+fn sh_lgammaf(x: f32) f32 {
+  const reflect = x < 0.5;
+  var z: f32 = x - 1.0;
+  if (reflect) { z = -x; }
+  var sum: f32 = 0.99999999999980993;
+  sum = sum + 676.5203681218851 / (z + 1.0);
+  sum = sum - 1259.1392167224028 / (z + 2.0);
+  sum = sum + 771.3234287776531 / (z + 3.0);
+  sum = sum - 176.6150291621406 / (z + 4.0);
+  sum = sum + 12.507343278686905 / (z + 5.0);
+  sum = sum - 0.13857109526572012 / (z + 6.0);
+  sum = sum + 9.984369578019572e-06 / (z + 7.0);
+  sum = sum + 1.5056327351493116e-07 / (z + 8.0);
+  const t = z + 7.5;
+  const logt = 2.0149030205422647 + sh_log1pf(z / 7.5);
+  const logy = 0.91893853320467274 + (z + 0.5 - t / logt) * logt + sh_logf(sum);
+  const ax = sh_absf(x);
+  if (sh_isinf(ax)) { return @bitcast(f32, @as(u32, 0x7f800000)); }
+  if (!reflect) { return logy; }
+  // log Gamma(x) = log pi - log|sin(pi x)| - log Gamma(1 - x).
+  const frac = ax - math.floor_f32(ax);
+  var red = frac;
+  if (frac > 0.5) { red = 1.0 - frac; }
+  const den = sh_logf(math.sin_f32(3.14159265358979 * red));
+  if (!sh_isfin(den)) { return -den; }
+  return 1.1447298858494002 - den - logy;
+}
+fn sh_digammaf(x: f32) f32 {
+  // Poles at 0, -1, -2, ...
+  if (x <= 0.0 and x == math.floor_f32(x)) { return sh_nan(); }
+  const reflect = x < 0.5;
+  var z: f32 = x - 1.0;
+  if (reflect) { z = -x; }
+  var num: f32 = 0.0;
+  var den: f32 = 0.99999999999980993;
+  var zi: f32 = 0.0;
+  zi = z + 1.0;
+  num = num - 676.5203681218851 / (zi * zi);
+  den = den + 676.5203681218851 / zi;
+  zi = z + 2.0;
+  num = num - -1259.1392167224028 / (zi * zi);
+  den = den - 1259.1392167224028 / zi;
+  zi = z + 3.0;
+  num = num - 771.3234287776531 / (zi * zi);
+  den = den + 771.3234287776531 / zi;
+  zi = z + 4.0;
+  num = num - -176.6150291621406 / (zi * zi);
+  den = den - 176.6150291621406 / zi;
+  zi = z + 5.0;
+  num = num - 12.507343278686905 / (zi * zi);
+  den = den + 12.507343278686905 / zi;
+  zi = z + 6.0;
+  num = num - -0.13857109526572012 / (zi * zi);
+  den = den - 0.13857109526572012 / zi;
+  zi = z + 7.0;
+  num = num - 9.984369578019572e-06 / (zi * zi);
+  den = den + 9.984369578019572e-06 / zi;
+  zi = z + 8.0;
+  num = num - 1.5056327351493116e-07 / (zi * zi);
+  den = den + 1.5056327351493116e-07 / zi;
+  const t = z + 7.5;
+  const logt = 2.0149030205422647 + sh_log1pf(z / 7.5);
+  const y = logt + num / den - 7.0 / t;
+  if (!reflect) { return y; }
+  // psi(x) = psi(1 - x) - pi / tan(pi x).
+  const red = x + sh_absf(math.floor_f32(x + 0.5));
+  const pr = 3.14159265358979 * red;
+  return y - 3.14159265358979 * math.cos_f32(pr) / math.sin_f32(pr);
+}
+// Hurwitz zeta(s, q) = sum_k (q + k)^-s: ten terms, then the integral and
+// the Bernoulli corrections at a = q + 10.
+fn sh_zetaf(s: f32, q: f32) f32 {
+  if (s < 1.0 or sh_isnan(s) or sh_isnan(q)) { return sh_nan(); }
+  if (q <= 0.0) {
+    if (q == math.floor_f32(q)) { return @bitcast(f32, @as(u32, 0x7f800000)); }
+    if (sh_nef(s, math.floor_f32(s))) { return sh_nan(); }
+  }
+  var sum = sh_powf(q, -s);
+  var a = q;
+  var k: i16 = 0;
+  while (k < 9) {
+    a = a + 1.0;
+    sum = sum + sh_powf(a, -s);
+    k = k + 1;
+  }
+  a = a + 1.0;
+  const np = sh_powf(a, -s);
+  var total = sum + np * a / (s - 1.0);
+  const ia2 = 1.0 / (a * a);
+  var h: f32 = 0.0;
+  h = (s + 21.0) * (s + 22.0) * ia2 * (-1.3954464685812525e-19 + h);
+  h = (s + 19.0) * (s + 20.0) * ia2 * (5.5090028283602295e-18 + h);
+  h = (s + 17.0) * (s + 18.0) * ia2 * (-2.174868698558062e-16 + h);
+  h = (s + 15.0) * (s + 16.0) * ia2 * (8.586062056277845e-15 + h);
+  h = (s + 13.0) * (s + 14.0) * ia2 * (-3.3896802963225827e-13 + h);
+  h = (s + 11.0) * (s + 12.0) * ia2 * (1.338253653068468e-11 + h);
+  h = (s + 9.0) * (s + 10.0) * ia2 * (-5.284190138687493e-10 + h);
+  h = (s + 7.0) * (s + 8.0) * ia2 * (2.08767569878681e-08 + h);
+  h = (s + 5.0) * (s + 6.0) * ia2 * (-8.267195767195768e-07 + h);
+  h = (s + 3.0) * (s + 4.0) * ia2 * (3.3068783068783064e-05 + h);
+  h = (s + 1.0) * (s + 2.0) * ia2 * (-0.001388888888888889 + h);
+  total = total + np * (0.5 + s / a * (0.08333333333333333 + h));
+  return total;
+}
+// psi^(n)(x): digamma for n = 0, else (-1)^(n+1) n! zeta(n + 1, x); NaN for
+// n not a non-negative integer.
+fn sh_polygammaf(n: f32, x: f32) f32 {
+  if (sh_isnan(n) or n < 0.0 or sh_nef(n, math.floor_f32(n))) { return sh_nan(); }
+  if (n == 0.0) { return sh_digammaf(x); }
+  const fact = math.exp_f32(sh_lgammaf(n + 1.0));
+  const par = n - 2.0 * math.floor_f32(n * 0.5);
+  return (2.0 * par - 1.0) * fact * sh_zetaf(n + 1.0, x);
+}
 )CSL";
 
 std::string opShort(mlir::Operation *op) {
@@ -760,6 +876,16 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
     return true;
   }
 
+  if (n == "chlo.lgamma" || n == "chlo.digamma" || n == "chlo.polygamma") {
+    if (!arity(n == "chlo.polygamma" ? 2 : 1))
+      return false;
+    if (!f)
+      return unsupported("needs float operands");
+    return call(n == "chlo.lgamma"    ? "sh_lgammaf"
+                : n == "chlo.digamma" ? "sh_digammaf"
+                                      : "sh_polygammaf");
+  }
+
   err = "op '" + full.str() + "' is not supported by the generic lowering";
   return false;
 }
@@ -773,6 +899,9 @@ bool isElementwise(llvm::StringRef name) {
       "cosine", "tan", "tanh", "logistic", "exponential_minus_one",
       "log_plus_one", "floor", "ceil", "is_finite", "compare", "select",
       "clamp", "convert", "bitcast_convert"};
+  if (name == "chlo.lgamma" || name == "chlo.digamma" ||
+      name == "chlo.polygamma")
+    return true;
   if (!name.consume_front("stablehlo."))
     return false;
   for (const char *k : kNames)
