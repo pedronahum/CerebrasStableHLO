@@ -1088,6 +1088,8 @@ private:
                             llvm::DenseSet<mlir::Value> &dying);
   bool lowerSort(mlir::Operation *op, const std::string &ind,
                  llvm::DenseSet<mlir::Value> &dying);
+  bool lowerReduceWindow(mlir::Operation *op, const std::string &ind);
+  bool lowerConvolution(mlir::Operation *op, const std::string &ind);
   llvm::DenseMap<unsigned, std::string> inputPtr;
   /// Region header (host-input pointers), emitted before `code`.
   std::string hdr;
@@ -1804,6 +1806,10 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     return lowerTriangularSolve(op, ind, dying);
   if (nm == "stablehlo.sort")
     return lowerSort(op, ind, dying);
+  if (nm == "stablehlo.reduce_window")
+    return lowerReduceWindow(op, ind);
+  if (nm == "stablehlo.convolution")
+    return lowerConvolution(op, ind);
 
   return fail("op '" + nm.str() + "' is not supported by the generic lowering");
 }
@@ -2504,6 +2510,360 @@ bool PeGen::lowerSort(mlir::Operation *op, const std::string &ind,
   }
   for (unsigned k = 0; k < n; ++k)
     vals[op->getResult(k)] = outs[k];
+  return true;
+}
+
+/// One window tap along one dimension of reduce_window / convolution: the
+/// tap reads position `o*stride + w*wdil - lo` of the operand dilated by
+/// `dil` and padded by (lo, hi). Binds the position to a local and returns
+/// the operand index in `idx`; when the position can fall into the padding
+/// or a dilation hole, `cond` gets the test that it does not (the tap then
+/// reads the padding value instead).
+static void windowTap(std::string &code, const std::string &ind,
+                      const std::string &pos, const std::string &o,
+                      const std::string &w, int64_t stride, int64_t wdil,
+                      int64_t lo, int64_t dil, int64_t inSize, int64_t outSize,
+                      int64_t winSize, std::string &cond, std::string &idx) {
+  std::string e;
+  auto term = [&](const std::string &v, int64_t k) {
+    if (v == "0" || k == 0)
+      return;
+    e += (e.empty() ? "" : " + ") + (k == 1 ? v : v + "*" + std::to_string(k));
+  };
+  term(o, stride);
+  term(w, wdil);
+  if (lo)
+    e += (e.empty() ? std::to_string(-lo)
+                    : (lo > 0 ? " - " : " + ") + std::to_string(std::abs(lo)));
+  if (e.empty())
+    e = "0";
+  int64_t dilated = (inSize - 1) * dil + 1;
+  int64_t minPos = -lo;
+  int64_t maxPos = (outSize - 1) * stride + (winSize - 1) * wdil - lo;
+  if (dil == 1 && minPos >= 0 && maxPos <= dilated - 1) {
+    idx = e == "0" ? "0" : "(" + e + ")";
+    return;
+  }
+  code += ind + "const " + pos + ": i16 = " + e + ";\n";
+  std::string c;
+  if (minPos < 0)
+    c = pos + " >= 0";
+  if (maxPos > dilated - 1)
+    c += (c.empty() ? "" : " and ") + pos + " < " + std::to_string(dilated);
+  if (dil != 1) {
+    c += (c.empty() ? "" : " and ") + std::string("@bitcast(u16, ") + pos +
+         ") % " + std::to_string(dil) + " == 0";
+    idx = "@bitcast(i16, @bitcast(u16, " + pos + ") / " + std::to_string(dil) +
+          ")";
+  } else {
+    idx = pos;
+  }
+  if (!c.empty())
+    cond += (cond.empty() ? "" : " and ") + c;
+}
+
+/// The [rank x 2] (low, high) padding of a windowed op; zeros when absent.
+static bool readPadding(mlir::Operation *op, int64_t rank,
+                        std::vector<int64_t> &lo, std::vector<int64_t> &hi) {
+  lo.assign(rank, 0);
+  hi.assign(rank, 0);
+  mlir::Attribute a = getAttr(op, "padding");
+  if (!a)
+    return true;
+  std::vector<int64_t> p;
+  if (!readI64s(a, p) || (int64_t)p.size() != 2 * rank)
+    return false;
+  for (int64_t d = 0; d < rank; ++d) {
+    lo[d] = p[2 * d];
+    hi[d] = p[2 * d + 1];
+  }
+  return true;
+}
+
+/// A per-dimension i64 list attribute, `dflt` in every dimension when absent.
+static bool readDims(mlir::Operation *op, const char *name, int64_t rank,
+                     int64_t dflt, std::vector<int64_t> &out) {
+  mlir::Attribute a = getAttr(op, name);
+  if (!a) {
+    out.assign(rank, dflt);
+    return true;
+  }
+  return readI64s(a, out) && (int64_t)out.size() == rank;
+}
+
+/// stablehlo.reduce_window: for every result position, the reduction body
+/// folds the window's elements into the init values, in row-major window
+/// order, over the padded, base-dilated operand. A tap that lands in the
+/// padding or a dilation hole is skipped. That is XLA's behaviour; the spec
+/// text pads with the init value instead, which differs only for an init
+/// value that is not the body's identity (measured on XLA:CPU: with init
+/// 1.5 and add, every skipped tap is 1.5 less than the spec's reading).
+bool PeGen::lowerReduceWindow(mlir::Operation *op, const std::string &ind) {
+  unsigned nres = op->getNumResults();
+  if (nres == 0 || op->getNumOperands() != 2 * nres ||
+      op->getNumRegions() != 1)
+    return fail("stablehlo.reduce_window: expects N inputs, N init values "
+                "and a body");
+  std::vector<TT> rts(nres);
+  for (unsigned k = 0; k < nres; ++k)
+    if (!typeOf(op->getResult(k), rts[k]))
+      return false;
+  PV in0 = vals.lookup(op->getOperand(0));
+  const auto &ishape = in0.t.shape;
+  int64_t rank = ishape.size();
+  for (unsigned k = 0; k < nres; ++k)
+    if (vals.lookup(op->getOperand(k)).t.shape != ishape ||
+        rts[k].shape != rts[0].shape || rts[k].shape.size() != ishape.size())
+      return fail("stablehlo.reduce_window: operand / result shapes differ");
+  std::vector<int64_t> win, strides, bdil, wdil, lo, hi;
+  if (!readDims(op, "window_dimensions", rank, -1, win) ||
+      !readDims(op, "window_strides", rank, 1, strides) ||
+      !readDims(op, "base_dilations", rank, 1, bdil) ||
+      !readDims(op, "window_dilations", rank, 1, wdil) ||
+      !readPadding(op, rank, lo, hi))
+    return fail("stablehlo.reduce_window: bad window attributes");
+  const auto &oshape = rts[0].shape;
+  for (int64_t d = 0; d < rank; ++d) {
+    if (win[d] < 1 || strides[d] < 1 || bdil[d] < 1 || wdil[d] < 1)
+      return fail("stablehlo.reduce_window: bad window attributes");
+    int64_t padded = (ishape[d] - 1) * bdil[d] + 1 + lo[d] + hi[d];
+    int64_t dwin = (win[d] - 1) * wdil[d] + 1;
+    int64_t want = padded < dwin ? 0 : (padded - dwin) / strides[d] + 1;
+    if (oshape[d] != want)
+      return fail("stablehlo.reduce_window: result shape does not match the "
+                  "window attributes");
+  }
+  std::vector<PV> outs;
+  for (unsigned k = 0; k < nres; ++k)
+    outs.push_back(newBuf(rts[k]));
+  auto ost = stridesOf(oshape);
+  bool ok = true;
+  nest(oshape, ind,
+       [&](const std::vector<std::string> &ov, const std::string &in2) {
+         std::vector<std::string> accs;
+         for (unsigned k = 0; k < nres; ++k) {
+           PV init = vals.lookup(op->getOperand(nres + k));
+           accs.push_back(fresh("xr"));
+           code += in2 + "var " + accs[k] + ": " + cslTy(rts[k].et) + " = " +
+                   atv(init, zerosIdx(init)) + ";\n";
+         }
+         nest(win, in2,
+              [&](const std::vector<std::string> &wv, const std::string &in3) {
+                std::string cond;
+                std::vector<std::string> iv(rank);
+                for (int64_t d = 0; d < rank; ++d)
+                  windowTap(code, in3, fresh("xs"), ov[d], wv[d], strides[d],
+                            wdil[d], lo[d], bdil[d], ishape[d], oshape[d],
+                            win[d], cond, iv[d]);
+                // A tap in the padding or a dilation hole is skipped.
+                std::string in4 = in3;
+                if (!cond.empty()) {
+                  code += in3 + "if (" + cond + ") {\n";
+                  in4 += "  ";
+                }
+                std::vector<std::string> args = accs;
+                for (unsigned k = 0; k < nres; ++k) {
+                  PV x = vals.lookup(op->getOperand(k));
+                  std::string v = fresh("xs");
+                  code += in4 + "const " + v + ": " + cslTy(x.t.et) + " = " +
+                          atv(x, iv) + ";\n";
+                  args.push_back(v);
+                }
+                std::vector<std::string> res;
+                if (!regionScalar(op->getRegion(0), args, res, in4)) {
+                  ok = false;
+                  return;
+                }
+                if (res.size() != nres) {
+                  ok = false;
+                  err_ = "stablehlo.reduce_window: body result count mismatch";
+                  return;
+                }
+                for (unsigned k = 0; k < nres; ++k)
+                  code += in4 + accs[k] + " = " + res[k] + ";\n";
+                if (!cond.empty())
+                  code += in3 + "}\n";
+              });
+         for (unsigned k = 0; k < nres; ++k)
+           code += in2 + sto(outs[k].p, linear(ov, ost)) + " = " + accs[k] +
+                   ";\n";
+       });
+  if (!ok)
+    return false;
+  for (unsigned k = 0; k < nres; ++k)
+    vals[op->getResult(k)] = outs[k];
+  return true;
+}
+
+/// stablehlo.convolution, every attribute of the spec: window strides,
+/// padding (negative crops), lhs (base) and rhs (window) dilation, window
+/// reversal, feature_group_count and batch_group_count, any dimension
+/// layout. Each result element is one dot product over the kernel's input
+/// features and spatial window; a tap in the padding or a dilation hole
+/// contributes nothing (the spec pads with zero).
+bool PeGen::lowerConvolution(mlir::Operation *op, const std::string &ind) {
+  TT t;
+  if (!typeOf(op->getResult(0), t))
+    return false;
+  if (op->getNumOperands() != 2)
+    return fail("stablehlo.convolution expects lhs and rhs");
+  PV l = vals.lookup(op->getOperand(0));
+  PV k = vals.lookup(op->getOperand(1));
+  if (t.et == ET::I1 || l.t.et != t.et || k.t.et != t.et)
+    return fail("stablehlo.convolution: mixed or i1 element types are not "
+                "supported");
+  int64_t rank = t.shape.size();
+  if ((int64_t)l.t.shape.size() != rank || (int64_t)k.t.shape.size() != rank)
+    return fail("stablehlo.convolution: operands and result must have the "
+                "same rank");
+  // Dimension numbers: flat attributes (bytecode_to_text.py expands the
+  // #stablehlo.conv form), or a dictionary.
+  auto dn = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
+      getAttr(op, "dimension_numbers"));
+  auto get = [&](const char *name) -> mlir::Attribute {
+    return dn ? dn.get(name) : getAttr(op, name);
+  };
+  auto intOf = [&](const char *name, int64_t &o) {
+    auto a = mlir::dyn_cast_or_null<mlir::IntegerAttr>(get(name));
+    if (!a)
+      return false;
+    o = a.getInt();
+    return o >= 0 && o < rank;
+  };
+  int64_t ib, ifd, kif, kof, ob, of;
+  std::vector<int64_t> isp, ksp, osp;
+  if (!intOf("input_batch_dimension", ib) ||
+      !intOf("input_feature_dimension", ifd) ||
+      !intOf("kernel_input_feature_dimension", kif) ||
+      !intOf("kernel_output_feature_dimension", kof) ||
+      !intOf("output_batch_dimension", ob) ||
+      !intOf("output_feature_dimension", of) ||
+      !readI64s(get("input_spatial_dimensions"), isp) ||
+      !readI64s(get("kernel_spatial_dimensions"), ksp) ||
+      !readI64s(get("output_spatial_dimensions"), osp))
+    return fail("stablehlo.convolution: unrecognized dimension numbers");
+  int64_t S = isp.size();
+  if ((int64_t)ksp.size() != S || (int64_t)osp.size() != S || S + 2 != rank)
+    return fail("stablehlo.convolution: spatial dimension counts differ");
+  std::vector<int64_t> strides, ldil, rdil, lo, hi;
+  if (!readDims(op, "window_strides", S, 1, strides) ||
+      !readDims(op, "lhs_dilation", S, 1, ldil) ||
+      !readDims(op, "rhs_dilation", S, 1, rdil) ||
+      !readPadding(op, S, lo, hi))
+    return fail("stablehlo.convolution: bad window attributes");
+  std::vector<bool> rev(S, false);
+  if (mlir::Attribute ra = getAttr(op, "window_reversal")) {
+    if (auto ba = mlir::dyn_cast<mlir::DenseBoolArrayAttr>(ra)) {
+      if ((int64_t)ba.size() != S)
+        return fail("stablehlo.convolution: bad window_reversal");
+      for (int64_t d = 0; d < S; ++d)
+        rev[d] = ba[d];
+    } else if (auto ea = mlir::dyn_cast<mlir::DenseElementsAttr>(ra)) {
+      if ((int64_t)ea.getNumElements() != S)
+        return fail("stablehlo.convolution: bad window_reversal");
+      int64_t d = 0;
+      for (bool b : ea.getValues<bool>())
+        rev[d++] = b;
+    } else {
+      return fail("stablehlo.convolution: unrecognized window_reversal " +
+                  attrText(ra));
+    }
+  }
+  auto cnt = [&](const char *name, int64_t &o) {
+    mlir::Attribute a = getAttr(op, name);
+    o = 1;
+    if (!a)
+      return true;
+    auto ia = mlir::dyn_cast<mlir::IntegerAttr>(a);
+    if (!ia)
+      return false;
+    o = ia.getInt();
+    return o >= 1;
+  };
+  int64_t G, B;
+  if (!cnt("feature_group_count", G) || !cnt("batch_group_count", B))
+    return fail("stablehlo.convolution: bad group counts");
+  const auto &ls = l.t.shape, &ks = k.t.shape, &rs = t.shape;
+  int64_t N = ls[ib], Cin = ls[ifd], Kin = ks[kif], Cout = ks[kof];
+  if (G > 1 && B > 1)
+    return fail("stablehlo.convolution: feature and batch grouping together");
+  if (Cin != Kin * G || Cin % G || Cout % G || N % B || Cout % B ||
+      rs[ob] != N / B || rs[of] != Cout)
+    return fail("stablehlo.convolution: feature / batch extents do not match "
+                "the group counts");
+  for (int64_t d = 0; d < S; ++d) {
+    if (strides[d] < 1 || ldil[d] < 1 || rdil[d] < 1)
+      return fail("stablehlo.convolution: bad window attributes");
+    int64_t padded = (ls[isp[d]] - 1) * ldil[d] + 1 + lo[d] + hi[d];
+    int64_t dwin = (ks[ksp[d]] - 1) * rdil[d] + 1;
+    int64_t want = padded < dwin ? 0 : (padded - dwin) / strides[d] + 1;
+    if (rs[osp[d]] != want)
+      return fail("stablehlo.convolution: result shape does not match the "
+                  "window attributes");
+  }
+  int64_t outPerGroup = Cout / (G > 1 ? G : B);
+  std::vector<int64_t> wshape{Kin};
+  for (int64_t d = 0; d < S; ++d)
+    wshape.push_back(ks[ksp[d]]);
+  auto ost = stridesOf(rs);
+  PV r = newBuf(t);
+  nest(rs, ind,
+       [&](const std::vector<std::string> &rv, const std::string &in2) {
+         const std::string &bo = rv[ob], &fo = rv[of];
+         // The group of this output feature: its input features (feature
+         // grouping) or its input batch slice (batch grouping).
+         std::string grp;
+         if (G > 1 || B > 1) {
+           if (fo == "0") {
+             grp = "0";
+           } else {
+             grp = fresh("xs");
+             code += in2 + "const " + grp + ": i16 = @bitcast(i16, " +
+                     "@bitcast(u16, " + fo + ") / " +
+                     std::to_string(outPerGroup) + ");\n";
+           }
+         }
+         std::string bin = bo;
+         if (B > 1 && grp != "0")
+           bin = "(" + grp + "*" + std::to_string(N / B) +
+                 (bo == "0" ? "" : " + " + bo) + ")";
+         std::string acc = fresh("xr");
+         code += in2 + "var " + acc + ": " + cslTy(t.et) + " = " +
+                 zeroOf(t.et) + ";\n";
+         nest(wshape, in2,
+              [&](const std::vector<std::string> &wv, const std::string &in3) {
+                std::vector<std::string> lv(rank, "0"), kv(rank, "0");
+                lv[ib] = bin;
+                const std::string &ki = wv[0];
+                std::string fin = ki;
+                if (G > 1 && grp != "0")
+                  fin = "(" + grp + "*" + std::to_string(Kin) +
+                        (ki == "0" ? "" : " + " + ki) + ")";
+                lv[ifd] = fin;
+                kv[kif] = ki;
+                kv[kof] = fo;
+                std::string cond;
+                for (int64_t d = 0; d < S; ++d) {
+                  const std::string &w = wv[d + 1];
+                  int64_t K = ks[ksp[d]];
+                  kv[ksp[d]] = !rev[d] || K == 1
+                                   ? w
+                                   : "(" + std::to_string(K - 1) + " - " + w +
+                                         ")";
+                  windowTap(code, in3, fresh("xs"), rv[osp[d]], w,
+                            strides[d], rdil[d], lo[d], ldil[d], ls[isp[d]],
+                            rs[osp[d]], K, cond, lv[isp[d]]);
+                }
+                std::string upd = acc + " = " + acc + " + " + atv(l, lv) +
+                                  " * " + atv(k, kv) + ";";
+                if (cond.empty())
+                  code += in3 + upd + "\n";
+                else
+                  code += in3 + "if (" + cond + ") { " + upd + " }\n";
+              });
+         code += in2 + sto(r.p, linear(rv, ost)) + " = " + acc + ";\n";
+       });
+  vals[op->getResult(0)] = r;
   return true;
 }
 
