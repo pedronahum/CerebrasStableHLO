@@ -137,6 +137,39 @@ def main() -> int:
     for n, g, w in zip(names, got, want):
         check(n, g, w)
 
+    # --- while (loop state on the PE) ---------------------------------------
+    def loops(c, s, t):
+        def fill(i, acc):          # dynamic_slice + dynamic_update_slice
+            row = lax.dynamic_slice(t, (i, 0), (1, 5))
+            return lax.dynamic_update_slice(acc, row * 2.0, (5 - i, 0))
+        def swap(_, ab):           # the body returns its state permuted
+            a, b = ab
+            return b, a + b
+        def outer(i, acc):         # nested loops, outer argument in the body
+            def inner(j, a2):
+                return a2.at[j].add(t[i % 6, j] * (i + 1))
+            return lax.fori_loop(0, 4, inner, acc)
+        def cond(st):              # data-dependent trip count
+            return (st[0].sum() < 1000.0) & (st[1] < 50)
+        def grow(st):
+            return st[0] * 1.5 + 1.0, st[1] + 1
+        return (
+            lax.fori_loop(0, 6, fill, jnp.zeros((6, 5), jnp.float32)),
+            lax.fori_loop(0, 7, swap, (t[0], t[1]))[0],
+            lax.fori_loop(0, 3, outer, jnp.zeros((5,), jnp.float32)),
+            lax.while_loop(cond, grow, (jnp.abs(t[2]), jnp.int32(0)))[0],
+            lax.while_loop(cond, grow, (jnp.abs(t[2]), jnp.int32(0)))[1],
+            lax.fori_loop(0, 4, lambda i, x: jnp.roll(x, s[3]) + c[0, 0, i],
+                          t[3]),
+        )
+
+    print("\n--- while ---")
+    got, want = run(loops, cube, starts, table)
+    names = ["ds/dus loop", "permuted state", "nested loops", "while value",
+             "while count", "roll loop"]
+    for n, g, w in zip(names, got, want):
+        check(n, g, w, ulps=0.0 if n in ("ds/dus loop", "while count") else 8.0)
+
     print(f"\n{'ALL OK' if failures == 0 else f'{failures} FAILED'}")
     return 0 if failures == 0 else 1
 

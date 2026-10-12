@@ -933,11 +933,16 @@ private:
   bool lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
                          llvm::DenseSet<mlir::Value> &dying);
   llvm::DenseMap<unsigned, std::string> inputPtr;
-  /// Liveness for in-place updates: index of the op being lowered, the last
-  /// op reading each value, and the PE's result.
-  size_t curOp = 0;
-  llvm::DenseMap<mlir::Value, size_t> lastUse;
-  mlir::Value resultVal;
+  /// Region header (host-input pointers), emitted before `code`.
+  std::string hdr;
+  /// Values past their last use. An in-place update may take over an array
+  /// only when every other value sharing it is dead.
+  llvm::DenseSet<mlir::Value> deadVals;
+  bool lowerSeq(llvm::ArrayRef<mlir::Operation *> ops, const std::string &ind,
+                const llvm::DenseSet<mlir::Value> &keep,
+                const llvm::DenseSet<mlir::Value> *owned);
+  bool lowerWhile(mlir::Operation *op, const std::string &ind);
+  void copyInto(const PV &dst, const PV &src, const std::string &ind);
 };
 
 unsigned PeGen::inputOperand(unsigned hostIdx, ET et, const std::string &ind,
@@ -950,8 +955,10 @@ unsigned PeGen::inputOperand(unsigned hostIdx, ET et, const std::string &ind,
   unsigned k = operandIdx.size();
   operandIdx.push_back(hostIdx);
   ptr = "xa" + std::to_string(k);
-  code += ind + "const " + ptr + ": [*]" + cslTy(et) + " = @ptrcast([*]" +
-          cslTy(et) + ", &@@IN" + std::to_string(k) + "@@);\n";
+  // Declared at the top of the region: a captured constant first read
+  // inside a loop body is still in scope everywhere after.
+  hdr += "  const " + ptr + ": [*]" + cslTy(et) + " = @ptrcast([*]" +
+         cslTy(et) + ", &@@IN" + std::to_string(k) + "@@);\n";
   inputPtr[hostIdx] = ptr;
   return k;
 }
@@ -1555,6 +1562,8 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     return true;
   }
 
+  if (nm == "stablehlo.while")
+    return lowerWhile(op, ind);
   if (nm == "stablehlo.gather")
     return lowerGather(op, ind);
   if (nm == "stablehlo.scatter")
@@ -1582,7 +1591,12 @@ static bool dnList(mlir::DictionaryAttr d, const char *k,
   return readI64s(a, o);
 }
 static bool dnInt(mlir::DictionaryAttr d, const char *k, int64_t &o) {
-  auto a = mlir::dyn_cast_or_null<mlir::IntegerAttr>(d.get(k));
+  mlir::Attribute raw = d.get(k);
+  if (!raw) { // the printer drops a zero index_vector_dim
+    o = 0;
+    return true;
+  }
+  auto a = mlir::dyn_cast<mlir::IntegerAttr>(raw);
   if (!a)
     return false;
   o = a.getInt();
@@ -1613,7 +1627,7 @@ PV PeGen::resultFrom(const PV &src, mlir::Value srcVal, mlir::Operation *op,
   if (input)
     for (auto &kv : vals)
       if (kv.first != srcVal && !kv.second.splat && kv.second.p == src.p &&
-          (kv.first == resultVal || lastUse.lookup(kv.first) > curOp))
+          !deadVals.contains(kv.first))
         input = false;
   if (!src.splat && (pooled || input) && dying.contains(srcVal) &&
       uses == 1) {
@@ -1981,6 +1995,171 @@ bool PeGen::lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
   return true;
 }
 
+/// Every value `op` reads: its operands and the values its regions use that
+/// are defined outside it (a while body may read outer values directly).
+static void forEachUse(mlir::Operation *op,
+                       const std::function<void(mlir::Value)> &fn) {
+  for (mlir::Value o : op->getOperands())
+    fn(o);
+  op->walk([&](mlir::Operation *inner) {
+    if (inner == op)
+      return;
+    for (mlir::Value o : inner->getOperands()) {
+      mlir::Operation *owner =
+          mlir::isa<mlir::BlockArgument>(o)
+              ? mlir::cast<mlir::BlockArgument>(o).getOwner()->getParentOp()
+              : o.getDefiningOp();
+      if (!owner || !op->isAncestor(owner))
+        fn(o);
+    }
+  });
+}
+
+bool PeGen::lowerSeq(llvm::ArrayRef<mlir::Operation *> ops,
+                     const std::string &ind,
+                     const llvm::DenseSet<mlir::Value> &keep,
+                     const llvm::DenseSet<mlir::Value> *owned) {
+  // Last use of every value in this sequence. Values in `keep` (results the
+  // caller still needs) and, inside a loop body, values the body does not
+  // own (outer values and the loop state, read again next iteration) are
+  // never released here.
+  llvm::DenseMap<mlir::Value, size_t> last;
+  for (size_t k = 0; k < ops.size(); ++k)
+    forEachUse(ops[k], [&](mlir::Value v) { last[v] = k; });
+  for (size_t k = 0; k < ops.size(); ++k) {
+    mlir::Operation *op = ops[k];
+    llvm::DenseSet<mlir::Value> dying;
+    forEachUse(op, [&](mlir::Value v) {
+      if (last.lookup(v) == k && !keep.contains(v) &&
+          (!owned || owned->contains(v)))
+        dying.insert(v);
+    });
+    llvm::DenseSet<mlir::Value> wasDying = dying;
+    code += ind + "// " + op->getName().getStringRef().str() + "\n";
+    if (!lowerOp(op, ind, dying))
+      return false;
+    for (mlir::Value o : dying)
+      release(vals[o]);
+    for (mlir::Value o : wasDying)
+      deadVals.insert(o);
+  }
+  return true;
+}
+
+void PeGen::copyInto(const PV &dst, const PV &src, const std::string &ind) {
+  if (dst.t.n == 1)
+    code += ind + dst.p + "[0] = " + at(src, "0") + ";\n";
+  else
+    code += ind + forRange(dst.t.n) + " |xe| {\n" + ind + "  " +
+            sto(dst.p, "xe") + " = " + at(src, "xe") + ";\n" + ind + "}\n";
+}
+
+bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind) {
+  unsigned n = op->getNumOperands();
+  if (op->getNumRegions() != 2 || op->getNumResults() != n)
+    return fail("stablehlo.while: expects N operands, N results, cond and "
+                "body regions");
+  mlir::Region &condR = op->getRegion(0), &bodyR = op->getRegion(1);
+  if (!condR.hasOneBlock() || !bodyR.hasOneBlock())
+    return fail("stablehlo.while: regions must have one block");
+  mlir::Block &cb = condR.front(), &bb = bodyR.front();
+  if (cb.getNumArguments() != n || bb.getNumArguments() != n)
+    return fail("stablehlo.while: region argument count mismatch");
+
+  // The loop state: one buffer per carried value, filled from the inits.
+  std::vector<PV> st;
+  for (unsigned k = 0; k < n; ++k) {
+    TT t;
+    if (!typeOf(op->getResult(k), t))
+      return false;
+    PV s = newBuf(t);
+    copyInto(s, vals.lookup(op->getOperand(k)), ind);
+    st.push_back(s);
+  }
+  // Region ops and terminator; the values each region owns.
+  auto split = [&](mlir::Block &b, std::vector<mlir::Operation *> &ops,
+                   mlir::Operation *&term,
+                   llvm::DenseSet<mlir::Value> &owned) {
+    for (mlir::Operation &o : b) {
+      if (&o == b.getTerminator()) {
+        term = &o;
+        continue;
+      }
+      ops.push_back(&o);
+      for (mlir::Value r : o.getResults())
+        owned.insert(r);
+    }
+  };
+  std::vector<mlir::Operation *> cops, bops;
+  mlir::Operation *cterm = nullptr, *bterm = nullptr;
+  llvm::DenseSet<mlir::Value> cown, bown;
+  split(cb, cops, cterm, cown);
+  split(bb, bops, bterm, bown);
+  if (!cterm || cterm->getNumOperands() != 1 || !bterm ||
+      bterm->getNumOperands() != n)
+    return fail("stablehlo.while: bad region terminators");
+
+  std::string in2 = ind + "  ";
+  code += ind + "while (true) {\n";
+  for (unsigned k = 0; k < n; ++k) {
+    vals[cb.getArgument(k)] = st[k];
+    vals[bb.getArgument(k)] = st[k];
+  }
+  // Condition.
+  {
+    llvm::DenseSet<mlir::Value> keep{cterm->getOperand(0)};
+    if (!lowerSeq(cops, in2, keep, &cown))
+      return false;
+    PV c = vals.lookup(cterm->getOperand(0));
+    if (c.t.et != ET::I1 || c.t.n != 1)
+      return fail("stablehlo.while: condition must be a scalar i1");
+    code += in2 + "if (" + at(c, "0") + " == 0) { break; }\n";
+    if (cown.contains(cterm->getOperand(0)))
+      release(c);
+  }
+  // Body, then the new state. A result that lives in another carried
+  // value's buffer (the body returns its arguments permuted, or a reshape
+  // of one) goes through a temporary first so no state is overwritten
+  // before it is read.
+  {
+    llvm::DenseSet<mlir::Value> keep;
+    for (mlir::Value v : bterm->getOperands())
+      keep.insert(v);
+    if (!lowerSeq(bops, in2, keep, &bown))
+      return false;
+    code += in2 + "// loop state <- body results\n";
+    std::vector<PV> res, temps;
+    for (unsigned k = 0; k < n; ++k)
+      res.push_back(vals.lookup(bterm->getOperand(k)));
+    for (unsigned k = 0; k < n; ++k) {
+      if (res[k].splat || res[k].p == st[k].p)
+        continue;
+      bool clash = false;
+      for (unsigned j = 0; j < n; ++j)
+        clash |= j != k && res[k].p == st[j].p;
+      if (!clash)
+        continue;
+      PV tmp = newBuf(res[k].t);
+      copyInto(tmp, res[k], in2);
+      temps.push_back(tmp);
+      res[k] = tmp;
+    }
+    for (unsigned k = 0; k < n; ++k)
+      if (res[k].splat || res[k].p != st[k].p)
+        copyInto(st[k], res[k], in2);
+    for (const PV &t : temps)
+      release(t);
+    llvm::DenseSet<mlir::Value> released;
+    for (mlir::Value v : bterm->getOperands())
+      if (bown.contains(v) && released.insert(v).second)
+        release(vals[v]);
+  }
+  code += ind + "}\n";
+  for (unsigned k = 0; k < n; ++k)
+    vals[op->getResult(k)] = st[k];
+  return true;
+}
+
 bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
   // The cone: every op the result depends on, in program order.
   llvm::DenseSet<mlir::Operation *> cone;
@@ -1992,29 +2171,20 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
     if (!def || cone.contains(def))
       continue;
     cone.insert(def);
-    for (mlir::Value o : def->getOperands())
-      work.push_back(o);
+    forEachUse(def, [&](mlir::Value o) { work.push_back(o); });
   }
   std::vector<mlir::Operation *> ops;
   for (mlir::Operation &op : body)
     if (cone.contains(&op))
       ops.push_back(&op);
 
-  // Last use of every value (the result itself is never released).
-  llvm::DenseMap<mlir::Value, size_t> &last = lastUse;
-  resultVal = result;
-  for (size_t k = 0; k < ops.size(); ++k)
-    for (mlir::Value o : ops[k]->getOperands())
-      last[o] = k;
-
   std::string ind = "  ";
   // Host inputs the cone reads.
+  llvm::DenseSet<mlir::Value> read{result};
+  for (mlir::Operation *op : ops)
+    forEachUse(op, [&](mlir::Value v) { read.insert(v); });
   for (mlir::BlockArgument ba : body.getArguments()) {
-    bool used = result == ba;
-    for (mlir::Operation *op : ops)
-      for (mlir::Value o : op->getOperands())
-        used |= o == ba;
-    if (!used)
+    if (!read.contains(ba))
       continue;
     TT t;
     if (!typeOf(ba, t)) {
@@ -2028,20 +2198,10 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
     vals[ba] = v;
   }
 
-  for (size_t k = 0; k < ops.size(); ++k) {
-    mlir::Operation *op = ops[k];
-    curOp = k;
-    llvm::DenseSet<mlir::Value> dying;
-    for (mlir::Value o : op->getOperands())
-      if (last.lookup(o) == k && o != result)
-        dying.insert(o);
-    code += ind + "// " + op->getName().getStringRef().str() + "\n";
-    if (!lowerOp(op, ind, dying)) {
-      err = err_;
-      return false;
-    }
-    for (mlir::Value o : dying)
-      release(vals[o]);
+  llvm::DenseSet<mlir::Value> keep{result};
+  if (!lowerSeq(ops, ind, keep, nullptr)) {
+    err = err_;
+    return false;
   }
 
   // Copy the result into the stage output.
@@ -2063,6 +2223,8 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
     code += ind + forRange(outT.n) + " |xe| {\n" + ind + "  " +
             sto("xo", "xe") + " = " + at(rv, "xe") + ";\n" +
             ind + "}\n";
+
+  code = hdr + code;
 
   // Module-scope buffers: full size on this PE, one element elsewhere.
   for (size_t k = 0; k < bufs.size(); ++k) {
