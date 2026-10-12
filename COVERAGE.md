@@ -132,10 +132,16 @@ PE's SRAM is a typed error too (no cross-PE splitting yet).
 `PjrtShapePlumbingSmokeTest` (compare/select/slice/pad/concatenate),
 `PjrtTanAtanSmokeTest` (tan / atan2 forward and gradient graphs),
 `PjrtSessionI32BufferTest` (i32 inputs above 2²⁴), `PjrtSessionSmokeTest`,
-`PjrtFlipSmokeTest`, `PjrtBoundedTrainingTest` (40 SGD steps over 31
-programs), and the non-f64 cases of `PjrtRngSmokeTest` and
-`PjrtVmapTest`. Their f64 and `while`/linalg cases are the typed errors
-above.
+`PjrtFlipSmokeTest`, `PjrtMetalSmokeTest`, `PjrtCerebrasSmokeTest`,
+`PjrtBoundedTrainingTest` (40 SGD steps over 31 programs), and the f32
+cases of `PjrtRngSmokeTest`, `PjrtVmapTest`, `PjrtConvTransposeSmokeTest`
+and `PjrtSessionConcurrencyTest`. Their f64, `while`, linalg and
+`convolution` cases are the typed errors above. (With the simulator,
+tlaloc skips its two dispatch-rate tests by name —
+`TestBackend.isWaferSimulator`.)
+
+`test/generic_lowering_simulator_test.py` checks the generic lowering
+against JAX's CPU backend on the simulator, special values included.
 
 ## Flax / Flax NNX coverage
 
@@ -189,6 +195,14 @@ Override the wafer geometry per-test via
 `CEREBRASSTABLEHLO_FABRIC_DIMS=W,H`.
 
 ## Adding coverage
+
+A new op for the generic lowering is one case in `PeGen::lowerOp` (or, for
+an elementwise op, `scalarExpr`) in
+`lib/Dialect/StablehloImport/Transforms/GenericLowering.cpp`; add it to
+`test/generic_lowering_simulator_test.py`. Check the PE's scalar
+semantics on the simulator first — float `!=` with NaN, `abs(-0.0)`,
+signed `%` and `>>` on negative operands and `log` next to 1 all differ
+from IEEE / two's complement (the prelude works around each).
 
 A new pattern matcher lives entirely in
 `lib/Dialect/StablehloImport/Transforms/StablehloToFabric.cpp` — see
