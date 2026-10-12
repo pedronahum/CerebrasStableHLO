@@ -2214,6 +2214,22 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind,
   // The loop state: one buffer per carried value, filled from the inits. An
   // init this loop reads last hands over its buffer instead of being copied.
   std::vector<PV> st;
+  // Values the condition or body read directly (outer values): an init
+  // among them must keep its own array, since the regions read it while the
+  // state changes.
+  llvm::DenseSet<mlir::Value> outerReads;
+  op->walk([&](mlir::Operation *inner) {
+    if (inner == op)
+      return;
+    for (mlir::Value o : inner->getOperands()) {
+      mlir::Operation *owner =
+          mlir::isa<mlir::BlockArgument>(o)
+              ? mlir::cast<mlir::BlockArgument>(o).getOwner()->getParentOp()
+              : o.getDefiningOp();
+      if (!owner || !op->isAncestor(owner))
+        outerReads.insert(o);
+    }
+  });
   for (unsigned k = 0; k < n; ++k) {
     TT t;
     if (!typeOf(op->getResult(k), t))
@@ -2233,7 +2249,7 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind,
       uses += o == init;
     // A splat init (or a shared one) gets its own buffer; otherwise the
     // last reader takes the init's buffer (resultFrom).
-    if (iv.splat || uses != 1) {
+    if (iv.splat || uses != 1 || outerReads.contains(init)) {
       PV s = newBuf(t);
       copyInto(s, iv, ind);
       st.push_back(s);

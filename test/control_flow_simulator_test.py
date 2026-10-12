@@ -266,6 +266,104 @@ def main() -> int:
               f"{np.max(np.abs(gg - ww)):.2e})")
         failures += not ok
 
+    # --- hand-written while loops ------------------------------------------
+    # Shapes JAX does not emit (it forwards loop invariants and closes over
+    # outer values itself) but tlaloc does: pass-through slots, and regions
+    # reading a value that is also a loop init.
+    def raw(text, *args):
+        outs = []
+        for dev in (wafer, cpu):
+            exe = dev.client.compile_and_load(text, [dev])
+            res = exe.execute([jax.device_put(np.asarray(x), dev)
+                               for x in args])
+            outs.append([np.asarray(r) for r in res])
+        return outs
+
+    loop_head = """
+  %c0 = stablehlo.constant dense<0> : tensor<i32>
+  %c1 = stablehlo.constant dense<1> : tensor<i32>
+  %c3 = stablehlo.constant dense<3> : tensor<i32>"""
+    cond3 = """
+    %lt = stablehlo.compare LT, %k, %c3, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>
+    stablehlo.return %lt : tensor<i1>"""
+    progs = {
+        # The body reads its init (a host argument) as an outer value while
+        # the state, initialised from it, changes.
+        "init read in body (host)": """
+func.func public @main(%x: tensor<6xf32>) -> tensor<6xf32> {""" + loop_head + """
+  %w:2 = stablehlo.while(%k = %c0, %s = %x) : tensor<i32>, tensor<6xf32>
+  cond {""" + cond3 + """
+  } do {
+    %n = stablehlo.multiply %s, %x : tensor<6xf32>
+    %k1 = stablehlo.add %k, %c1 : tensor<i32>
+    stablehlo.return %k1, %n : tensor<i32>, tensor<6xf32>
+  }
+  return %w#1 : tensor<6xf32>
+}""",
+        # Same with a scratch init.
+        "init read in body (scratch)": """
+func.func public @main(%x: tensor<6xf32>) -> tensor<6xf32> {""" + loop_head + """
+  %y = stablehlo.add %x, %x : tensor<6xf32>
+  %w:2 = stablehlo.while(%k = %c0, %s = %y) : tensor<i32>, tensor<6xf32>
+  cond {""" + cond3 + """
+  } do {
+    %n = stablehlo.subtract %s, %y : tensor<6xf32>
+    %m = stablehlo.multiply %n, %n : tensor<6xf32>
+    %k1 = stablehlo.add %k, %c1 : tensor<i32>
+    stablehlo.return %k1, %m : tensor<i32>, tensor<6xf32>
+  }
+  return %w#1 : tensor<6xf32>
+}""",
+        # tlaloc's shape: invariants carried as pass-through slots (a cache
+        # and a table), one slot updated in place, the cache also read
+        # after the loop.
+        "pass-through slots": """
+func.func public @main(%cache: tensor<4x3xf32>, %tab: tensor<3xi32>, %acc0: tensor<3xf32>) -> (tensor<3xf32>, tensor<4x3xf32>) {""" + loop_head + """
+  %w:4 = stablehlo.while(%k = %c0, %c = %cache, %t = %tab, %a = %acc0) : tensor<i32>, tensor<4x3xf32>, tensor<3xi32>, tensor<3xf32>
+  cond {""" + cond3 + """
+  } do {
+    %row = stablehlo.dynamic_slice %t, %k, sizes = [1] : (tensor<3xi32>, tensor<i32>) -> tensor<1xi32>
+    %r = stablehlo.reshape %row : (tensor<1xi32>) -> tensor<i32>
+    %line = stablehlo.dynamic_slice %c, %r, %c0, sizes = [1, 3] : (tensor<4x3xf32>, tensor<i32>, tensor<i32>) -> tensor<1x3xf32>
+    %l = stablehlo.reshape %line : (tensor<1x3xf32>) -> tensor<3xf32>
+    %a2 = stablehlo.add %a, %l : tensor<3xf32>
+    %k1 = stablehlo.add %k, %c1 : tensor<i32>
+    stablehlo.return %k1, %c, %t, %a2 : tensor<i32>, tensor<4x3xf32>, tensor<3xi32>, tensor<3xf32>
+  }
+  %after = stablehlo.multiply %w#1, %w#1 : tensor<4x3xf32>
+  return %w#3, %after : tensor<3xf32>, tensor<4x3xf32>
+}""",
+        # The body returns its state transposed (a strided view of the
+        # state array itself).
+        "state transposed": """
+func.func public @main(%x: tensor<3x3xf32>) -> tensor<3x3xf32> {""" + loop_head + """
+  %w:2 = stablehlo.while(%k = %c0, %s = %x) : tensor<i32>, tensor<3x3xf32>
+  cond {""" + cond3 + """
+  } do {
+    %d = stablehlo.add %s, %s : tensor<3x3xf32>
+    %tr = stablehlo.transpose %d, dims = [1, 0] : (tensor<3x3xf32>) -> tensor<3x3xf32>
+    %k1 = stablehlo.add %k, %c1 : tensor<i32>
+    stablehlo.return %k1, %tr : tensor<i32>, tensor<3x3xf32>
+  }
+  return %w#1 : tensor<3x3xf32>
+}""",
+    }
+    vec = rng.standard_normal((6,)).astype(np.float32)
+    cache = rng.standard_normal((4, 3)).astype(np.float32)
+    tab = np.array([3, 0, 3], np.int32)
+    acc0 = rng.standard_normal((3,)).astype(np.float32)
+    sq3 = rng.standard_normal((3, 3)).astype(np.float32)
+    inputs = {"init read in body (host)": (vec,),
+              "init read in body (scratch)": (vec,),
+              "pass-through slots": (cache, tab, acc0),
+              "state transposed": (sq3,)}
+
+    print("\n--- hand-written while loops ---")
+    for name, text in progs.items():
+        got, want = raw(text, *inputs[name])
+        for k, (g, w) in enumerate(zip(got, want)):
+            check(f"{name} #{k}", g, w, 4.0)
+
     print(f"\n{'ALL OK' if failures == 0 else f'{failures} FAILED'}")
     return 0 if failures == 0 else 1
 
