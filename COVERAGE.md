@@ -157,7 +157,12 @@ transpose / slice read in place by every kind of consumer), `while`
 state handling (inits handed over, a body returning a view of its state,
 an init shared by two slots, zero-trip and data-dependent loops) and
 `case` / `if` (`lax.cond`, `lax.switch`, branches in loops and loops in
-branches).
+branches) and LU / QR factorization loops.
+`test/stablehlo_text_compare.py <file>` runs any StableHLO text file on
+XLA:CPU and on the plugin with the same random inputs (e.g. a dumped
+tlaloc program retyped from f64 to f32: the 20 such LU / QR / eigh-loop
+programs of `PjrtLinalgTest`, `PjrtF64OpsTest` and `PjrtVmapTest` that
+import all agree with XLA:CPU on the simulator).
 
 ## Flax / Flax NNX coverage
 
