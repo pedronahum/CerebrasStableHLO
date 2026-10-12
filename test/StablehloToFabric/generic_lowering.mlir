@@ -12,7 +12,7 @@
 // CHECK:        fabric.dist "in0" : <f32, [1]>
 // CHECK:        fabric.dist "in1" : <i32, [6]>
 // CHECK:        fabric.kernel @fused
-// CHECK-SAME:   csl_body = "{{.*}}xa0[0] * @as(f32, 2.0){{.*}}sh_b(
+// CHECK-SAME:   csl_body = "{{.*}}var xs{{[0-9]+}}: f32 = @as(f32, 2.0);{{.*}}xa0[0] * xs{{[0-9]+}}{{.*}}sh_b(
 // CHECK:        fabric.collect "out0"
 // CHECK:      fabric.rect shape [1, 1]
 // CHECK:        fabric.dist "in1" : <i32, [6]>
