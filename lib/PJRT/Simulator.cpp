@@ -391,6 +391,16 @@ std::string execute(const Artifact &art,
   // (one byte per element on the host) travel as one 32-bit 0/1 word.
   for (size_t i = 0; i < inputs.size(); ++i) {
     std::string name = "in" + std::to_string(i);
+    if (i < art.jaxInputs.size()) {
+      const std::string &dt = art.jaxInputs[i].hostDtype;
+      size_t elems = 1;
+      for (int64_t d : art.jaxInputs[i].shape) elems *= (size_t)d;
+      size_t want = elems * (dt == "f64" ? 8 : dt == "pred" ? 1 : 4);
+      if (inputs[i].size() != want)
+        return "simulator execute: argument " + std::to_string(i) + " has " +
+               std::to_string(inputs[i].size()) + " bytes; its " + dt +
+               " shape needs " + std::to_string(want);
+    }
     std::ofstream f(inputDir + "/" + name + ".bin", std::ios::binary);
     if (!f) return "simulator: could not write input " + name;
     // f64 (the device computes it in f32): narrowed to the nearest f32.

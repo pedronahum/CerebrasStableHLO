@@ -457,6 +457,13 @@ fn sh_signi(a: i32) i32 {
   if (a < 0) { return -1; }
   return 0;
 }
+// IEEE totalOrder as a signed integer key: negative floats have their
+// magnitude bits flipped, so larger magnitudes order lower.
+fn sh_tokey(x: f32) i32 {
+  const i = @bitcast(i32, x);
+  if (i < 0) { return i ^ 0x7fffffff; }
+  return i;
+}
 fn sh_b(c: bool) i32 {
   if (c) { return 1; }
   return 0;
@@ -664,8 +671,8 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
       return unsupported("has no recognizable comparison_direction");
     std::string ct = enumWord(attrText(getAttr(op, "compare_type")),
                               {"TOTALORDER", "FLOAT", "SIGNED", "UNSIGNED"});
-    if (ct == "TOTALORDER")
-      return unsupported("with compare_type TOTALORDER is not supported");
+    if (ct == "TOTALORDER" && !f)
+      return unsupported("TOTALORDER comparison of non-float operands");
     if (ct == "FLOAT" && !f)
       return unsupported("FLOAT comparison of non-float operands");
     const char *sym = dir == "EQ"   ? "=="
@@ -678,6 +685,12 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
     if (ct == "UNSIGNED" && i) {
       x = "@bitcast(u32, " + x + ")";
       y = "@bitcast(u32, " + y + ")";
+    }
+    if (ct == "TOTALORDER") {
+      // Integer keys in IEEE totalOrder (-NaN < -inf < ... < -0 < +0 < ...
+      // < +inf < +NaN): every comparison, NE included, is then exact.
+      out = "sh_b(sh_tokey(" + x + ") " + sym + " sh_tokey(" + y + "))";
+      return true;
     }
     if (f && dir == "NE")
       out = "sh_b(sh_nef(" + x + ", " + y + "))";
@@ -1070,6 +1083,11 @@ private:
                     llvm::DenseSet<mlir::Value> &dying);
   bool lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
                          llvm::DenseSet<mlir::Value> &dying);
+  bool lowerCholesky(mlir::Operation *op, const std::string &ind);
+  bool lowerTriangularSolve(mlir::Operation *op, const std::string &ind,
+                            llvm::DenseSet<mlir::Value> &dying);
+  bool lowerSort(mlir::Operation *op, const std::string &ind,
+                 llvm::DenseSet<mlir::Value> &dying);
   llvm::DenseMap<unsigned, std::string> inputPtr;
   /// Region header (host-input pointers), emitted before `code`.
   std::string hdr;
@@ -1127,9 +1145,15 @@ bool PeGen::regionScalar(mlir::Region &r, llvm::ArrayRef<std::string> args,
     if (nm == "stablehlo.return") {
       for (mlir::Value v : op.getOperands()) {
         auto it = names.find(v);
-        if (it == names.end())
-          return fail("reduction body returns a value defined outside it");
-        results.push_back(it->second);
+        if (it != names.end()) {
+          results.push_back(it->second);
+          continue;
+        }
+        auto ov = vals.find(v);
+        if (ov == vals.end() || ov->second.t.n != 1)
+          return fail("reduction body returns a non-scalar value defined "
+                      "outside it");
+        results.push_back(atv(ov->second, zerosIdx(ov->second)));
       }
       return true;
     }
@@ -1160,10 +1184,18 @@ bool PeGen::regionScalar(mlir::Region &r, llvm::ArrayRef<std::string> args,
       std::vector<ET> aet;
       for (mlir::Value v : op.getOperands()) {
         auto it = names.find(v);
-        if (it == names.end())
-          return fail("reduction body reads a value defined outside it");
-        a.push_back(it->second);
-        aet.push_back(ets[v]);
+        if (it != names.end()) {
+          a.push_back(it->second);
+          aet.push_back(ets[v]);
+          continue;
+        }
+        // A scalar defined outside the body (a constant hoisted out of it).
+        auto ov = vals.find(v);
+        if (ov == vals.end() || ov->second.t.n != 1)
+          return fail("reduction body reads a non-scalar value defined "
+                      "outside it");
+        a.push_back(atv(ov->second, zerosIdx(ov->second)));
+        aet.push_back(ov->second.t.et);
       }
       std::string e2;
       if (!scalarExpr(&op, a, aet, rt.et, expr, e2))
@@ -1766,6 +1798,12 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
   if (nm == "stablehlo.dynamic_slice" ||
       nm == "stablehlo.dynamic_update_slice")
     return lowerDynamicSlice(op, ind, dying);
+  if (nm == "stablehlo.cholesky")
+    return lowerCholesky(op, ind);
+  if (nm == "stablehlo.triangular_solve")
+    return lowerTriangularSolve(op, ind, dying);
+  if (nm == "stablehlo.sort")
+    return lowerSort(op, ind, dying);
 
   return fail("op '" + nm.str() + "' is not supported by the generic lowering");
 }
@@ -2186,6 +2224,286 @@ bool PeGen::lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
                  atv(upd, iv) + ";\n";
        });
   vals[op->getResult(0)] = r;
+  return true;
+}
+
+/// A boolean attribute; `dflt` when absent, nullopt when present in a form
+/// that is not a boolean.
+static std::optional<bool> boolAttr(mlir::Operation *op, const char *name,
+                                    bool dflt) {
+  mlir::Attribute a = getAttr(op, name);
+  if (!a)
+    return dflt;
+  if (auto b = mlir::dyn_cast<mlir::BoolAttr>(a))
+    return b.getValue();
+  return std::nullopt;
+}
+
+/// Loop header over [0, n) for a runtime extent (an i16 expression): the
+/// triangular loops of cholesky and triangular_solve.
+static std::string forRangeDyn(const std::string &n) {
+  return "for (@range(i16, " + n + "))";
+}
+
+/// stablehlo.cholesky: the unblocked column-by-column factorization of every
+/// matrix in the batch, reading only the triangle `lower` names (the other
+/// one is implementation-defined input). The result's other triangle is
+/// zero. A pivot that is not positive (or NaN) makes that whole matrix NaN,
+/// which is what XLA returns.
+bool PeGen::lowerCholesky(mlir::Operation *op, const std::string &ind) {
+  TT t;
+  if (!typeOf(op->getResult(0), t))
+    return false;
+  PV a = vals.lookup(op->getOperand(0));
+  int64_t rank = t.shape.size();
+  if (t.et != ET::F32 || rank < 2 || t.shape[rank - 1] != t.shape[rank - 2] ||
+      a.t.shape != t.shape)
+    return fail("stablehlo.cholesky: expects a float [..., n, n] operand and "
+                "a result of the same shape");
+  std::optional<bool> lower = boolAttr(op, "lower", false);
+  if (!lower)
+    return fail("stablehlo.cholesky: unrecognized lower attribute " +
+                attrText(getAttr(op, "lower")));
+  int64_t n = t.shape[rank - 1];
+  std::vector<int64_t> bshape(t.shape.begin(), t.shape.end() - 2);
+  auto ost = stridesOf(t.shape);
+  PV r = newBuf(t);
+  nest(bshape, ind,
+       [&](const std::vector<std::string> &bv, const std::string &in2) {
+         // Entry (i, j) of the lower-triangular factor; the upper factor
+         // is its transpose.
+         auto idx = [&](const std::string &i, const std::string &j) {
+           std::vector<std::string> v = bv;
+           v.push_back(*lower ? i : j);
+           v.push_back(*lower ? j : i);
+           return v;
+         };
+         auto R = [&](const std::string &i, const std::string &j) {
+           return r.p + "[" + linear(idx(i, j), ost) + "]";
+         };
+         auto Rset = [&](const std::string &i, const std::string &j) {
+           return sto(r.p, linear(idx(i, j), ost));
+         };
+         auto fill = [&](const std::string &v, const std::string &in) {
+           nest({n, n}, in,
+                [&](const std::vector<std::string> &iv,
+                    const std::string &in3) {
+                  code += in3 + Rset(iv[0], iv[1]) + " = " + v + ";\n";
+                });
+         };
+         fill(f32Lit(0.0f), in2);
+         std::string bad = fresh("xs");
+         code += in2 + "var " + bad + ": bool = false;\n";
+         std::string j = fresh("xi");
+         std::string in3 = in2 + "  ", in4 = in3 + "  ", in5 = in4 + "  ";
+         code += in2 + forRange(n) + " |" + j + "| {\n";
+         std::string d = fresh("xs");
+         code += in3 + "var " + d + ": f32 = " + atv(a, idx(j, j)) + ";\n";
+         std::string k = fresh("xi");
+         code += in3 + forRangeDyn(j) + " |" + k + "| {\n";
+         code += in4 + d + " = " + d + " - " + R(j, k) + " * " + R(j, k) +
+                 ";\n";
+         code += in3 + "}\n";
+         code += in3 + "if (sh_isnan(" + d + ") or !(" + d + " > " +
+                 f32Lit(0.0f) + ")) { " + bad + " = true; }\n";
+         std::string ljj = fresh("xs");
+         code += in3 + "const " + ljj + ": f32 = math.sqrt_f32(" + d + ");\n";
+         code += in3 + Rset(j, j) + " = " + ljj + ";\n";
+         std::string q = fresh("xi");
+         code += in3 + forRangeDyn(std::to_string(n - 1) + " - " + j) + " |" +
+                 q + "| {\n";
+         std::string i = fresh("xs");
+         code += in4 + "const " + i + ": i16 = " + j + " + 1 + " + q + ";\n";
+         std::string sacc = fresh("xs");
+         code += in4 + "var " + sacc + ": f32 = " + atv(a, idx(i, j)) + ";\n";
+         std::string k2 = fresh("xi");
+         code += in4 + forRangeDyn(j) + " |" + k2 + "| {\n";
+         code += in5 + sacc + " = " + sacc + " - " + R(i, k2) + " * " +
+                 R(j, k2) + ";\n";
+         code += in4 + "}\n";
+         code += in4 + Rset(i, j) + " = " + sacc + " / " + ljj + ";\n";
+         code += in3 + "}\n";
+         code += in2 + "}\n";
+         code += in2 + "if (" + bad + ") {\n";
+         fill("sh_nan()", in3);
+         code += in2 + "}\n";
+       });
+  vals[op->getResult(0)] = r;
+  return true;
+}
+
+/// stablehlo.triangular_solve: substitution, one right-hand side at a time,
+/// for every matrix in the batch. left_side solves op(a)·x = b column by
+/// column; otherwise x·op(a) = b row by row, i.e. op(a)ᵀ·xᵀ = bᵀ. Only the
+/// triangle `lower` names is read, and with unit_diagonal not the diagonal
+/// either. The solution overwrites b's buffer when this op is b's last
+/// reader (resultFrom).
+bool PeGen::lowerTriangularSolve(mlir::Operation *op, const std::string &ind,
+                                 llvm::DenseSet<mlir::Value> &dying) {
+  TT t;
+  if (!typeOf(op->getResult(0), t))
+    return false;
+  if (op->getNumOperands() != 2)
+    return fail("stablehlo.triangular_solve expects a and b");
+  PV a = vals.lookup(op->getOperand(0));
+  PV b = vals.lookup(op->getOperand(1));
+  int64_t rank = t.shape.size();
+  std::optional<bool> left = boolAttr(op, "left_side", false),
+                      lower = boolAttr(op, "lower", false),
+                      unit = boolAttr(op, "unit_diagonal", false);
+  std::string tr = enumWord(attrText(getAttr(op, "transpose_a")),
+                            {"NO_TRANSPOSE", "TRANSPOSE", "ADJOINT"});
+  if (!left || !lower || !unit || tr.empty())
+    return fail("stablehlo.triangular_solve: unrecognized attributes");
+  if (t.et != ET::F32 || rank < 2 || b.t.shape != t.shape ||
+      a.t.shape.size() != t.shape.size())
+    return fail("stablehlo.triangular_solve: expects float a [..., n, n] and "
+                "b, result [..., m, k] of the same batch shape");
+  int64_t m = t.shape[rank - 2], k = t.shape[rank - 1];
+  int64_t na = *left ? m : k;
+  for (int64_t d = 0; d + 2 < rank; ++d)
+    if (a.t.shape[d] != t.shape[d])
+      return fail("stablehlo.triangular_solve: batch shapes differ");
+  if (a.t.shape[rank - 1] != na || a.t.shape[rank - 2] != na)
+    return fail("stablehlo.triangular_solve: a must be square and match b");
+  // Real operands: the adjoint is the transpose.
+  bool trans = tr != "NO_TRANSPOSE";
+  PV x = resultFrom(b, op->getOperand(1), op, t, ind, dying);
+  auto xst = stridesOf(t.shape);
+  std::vector<int64_t> outer(t.shape.begin(), t.shape.end() - 2);
+  outer.push_back(*left ? k : m);
+  // The matrix of the substitution: op(a) for left_side, op(a)ᵀ otherwise;
+  // lower triangular exactly when `effLower`.
+  bool mTrans = *left ? trans : !trans;
+  bool effLower = *left ? (*lower != trans) : (*lower == trans);
+  nest(outer, ind,
+       [&](const std::vector<std::string> &ov, const std::string &in2) {
+         std::vector<std::string> bv(ov.begin(), ov.end() - 1);
+         const std::string &c = ov.back();
+         auto X = [&](const std::string &i) {
+           std::vector<std::string> v = bv;
+           v.push_back(*left ? i : c);
+           v.push_back(*left ? c : i);
+           return linear(v, xst);
+         };
+         auto M = [&](const std::string &i, const std::string &j) {
+           std::vector<std::string> v = bv;
+           v.push_back(mTrans ? j : i);
+           v.push_back(mTrans ? i : j);
+           return atv(a, v);
+         };
+         std::string in3 = in2 + "  ", in4 = in3 + "  ";
+         std::string ii = fresh("xi");
+         code += in2 + forRange(na) + " |" + ii + "| {\n";
+         std::string i = fresh("xs");
+         code += in3 + "const " + i + ": i16 = " +
+                 (effLower ? ii : std::to_string(na - 1) + " - " + ii) +
+                 ";\n";
+         std::string sacc = fresh("xs");
+         code += in3 + "var " + sacc + ": f32 = " + x.p + "[" + X(i) + "];\n";
+         std::string q = fresh("xi");
+         code += in3 + forRangeDyn(ii) + " |" + q + "| {\n";
+         std::string kk = effLower ? q : "(" + i + " + 1 + " + q + ")";
+         code += in4 + sacc + " = " + sacc + " - " + M(i, kk) + " * " + x.p +
+                 "[" + X(kk) + "];\n";
+         code += in3 + "}\n";
+         code += in3 + sto(x.p, X(i)) + " = " +
+                 (*unit ? sacc : sacc + " / " + M(i, i)) + ";\n";
+         code += in2 + "}\n";
+       });
+  vals[op->getResult(0)] = x;
+  return true;
+}
+
+/// stablehlo.sort: an insertion sort along `dimension` for every position
+/// of the other dimensions, all operands permuted together. The comparator
+/// runs as scalar code on (candidate, predecessor) pairs; an element moves
+/// before its predecessor only when the comparator says so, so the sort is
+/// stable whatever is_stable asks for.
+bool PeGen::lowerSort(mlir::Operation *op, const std::string &ind,
+                      llvm::DenseSet<mlir::Value> &dying) {
+  unsigned n = op->getNumOperands();
+  if (n == 0 || op->getNumResults() != n || op->getNumRegions() != 1)
+    return fail("stablehlo.sort: expects N operands, N results and a "
+                "comparator");
+  std::vector<TT> rts(n);
+  for (unsigned k = 0; k < n; ++k) {
+    if (!typeOf(op->getResult(k), rts[k]))
+      return false;
+    if (rts[k].shape != rts[0].shape ||
+        vals.lookup(op->getOperand(k)).t.shape != rts[0].shape)
+      return fail("stablehlo.sort: operand shapes differ");
+  }
+  const auto &shape = rts[0].shape;
+  int64_t rank = shape.size();
+  auto da = mlir::dyn_cast_or_null<mlir::IntegerAttr>(getAttr(op, "dimension"));
+  int64_t dim = da ? da.getInt() : -1;
+  if (dim < 0)
+    dim += rank;
+  if (rank == 0 || dim < 0 || dim >= rank)
+    return fail("stablehlo.sort: bad dimension");
+  std::vector<PV> outs;
+  for (unsigned k = 0; k < n; ++k)
+    outs.push_back(resultFrom(vals.lookup(op->getOperand(k)),
+                              op->getOperand(k), op, rts[k], ind, dying));
+  int64_t len = shape[dim];
+  if (len > 1) {
+    auto st = stridesOf(shape);
+    std::vector<int64_t> oshape = shape;
+    oshape[dim] = 1;
+    bool ok = true;
+    nest(oshape, ind,
+         [&](const std::vector<std::string> &ov, const std::string &in2) {
+           auto pos = [&](const std::string &p) {
+             std::vector<std::string> v = ov;
+             v[dim] = p;
+             return linear(v, st);
+           };
+           std::string in3 = in2 + "  ", in4 = in3 + "  ";
+           std::string i = fresh("xi");
+           code += in2 + forRange(len - 1) + " |" + i + "| {\n";
+           std::string j = fresh("xs");
+           code += in3 + "var " + j + ": i16 = " + i + " + 1;\n";
+           std::vector<std::string> cur, prev;
+           for (unsigned k = 0; k < n; ++k) {
+             cur.push_back(fresh("xs"));
+             code += in3 + "const " + cur[k] + ": " + cslTy(rts[k].et) +
+                     " = " + outs[k].p + "[" + pos(j) + "];\n";
+           }
+           code += in3 + "while (" + j + " > 0) {\n";
+           std::string pj = "(" + j + " - 1)";
+           std::vector<std::string> args;
+           for (unsigned k = 0; k < n; ++k) {
+             prev.push_back(fresh("xs"));
+             code += in4 + "const " + prev[k] + ": " + cslTy(rts[k].et) +
+                     " = " + outs[k].p + "[" + pos(pj) + "];\n";
+             args.push_back(cur[k]);
+             args.push_back(prev[k]);
+           }
+           std::vector<std::string> res;
+           if (!regionScalar(op->getRegion(0), args, res, in4)) {
+             ok = false;
+             return;
+           }
+           if (res.size() != 1) {
+             ok = false;
+             err_ = "stablehlo.sort: the comparator must return one i1";
+             return;
+           }
+           code += in4 + "if (" + res[0] + " == 0) { break; }\n";
+           for (unsigned k = 0; k < n; ++k)
+             code += in4 + sto(outs[k].p, pos(j)) + " = " + prev[k] + ";\n";
+           code += in4 + j + " = " + j + " - 1;\n";
+           code += in3 + "}\n";
+           for (unsigned k = 0; k < n; ++k)
+             code += in3 + sto(outs[k].p, pos(j)) + " = " + cur[k] + ";\n";
+           code += in2 + "}\n";
+         });
+    if (!ok)
+      return false;
+  }
+  for (unsigned k = 0; k < n; ++k)
+    vals[op->getResult(k)] = outs[k];
   return true;
 }
 
