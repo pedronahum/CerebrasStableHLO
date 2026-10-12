@@ -1,0 +1,15 @@
+#!/bin/bash
+# Dump every StableHLO program tlaloc's runtime-pjrt suite sends, per test class, by
+# running the suite on Metal with METALHLO_DUMP_MLIR (needs the sibling MetalHLO
+# plugin built). Output: $WORK/corpus_full/<Class>/mlir_*.txt and $WORK/corpus_full_xml.
+source "$(dirname "$0")/env.sh"
+cd "$TLALOC"
+mkdir -p "$WORK/corpus_full" "$WORK/corpus_full_xml"
+for f in $(find runtime-pjrt/src/jvmTest/kotlin -name '*Test.kt' ! -name 'Scratch*' | sort); do
+  c=$(echo "$f" | sed 's#.*/kotlin/##; s#\.kt$##; s#/#.#g'); b=$(basename "$c")
+  mkdir -p "$WORK/corpus_full/$b"
+  METALHLO_DUMP_MLIR=$WORK/corpus_full/$b TLALOC_TEST_PJRT_TARGET=metal timeout 1200 \
+    ./gradlew :runtime-pjrt:jvmTest --tests "$c" --rerun --console=plain -q > "$WORK/corpus_full/$b.log" 2>&1
+  cp runtime-pjrt/build/test-results/jvmTest/TEST-*.xml "$WORK/corpus_full_xml/" 2>/dev/null
+  echo "$b $(ls "$WORK/corpus_full/$b" | grep -v POST | wc -l)"
+done
