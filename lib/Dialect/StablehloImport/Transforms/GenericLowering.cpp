@@ -389,6 +389,13 @@ fn sh_b(c: bool) i32 {
   if (c) { return 1; }
   return 0;
 }
+// A start index clamped into [0, hi] (gather / dynamic_slice /
+// dynamic_update_slice keep the whole window inside the operand).
+fn sh_clampi(x: i32, hi: i32) i32 {
+  if (x < 0) { return 0; }
+  if (x > hi) { return hi; }
+  return x;
+}
 )CSL";
 
 std::string opShort(mlir::Operation *op) {
@@ -866,6 +873,14 @@ private:
                     std::vector<std::string> &results, const std::string &ind);
   unsigned inputOperand(unsigned hostIdx, ET et, const std::string &ind,
                         std::string &ptr);
+  PV resultFrom(const PV &src, mlir::Value srcVal, mlir::Operation *op,
+                const TT &t, const std::string &ind,
+                llvm::DenseSet<mlir::Value> &dying);
+  bool lowerGather(mlir::Operation *op, const std::string &ind);
+  bool lowerScatter(mlir::Operation *op, const std::string &ind,
+                    llvm::DenseSet<mlir::Value> &dying);
+  bool lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
+                         llvm::DenseSet<mlir::Value> &dying);
   llvm::DenseMap<unsigned, std::string> inputPtr;
 };
 
@@ -1484,7 +1499,418 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     return true;
   }
 
+  if (nm == "stablehlo.gather")
+    return lowerGather(op, ind);
+  if (nm == "stablehlo.scatter")
+    return lowerScatter(op, ind, dying);
+  if (nm == "stablehlo.dynamic_slice" ||
+      nm == "stablehlo.dynamic_update_slice")
+    return lowerDynamicSlice(op, ind, dying);
+
   return fail("op '" + nm.str() + "' is not supported by the generic lowering");
+}
+
+/// The dimension-number dictionary of a gather / scatter. Absent fields are
+/// empty lists (the printer drops them).
+static mlir::DictionaryAttr dimNumbers(mlir::Operation *op,
+                                       const char *name) {
+  return mlir::dyn_cast_or_null<mlir::DictionaryAttr>(getAttr(op, name));
+}
+static bool dnList(mlir::DictionaryAttr d, const char *k,
+                   std::vector<int64_t> &o) {
+  mlir::Attribute a = d.get(k);
+  if (!a) {
+    o.clear();
+    return true;
+  }
+  return readI64s(a, o);
+}
+static bool dnInt(mlir::DictionaryAttr d, const char *k, int64_t &o) {
+  auto a = mlir::dyn_cast_or_null<mlir::IntegerAttr>(d.get(k));
+  if (!a)
+    return false;
+  o = a.getInt();
+  return true;
+}
+static bool contains(const std::vector<int64_t> &s, int64_t v) {
+  for (int64_t x : s)
+    if (x == v)
+      return true;
+  return false;
+}
+
+PV PeGen::resultFrom(const PV &src, mlir::Value srcVal, mlir::Operation *op,
+                     const TT &t, const std::string &ind,
+                     llvm::DenseSet<mlir::Value> &dying) {
+  // Take over the operand's buffer when this op is its last reader and
+  // nothing else aliases it; otherwise copy.
+  unsigned uses = 0;
+  for (mlir::Value o : op->getOperands())
+    uses += o == srcVal;
+  if (!src.splat && src.buf >= 0 && dying.contains(srcVal) && uses == 1 &&
+      bufs[src.buf].refs == 1 && bufs[src.buf].cap >= t.n) {
+    dying.erase(srcVal);
+    PV r = src;
+    r.t = t;
+    return r;
+  }
+  PV r = newBuf(t);
+  if (t.n == 1)
+    code += ind + r.p + "[0] = " + at(src, "0") + ";\n";
+  else
+    code += ind + "for (@range(i32, " + std::to_string(t.n) + ")) |xe| {\n" +
+            ind + "  " + r.p + "[xe] = " + at(src, "xe") + ";\n" + ind +
+            "}\n";
+  return r;
+}
+
+bool PeGen::lowerGather(mlir::Operation *op, const std::string &ind) {
+  TT t;
+  if (!typeOf(op->getResult(0), t))
+    return false;
+  if (op->getNumOperands() != 2)
+    return fail("stablehlo.gather expects an operand and start_indices");
+  PV in = vals.lookup(op->getOperand(0));
+  PV idx = vals.lookup(op->getOperand(1));
+  if (idx.t.et != ET::I32)
+    return fail("stablehlo.gather: start_indices must be i32");
+  mlir::DictionaryAttr dn = dimNumbers(op, "dimension_numbers");
+  if (!dn)
+    return fail("stablehlo.gather: unrecognized dimension_numbers " +
+                attrText(getAttr(op, "dimension_numbers")));
+  std::vector<int64_t> offDims, collapsed, sim, obd, sibd, sizes;
+  int64_t ivd;
+  if (!dnList(dn, "offset_dims", offDims) ||
+      !dnList(dn, "collapsed_slice_dims", collapsed) ||
+      !dnList(dn, "start_index_map", sim) ||
+      !dnList(dn, "operand_batching_dims", obd) ||
+      !dnList(dn, "start_indices_batching_dims", sibd) ||
+      !dnInt(dn, "index_vector_dim", ivd) ||
+      !readI64s(getAttr(op, "slice_sizes"), sizes))
+    return fail("stablehlo.gather: bad dimension numbers");
+  const auto &oshape = in.t.shape;
+  const auto &ishape = idx.t.shape;
+  int64_t orank = oshape.size(), irank = ishape.size(), rrank = t.shape.size();
+  bool implicitIvd = ivd == irank;
+  int64_t nIdx = implicitIvd ? 1 : (ivd >= 0 && ivd < irank ? ishape[ivd] : -1);
+  if ((int64_t)sizes.size() != orank || nIdx != (int64_t)sim.size() ||
+      obd.size() != sibd.size())
+    return fail("stablehlo.gather: inconsistent dimension numbers");
+  for (int64_t d : sim)
+    if (d < 0 || d >= orank)
+      return fail("stablehlo.gather: bad start_index_map");
+  // Result batch dims (not offset dims) pair in order with the index
+  // tensor's dims other than index_vector_dim.
+  std::vector<int64_t> bdims, bshape, idxDimOfBatch;
+  for (int64_t d = 0; d < rrank; ++d)
+    if (!contains(offDims, d)) {
+      bdims.push_back(d);
+      bshape.push_back(t.shape[d]);
+    }
+  for (int64_t d = 0; d < irank; ++d)
+    if (d != ivd)
+      idxDimOfBatch.push_back(d);
+  if (idxDimOfBatch.size() != bdims.size())
+    return fail("stablehlo.gather: batch rank mismatch");
+  for (size_t k = 0; k < bdims.size(); ++k)
+    if (bshape[k] != ishape[idxDimOfBatch[k]])
+      return fail("stablehlo.gather: batch extent mismatch");
+  // Operand dims that carry a window offset, in order, pair with offset_dims.
+  std::vector<int64_t> wdims;
+  for (int64_t d = 0; d < orank; ++d)
+    if (!contains(collapsed, d) && !contains(obd, d))
+      wdims.push_back(d);
+  if (wdims.size() != offDims.size())
+    return fail("stablehlo.gather: offset rank mismatch");
+  std::vector<int64_t> wshape;
+  for (size_t k = 0; k < wdims.size(); ++k) {
+    if (t.shape[offDims[k]] != sizes[wdims[k]])
+      return fail("stablehlo.gather: offset extent mismatch");
+    wshape.push_back(t.shape[offDims[k]]);
+  }
+  for (int64_t d = 0; d < orank; ++d)
+    if ((contains(collapsed, d) || contains(obd, d)) && sizes[d] != 1)
+      return fail("stablehlo.gather: collapsed dim with slice size != 1");
+  if (in.splat) {
+    PV v = in;
+    v.t = t;
+    vals[op->getResult(0)] = v;
+    return true;
+  }
+  auto ost = stridesOf(t.shape), opst = stridesOf(oshape),
+       ist = stridesOf(ishape);
+  PV r = newBuf(t);
+  nest(bshape, ind,
+       [&](const std::vector<std::string> &bv, const std::string &in2) {
+         // Index-tensor coordinates of this batch position.
+         std::vector<std::string> iterms(irank, "0");
+         for (size_t k = 0; k < bdims.size(); ++k)
+           iterms[idxDimOfBatch[k]] = bv[k];
+         std::vector<std::string> start(orank, "0");
+         for (size_t k = 0; k < sim.size(); ++k) {
+           if (!implicitIvd)
+             iterms[ivd] = std::to_string(k);
+           std::string s = fresh("xs");
+           code += in2 + "var " + s + ": i32 = sh_clampi(" +
+                   at(idx, linear(iterms, ist)) + ", " +
+                   i32Lit(oshape[sim[k]] - sizes[sim[k]]) + ");\n";
+           start[sim[k]] = s;
+         }
+         for (size_t k = 0; k < obd.size(); ++k)
+           start[obd[k]] = iterms[sibd[k]];
+         nest(wshape, in2,
+              [&](const std::vector<std::string> &wv,
+                  const std::string &in3) {
+                std::vector<std::string> rv(rrank, "0");
+                for (size_t k = 0; k < bdims.size(); ++k)
+                  rv[bdims[k]] = bv[k];
+                for (size_t k = 0; k < offDims.size(); ++k)
+                  rv[offDims[k]] = wv[k];
+                std::vector<std::string> oterms = start;
+                for (size_t k = 0; k < wdims.size(); ++k) {
+                  std::string &s = oterms[wdims[k]];
+                  if (wv[k] != "0")
+                    s = s == "0" ? wv[k] : "(" + s + " + " + wv[k] + ")";
+                }
+                code += in3 + r.p + "[" + linear(rv, ost) + "] = " +
+                        at(in, linear(oterms, opst)) + ";\n";
+              });
+       });
+  vals[op->getResult(0)] = r;
+  return true;
+}
+
+bool PeGen::lowerScatter(mlir::Operation *op, const std::string &ind,
+                         llvm::DenseSet<mlir::Value> &dying) {
+  unsigned nres = op->getNumResults();
+  if (op->getNumOperands() != 2 * nres + 1 || op->getNumRegions() != 1)
+    return fail("stablehlo.scatter: expects N inputs, indices, N updates "
+                "and a body");
+  PV idx = vals.lookup(op->getOperand(nres));
+  if (idx.t.et != ET::I32)
+    return fail("stablehlo.scatter: scatter_indices must be i32");
+  mlir::DictionaryAttr dn = dimNumbers(op, "scatter_dimension_numbers");
+  if (!dn)
+    return fail("stablehlo.scatter: unrecognized scatter_dimension_numbers " +
+                attrText(getAttr(op, "scatter_dimension_numbers")));
+  std::vector<int64_t> uwd, iwd, ibd, sibd, sdod;
+  int64_t ivd;
+  if (!dnList(dn, "update_window_dims", uwd) ||
+      !dnList(dn, "inserted_window_dims", iwd) ||
+      !dnList(dn, "input_batching_dims", ibd) ||
+      !dnList(dn, "scatter_indices_batching_dims", sibd) ||
+      !dnList(dn, "scatter_dims_to_operand_dims", sdod) ||
+      !dnInt(dn, "index_vector_dim", ivd))
+    return fail("stablehlo.scatter: bad dimension numbers");
+  std::vector<TT> rts(nres);
+  for (unsigned k = 0; k < nres; ++k)
+    if (!typeOf(op->getResult(k), rts[k]))
+      return false;
+  PV upd0 = vals.lookup(op->getOperand(nres + 1));
+  const auto &oshape = rts[0].shape;
+  const auto &ushape = upd0.t.shape;
+  const auto &ishape = idx.t.shape;
+  int64_t orank = oshape.size(), urank = ushape.size(), irank = ishape.size();
+  bool implicitIvd = ivd == irank;
+  int64_t nIdx = implicitIvd ? 1 : (ivd >= 0 && ivd < irank ? ishape[ivd] : -1);
+  if (nIdx != (int64_t)sdod.size() || ibd.size() != sibd.size())
+    return fail("stablehlo.scatter: inconsistent dimension numbers");
+  for (int64_t d : sdod)
+    if (d < 0 || d >= orank)
+      return fail("stablehlo.scatter: bad scatter_dims_to_operand_dims");
+  for (unsigned k = 0; k < nres; ++k) {
+    PV u = vals.lookup(op->getOperand(nres + 1 + k));
+    if (u.t.shape != ushape || rts[k].shape != oshape)
+      return fail("stablehlo.scatter: operand shapes differ");
+  }
+  // Update scatter dims pair in order with the index dims other than
+  // index_vector_dim; update window dims pair with the operand dims that are
+  // neither inserted nor batching.
+  std::vector<int64_t> sdims, sshape, idxDimOfScatter, wdims, wshape;
+  for (int64_t d = 0; d < urank; ++d)
+    if (!contains(uwd, d)) {
+      sdims.push_back(d);
+      sshape.push_back(ushape[d]);
+    }
+  for (int64_t d = 0; d < irank; ++d)
+    if (d != ivd)
+      idxDimOfScatter.push_back(d);
+  if (sdims.size() != idxDimOfScatter.size())
+    return fail("stablehlo.scatter: scatter rank mismatch");
+  for (int64_t d = 0; d < orank; ++d)
+    if (!contains(iwd, d) && !contains(ibd, d))
+      wdims.push_back(d);
+  if (wdims.size() != uwd.size())
+    return fail("stablehlo.scatter: window rank mismatch");
+  std::vector<int64_t> winSize(orank, 1);
+  for (size_t k = 0; k < uwd.size(); ++k) {
+    wshape.push_back(ushape[uwd[k]]);
+    winSize[wdims[k]] = ushape[uwd[k]];
+    if (winSize[wdims[k]] > oshape[wdims[k]])
+      return fail("stablehlo.scatter: update window larger than the operand");
+  }
+
+  std::vector<PV> outs;
+  for (unsigned k = 0; k < nres; ++k)
+    outs.push_back(resultFrom(vals.lookup(op->getOperand(k)),
+                              op->getOperand(k), op, rts[k], ind, dying));
+  auto ost = stridesOf(oshape), ust = stridesOf(ushape),
+       ist = stridesOf(ishape);
+  bool ok = true;
+  nest(sshape, ind,
+       [&](const std::vector<std::string> &sv, const std::string &in2) {
+         std::vector<std::string> iterms(irank, "0");
+         for (size_t k = 0; k < sdims.size(); ++k)
+           iterms[idxDimOfScatter[k]] = sv[k];
+         std::vector<std::string> start(orank, "0");
+         std::string valid;
+         for (size_t k = 0; k < sdod.size(); ++k) {
+           if (!implicitIvd)
+             iterms[ivd] = std::to_string(k);
+           std::string s = fresh("xs");
+           code += in2 + "var " + s + ": i32 = " +
+                   at(idx, linear(iterms, ist)) + ";\n";
+           start[sdod[k]] = s;
+           // A window that does not fit inside the operand is skipped
+           // whole (XLA's behaviour; the spec leaves it to the
+           // implementation).
+           valid += std::string(valid.empty() ? "" : " and ") + s +
+                    " >= 0 and " + s + " <= " +
+                    i32Lit(oshape[sdod[k]] - winSize[sdod[k]]);
+         }
+         for (size_t k = 0; k < ibd.size(); ++k)
+           start[ibd[k]] = iterms[sibd[k]];
+         std::string in3 = in2;
+         if (!valid.empty()) {
+           code += in2 + "if (" + valid + ") {\n";
+           in3 += "  ";
+         }
+         nest(wshape, in3,
+              [&](const std::vector<std::string> &wv,
+                  const std::string &in4) {
+                std::vector<std::string> uterms(urank, "0");
+                for (size_t k = 0; k < sdims.size(); ++k)
+                  uterms[sdims[k]] = sv[k];
+                for (size_t k = 0; k < uwd.size(); ++k)
+                  uterms[uwd[k]] = wv[k];
+                std::vector<std::string> oterms = start;
+                for (size_t k = 0; k < wdims.size(); ++k) {
+                  std::string &s = oterms[wdims[k]];
+                  if (wv[k] != "0")
+                    s = s == "0" ? wv[k] : "(" + s + " + " + wv[k] + ")";
+                }
+                std::string oi = fresh("xs");
+                code += in4 + "const " + oi + ": i32 = " +
+                        linear(oterms, ost) + ";\n";
+                std::vector<std::string> args;
+                for (unsigned k = 0; k < nres; ++k) {
+                  std::string x = fresh("xs");
+                  code += in4 + "const " + x + ": " + cslTy(rts[k].et) +
+                          " = " + at(outs[k], oi) + ";\n";
+                  args.push_back(x);
+                }
+                for (unsigned k = 0; k < nres; ++k) {
+                  PV u = vals.lookup(op->getOperand(nres + 1 + k));
+                  std::string x = fresh("xs");
+                  code += in4 + "const " + x + ": " + cslTy(u.t.et) + " = " +
+                          at(u, linear(uterms, ust)) + ";\n";
+                  args.push_back(x);
+                }
+                std::vector<std::string> res;
+                if (!regionScalar(op->getRegion(0), args, res, in4)) {
+                  ok = false;
+                  return;
+                }
+                if (res.size() != nres) {
+                  ok = false;
+                  err_ = "stablehlo.scatter: body result count mismatch";
+                  return;
+                }
+                for (unsigned k = 0; k < nres; ++k)
+                  code += in4 + outs[k].p + "[" + oi + "] = " + res[k] +
+                          ";\n";
+              });
+         if (!valid.empty())
+           code += in2 + "}\n";
+       });
+  if (!ok)
+    return false;
+  for (unsigned k = 0; k < nres; ++k)
+    vals[op->getResult(k)] = outs[k];
+  return true;
+}
+
+bool PeGen::lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
+                              llvm::DenseSet<mlir::Value> &dying) {
+  bool update = op->getName().getStringRef() == "stablehlo.dynamic_update_slice";
+  const char *name = update ? "stablehlo.dynamic_update_slice"
+                            : "stablehlo.dynamic_slice";
+  TT t;
+  if (!typeOf(op->getResult(0), t))
+    return false;
+  PV in = vals.lookup(op->getOperand(0));
+  unsigned first = update ? 2 : 1;
+  int64_t rank = in.t.shape.size();
+  if ((int64_t)op->getNumOperands() != first + rank)
+    return fail(std::string(name) + ": expects one start index per dimension");
+  // The window: slice_sizes (dynamic_slice) or the update's shape.
+  std::vector<int64_t> win;
+  PV upd;
+  if (update) {
+    upd = vals.lookup(op->getOperand(1));
+    win = upd.t.shape;
+  } else if (!readI64s(getAttr(op, "slice_sizes"), win)) {
+    return fail("stablehlo.dynamic_slice: bad slice_sizes");
+  }
+  if ((int64_t)win.size() != rank)
+    return fail(std::string(name) + ": window rank mismatch");
+  std::vector<std::string> start(rank, "0");
+  for (int64_t d = 0; d < rank; ++d) {
+    if (win[d] > in.t.shape[d])
+      return fail(std::string(name) + ": window larger than the operand");
+    PV s = vals.lookup(op->getOperand(first + d));
+    if (s.t.et != ET::I32 || s.t.n != 1)
+      return fail(std::string(name) + ": start indices must be i32 scalars");
+    if (in.t.shape[d] == win[d])
+      continue; // clamps to 0
+    std::string v = fresh("xs");
+    code += ind + "var " + v + ": i32 = sh_clampi(" + at(s, "0") + ", " +
+            i32Lit(in.t.shape[d] - win[d]) + ");\n";
+    start[d] = v;
+  }
+  auto ost = stridesOf(in.t.shape), wst = stridesOf(win);
+  auto offset = [&](const std::vector<std::string> &iv) {
+    std::vector<std::string> terms = start;
+    for (int64_t d = 0; d < rank; ++d)
+      if (iv[d] != "0")
+        terms[d] = terms[d] == "0" ? iv[d]
+                                   : "(" + terms[d] + " + " + iv[d] + ")";
+    return linear(terms, ost);
+  };
+  if (!update) {
+    if (in.splat) {
+      PV v = in;
+      v.t = t;
+      vals[op->getResult(0)] = v;
+      return true;
+    }
+    PV r = newBuf(t);
+    nest(win, ind,
+         [&](const std::vector<std::string> &iv, const std::string &in2) {
+           code += in2 + r.p + "[" + linear(iv, wst) + "] = " +
+                   at(in, offset(iv)) + ";\n";
+         });
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+  PV r = resultFrom(in, op->getOperand(0), op, t, ind, dying);
+  nest(win, ind,
+       [&](const std::vector<std::string> &iv, const std::string &in2) {
+         code += in2 + r.p + "[" + offset(iv) + "] = " +
+                 at(upd, linear(iv, wst)) + ";\n";
+       });
+  vals[op->getResult(0)] = r;
+  return true;
 }
 
 bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
