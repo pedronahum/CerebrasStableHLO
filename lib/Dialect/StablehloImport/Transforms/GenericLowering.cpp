@@ -53,6 +53,8 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
+#include <set>
 #include <optional>
 #include <string>
 #include <vector>
@@ -89,6 +91,8 @@ constexpr int64_t kPeLinkEnd = 47 * 1024;
 constexpr int64_t kPeMinOverhead = 3072;
 constexpr int64_t kPeBaseBytes = 5120;
 constexpr int64_t kPeBytesPerLine = 24;
+/// The SPMD group primitives (grp_bcast and its queues) on a PE of a group.
+constexpr int64_t kPeGroupBytes = 1024;
 
 struct HelperSize {
   const char *name;
@@ -356,7 +360,23 @@ struct TT {
   NK nk = NK::None;
   std::vector<int64_t> shape;
   int64_t n = 1;
+  /// SPMD groups (DESIGN.md §3.5): a value split across the ranks keeps one
+  /// block per split dimension (`shape` is the block's extent, the local
+  /// array's layout). Its valid extent may differ by rank (the last block of
+  /// a dimension is partial, ranks past the last block hold none): sx[d] is
+  /// then a comptime name for it, and every loop over dimension d runs to
+  /// sx[d] instead of shape[d]. Empty (or an empty string): static.
+  std::vector<std::string> sx;
+  /// The value this type was read from (SPMD placement choices).
+  mlir::Value src;
 };
+
+bool symExt(const TT &t) {
+  for (const std::string &x : t.sx)
+    if (!x.empty())
+      return true;
+  return false;
+}
 
 std::vector<int64_t> stridesOf(const std::vector<int64_t> &shape) {
   std::vector<int64_t> st(shape.size(), 1);
@@ -1976,6 +1996,7 @@ bool isElementwise(llvm::StringRef name) {
 /// ...]` and owns no storage: it holds a reference on the buffer it reads, so
 /// nothing reuses or updates that buffer in place while the view is alive.
 /// Views are never written.
+struct VX;
 struct PV {
   TT t;
   bool splat = false;
@@ -1985,8 +2006,27 @@ struct PV {
   bool view = false;        // a strided view of `p`
   std::vector<int64_t> vst; // view: per-dimension strides
   int64_t voff = 0;         // view: element offset into `p`
+  /// View: a further, symbolic element offset (a comptime name: an SPMD
+  /// rank's block of a value every rank holds whole, DESIGN.md §3.5).
+  std::string vx;
+  /// A virtual value (SPMD groups): no storage, each element computed where
+  /// it is read from replicated values, iotas and splats (DESIGN.md §3.5).
+  /// `goff`: per-dimension global offset of the frame it is read in.
+  std::shared_ptr<VX> vexpr;
+  std::vector<std::string> goff;
 };
 
+/// A virtual value's recipe, evaluated at global indices.
+struct VX {
+  enum Kind { Iota, Op, Map } kind = Op;
+  mlir::Operation *op = nullptr; // Op: the elementwise op
+  std::vector<PV> args;          // Op: its operands; Map: the one operand
+  int64_t dim = 0;               // Iota: the dimension
+  /// Map: operand index d = mc[d] + ma[d] * g[mj[d]] (mj[d] < 0: mc[d]).
+  std::vector<int64_t> mj, ma, mc;
+};
+
+bool isVirtual(const PV &v) { return !v.splat && v.vexpr != nullptr; }
 bool isView(const PV &v) { return !v.splat && v.view; }
 /// Logical strides of a value's elements in its array.
 std::vector<int64_t> stridesOf(const std::vector<int64_t> &shape);
@@ -1996,8 +2036,12 @@ std::vector<int64_t> viewStrides(const PV &v) {
 /// A view laid out exactly like a row-major buffer (possibly at an offset):
 /// flat indexing still works.
 bool isContiguous(const PV &v) {
+  if (isVirtual(v))
+    return false;
   if (!isView(v))
     return true;
+  if (!v.vx.empty())
+    return false;
   auto rm = stridesOf(v.t.shape);
   for (size_t d = 0; d < rm.size(); ++d)
     if (v.t.shape[d] != 1 && v.vst[d] != rm[d])
@@ -2006,7 +2050,9 @@ bool isContiguous(const PV &v) {
 }
 /// The value is a plain buffer starting at element 0 of `p` (writable when
 /// it owns `p`).
-bool isPlain(const PV &v) { return !v.splat && !isView(v); }
+bool isPlain(const PV &v) {
+  return !v.splat && !isView(v) && !isVirtual(v);
+}
 
 /// A dense (non-splat) constant hoisted into a host input.
 struct Capture {
@@ -2015,6 +2061,83 @@ struct Capture {
   TT t;
   mlir::Attribute value; // as the device's words (f64 narrowed to f32)
 };
+
+/// Where a value lives in an SPMD group (DESIGN.md §3.5): a block
+/// distribution over the group's ranks. A rank's number is read as mixed-
+/// radix digits, the first most significant; digit k ranges over cnt
+/// values and selects block `digit * blk` .. `+ blk` of dimension `dim`
+/// (ranks from ranks() on hold nothing). A digit with dim -1 selects
+/// nothing: every rank along it holds the same blocks (replication); -2 is
+/// the same but marks a partial result, one term of a sum (or other
+/// reduction) over the ranks along it (only between an op and its combine).
+/// No dimension digit at all: every rank holds the whole value.
+struct Plc {
+  struct Dg {
+    int64_t dim, blk, cnt;
+  };
+  std::vector<Dg> dg;
+  bool rep() const {
+    for (const Dg &d : dg)
+      if (d.dim >= 0)
+        return false;
+    return true;
+  }
+  int64_t ranks() const {
+    int64_t r = 1;
+    for (const Dg &d : dg)
+      r *= d.cnt;
+    return r;
+  }
+  int find(int64_t dim) const {
+    for (size_t k = 0; k < dg.size(); ++k)
+      if (dg[k].dim == dim)
+        return (int)k;
+    return -1;
+  }
+  /// The rank-number stride of digit k.
+  int64_t place(size_t k) const {
+    int64_t r = 1;
+    for (size_t j = k + 1; j < dg.size(); ++j)
+      r *= dg[j].cnt;
+    return r;
+  }
+  void norm() {
+    if (rep())
+      dg.clear();
+  }
+};
+bool samePlc(Plc a, Plc b) {
+  a.norm();
+  b.norm();
+  if (a.dg.size() != b.dg.size())
+    return false;
+  for (size_t k = 0; k < a.dg.size(); ++k)
+    if (a.dg[k].dim != b.dg[k].dim || a.dg[k].cnt != b.dg[k].cnt ||
+        (a.dg[k].dim >= 0 && a.dg[k].blk != b.dg[k].blk))
+      return false;
+  return true;
+}
+
+/// `to` splits like `from` and further along some digit `from` holds
+/// whole (replicated): a rank's block of `to` is part of its block of
+/// `from`, so moving from one to the other is a local view.
+bool refines(Plc from, Plc to) {
+  from.norm();
+  to.norm();
+  if (from.dg.empty() || from.dg.size() != to.dg.size() || samePlc(from, to))
+    return false;
+  for (size_t k = 0; k < from.dg.size(); ++k) {
+    const Plc::Dg &c = from.dg[k], &t = to.dg[k];
+    if (c.cnt != t.cnt)
+      return false;
+    if (c.dim == t.dim && (c.dim < 0 || c.blk == t.blk))
+      continue;
+    if (c.dim == -1 && t.dim >= 0 && from.find(t.dim) < 0)
+      continue;
+    return false;
+  }
+  return true;
+}
 
 /// Program-wide state: inputs, captured constants.
 struct ProgramState {
@@ -2041,7 +2164,7 @@ std::string clampIdx(const TT &t, const std::string &x, int64_t hi) {
 /// Generates the CSL for one PE (one function result).
 class PeGen {
 public:
-  PeGen(ProgramState &ps) : ps(ps) {}
+  PeGen(ProgramState &ps, int grp = 1) : ps(ps), grp(grp) {}
 
   bool run(mlir::Block &body, mlir::Value result, std::string &err);
 
@@ -2103,6 +2226,10 @@ private:
       if ((kFits && (!bFits || ck < cb)) || (!kFits && !bFits && ck > cb))
         best = k;
     }
+    // A small value does not take a free buffer many times its size (a
+    // bigger value would then have to grow another one).
+    if (grp > 1 && best >= 0 && bufs[best].cap > 4 * n && n < 1024)
+      best = -1;
     if (best < 0) {
       bufs.push_back({word, n, 0});
       best = (int)bufs.size() - 1;
@@ -2112,8 +2239,35 @@ private:
     return best;
   }
   void release(const PV &v) {
+    if (isVirtual(v)) {
+      for (const PV &a : v.vexpr->args)
+        release(a);
+      return;
+    }
     if (v.buf >= 0 && bufs[v.buf].refs > 0)
       --bufs[v.buf].refs;
+  }
+  /// One more reference on every buffer `v` reads.
+  void retain(const PV &v) {
+    if (isVirtual(v)) {
+      for (const PV &a : v.vexpr->args)
+        retain(a);
+      return;
+    }
+    if (!v.splat && v.buf >= 0)
+      ++bufs[v.buf].refs;
+  }
+  /// `v` reads array `p` (directly or as a virtual value's operand).
+  static bool readsArray(const PV &v, const std::string &p) {
+    if (v.splat)
+      return false;
+    if (isVirtual(v)) {
+      for (const PV &a : v.vexpr->args)
+        if (readsArray(a, p))
+          return true;
+      return false;
+    }
+    return v.p == p;
   }
   PV newBuf(const TT &t) {
     PV v;
@@ -2148,18 +2302,33 @@ private:
   std::string atv(const PV &v, const std::vector<std::string> &iv) {
     if (v.splat)
       return v.s;
+    if (isVirtual(v))
+      return evalVirtual(v, iv);
     if (!isView(v))
       return at(v, linear(iv, stridesOf(v.t.shape)));
     std::string l = linear(iv, v.vst);
     if (v.voff)
       l = l == "0" ? std::to_string(v.voff)
                    : l + " + " + std::to_string(v.voff);
+    if (!v.vx.empty())
+      l = l == "0" ? v.vx : l + " + " + v.vx;
     return v.p + "[" + l + "]";
   }
+  /// A virtual value's element at local indices `iv` of the frame it is
+  /// read in (its global indices: iv + goff).
+  std::string evalVirtual(const PV &v, const std::vector<std::string> &iv) {
+    std::vector<std::string> g = iv;
+    for (size_t d = 0; d < g.size() && d < v.goff.size(); ++d)
+      if (!v.goff[d].empty())
+        g[d] = g[d] == "0" ? v.goff[d] : "(" + g[d] + " + " + v.goff[d] + ")";
+    return evalVX(*v.vexpr, v.t, g);
+  }
+  std::string evalVX(const VX &x, const TT &t,
+                     const std::vector<std::string> &g);
+  /// A view of `in` (any kind but virtual) with logical type `t`.
   static std::vector<std::string> zerosIdx(const PV &v) {
     return std::vector<std::string>(v.t.shape.size(), "0");
   }
-  /// A view of `in` with logical type `t`.
   PV viewOf(const PV &in, const TT &t, std::vector<int64_t> vst,
             int64_t voff) {
     PV v;
@@ -2169,23 +2338,24 @@ private:
     v.view = true;
     v.vst = std::move(vst);
     v.voff = voff;
+    v.vx = in.splat ? std::string() : in.vx;
     if (v.buf >= 0)
       ++bufs[v.buf].refs;
     return v;
   }
   /// Copy `src` (any kind) into the plain buffer `dst` (same element count).
   void copyAll(const PV &dst, const PV &src, const std::string &ind) {
-    if (dst.t.n == 1) {
+    if (dst.t.n == 1 && !symExt(dst.t)) {
       code += ind + dst.p + "[0] = " + atv(src, zerosIdx(src)) + ";\n";
       return;
     }
-    if (!isContiguous(src)) {
+    if (!isContiguous(src) || symExt(src.t)) {
       auto rm = stridesOf(src.t.shape);
       nest(src.t.shape, ind,
            [&](const std::vector<std::string> &iv, const std::string &in2) {
              code += in2 + sto(dst.p, linear(iv, rm)) + " = " + atv(src, iv) +
                      ";\n";
-           });
+           }, &src.t.sx);
       return;
     }
     code += ind + forRange(dst.t.n) + " |xe| {\n" + ind + "  " +
@@ -2206,20 +2376,26 @@ private:
 
   /// Nested loops over `shape`; `inner` receives one index expression per
   /// dimension ("0" for an extent-1 dimension, which gets no loop).
+  /// `sx`: symbolic loop extents (TT::sx) of an SPMD block, by dimension.
   void nest(const std::vector<int64_t> &shape, const std::string &ind,
             const std::function<void(const std::vector<std::string> &,
-                                     const std::string &)> &inner) {
+                                     const std::string &)> &inner,
+            const std::vector<std::string> *sx = nullptr) {
     std::vector<std::string> ivs;
     std::string cur = ind;
     int opened = 0;
-    for (int64_t d : shape) {
-      if (d == 1) {
+    for (size_t k = 0; k < shape.size(); ++k) {
+      int64_t d = shape[k];
+      bool sym = sx && k < sx->size() && !(*sx)[k].empty();
+      if (d == 1 && !sym) {
         ivs.push_back("0");
         continue;
       }
       std::string iv = fresh("xi");
-      code += cur + forRange(d) + " |" + iv +
-              "| {\n";
+      code += cur + (sym ? std::string("for (@range(") + ixT() + ", " +
+                               (*sx)[k] + " + " + zT() + "))"
+                         : forRange(d)) +
+              " |" + iv + "| {\n";
       cur += "  ";
       ivs.push_back(iv);
       ++opened;
@@ -2244,7 +2420,9 @@ private:
     return s.empty() ? "0" : s;
   }
 
-  bool typeOf(mlir::Value v, TT &t) {
+  /// The value's type: in an SPMD group, its local block (DESIGN.md §3.5);
+  /// `global`: the whole tensor's.
+  bool typeOf(mlir::Value v, TT &t, bool global = false) {
     auto rt = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
     if (!rt || !rt.hasStaticShape())
       return fail("value of type " + typeStr(v.getType()) +
@@ -2254,6 +2432,8 @@ private:
       return fail("element type " + typeStr(rt.getElementType()) +
                   " is not supported (the generic lowering handles " +
                   kSupportedTypes + ")");
+    t = TT();
+    t.src = v;
     t.et = *e;
     t.nk = nkOf(rt.getElementType());
     t.shape.assign(rt.getShape().begin(), rt.getShape().end());
@@ -2263,9 +2443,17 @@ private:
     if (t.n == 0)
       return fail("zero-element tensor " + typeStr(v.getType()) +
                   " is not supported");
+    if (grp > 1) {
+      if (global)
+        return true;
+      auto it = plcs.find(v);
+      if (it != plcs.end())
+        t = localTT(t, it->second);
+    }
     // Loop counters and flat indices are i16, or i32 on a PE whose cone
-    // needs them (forRange, run).
-    if (t.n > (gWideIdx ? (int64_t)INT32_MAX : (int64_t)32767))
+    // needs them (forRange, run). (In an SPMD group every array is a
+    // rank's block or a small replicated value; virtual values have none.)
+    if (grp == 1 && t.n > (gWideIdx ? (int64_t)INT32_MAX : (int64_t)32767))
       return fail("tensor " + typeStr(v.getType()) +
                   " has more elements than one PE can index (2^" +
                   (gWideIdx ? "31" : "15") +
@@ -2294,7 +2482,7 @@ private:
           return false;
     const PV &src = vals[v];
     for (auto &kv : vals)
-      if (kv.first != v && !kv.second.splat && kv.second.p == src.p &&
+      if (kv.first != v && readsArray(kv.second, src.p) &&
           !deadVals.contains(kv.first))
         return false;
     return true;
@@ -2332,6 +2520,156 @@ private:
                   llvm::DenseSet<mlir::Value> &dying);
   bool lowerBranches(mlir::Operation *op, const std::string &ind);
   void copyInto(const PV &dst, const PV &src, const std::string &ind);
+
+  // ---- SPMD groups (DESIGN.md §3.5) ----
+public:
+  /// Ranks of the group this PE region runs on (1: one PE, the lowering
+  /// of §3.4 unchanged).
+  int grp = 1;
+  /// Placement and global type of every host input the region reads (by
+  /// host index) and of its result: the composer's spmd_in / spmd_out.
+  std::map<unsigned, Plc> inPlc;
+  std::map<unsigned, TT> inGT;
+  Plc outPlc;
+  TT outGT;
+
+private:
+  llvm::DenseMap<mlir::Value, Plc> plcs;
+  /// The program's split axes (DESIGN.md §3.5): classes of dimensions that
+  /// ops tie together (an elementwise op's operands and result, a dot's
+  /// batch dimensions, a loop's carried values, ...), the heaviest of which
+  /// every value is split along.
+  struct Axis {
+    int cls;
+    int64_t blk, cnt;
+  };
+  std::vector<Axis> axes;
+  std::map<std::pair<const void *, int64_t>, int> axisKey;
+  /// A dimension a reshape merges from (or splits into) others: its
+  /// components, outermost first.
+  std::map<std::pair<const void *, int64_t>,
+           std::vector<std::pair<const void *, int64_t>>>
+      axisComp;
+  std::vector<int> axisPar;
+  int findAxis(int a) {
+    while (axisPar[a] != a)
+      a = axisPar[a] = axisPar[axisPar[a]];
+    return a;
+  }
+  void axisAnalysis(llvm::ArrayRef<mlir::Operation *> ops);
+  /// Host inputs (arguments, captured constants) too big to hold whole on
+  /// every rank whose split is not decided yet: the first op that reads
+  /// one picks it (the host then delivers each rank its block).
+  llvm::DenseSet<mlir::Value> unplaced;
+  llvm::DenseMap<mlir::Value, unsigned> hostIdxOf;
+  std::map<std::string, std::string> symNames;
+  /// Region code the comptime names need (declared at module scope).
+  std::string symDecls;
+  bool gtype(mlir::Value v, TT &t);
+  Plc plcOf(mlir::Value v) {
+    auto it = plcs.find(v);
+    return it == plcs.end() ? Plc() : it->second;
+  }
+  void setPlc(mlir::Value v, Plc p) {
+    p.norm();
+    if (p.dg.empty())
+      plcs.erase(v);
+    else
+      plcs[v] = p;
+  }
+  TT localTT(const TT &g, const Plc &p);
+  std::string symDecl(const std::string &key, const std::string &type,
+                      const std::string &expr);
+  std::string digitSym(const Plc &p, size_t k);
+  std::string offSym(const Plc &p, size_t k);
+  std::string extSym(const Plc &p, size_t k, int64_t ext);
+  Plc fresh(const TT &g, const std::vector<bool> *allowed = nullptr);
+  bool smallT(const TT &g) const;
+  bool weak(const Plc &p, const TT &g) const;
+  void adopt(mlir::Value v, const Plc &p);
+  void ensurePlaced(mlir::Value v);
+  PV localView(const PV &pv, const TT &g, const Plc &target);
+  PV frameOf(mlir::Value v, const Plc &target, const std::string &ind,
+             std::vector<PV> &temps);
+  PV frameOfPV(const PV &pv, const TT &g, const Plc &cur, const Plc &target,
+               const std::string &ind, std::vector<PV> &temps);
+  PV contiguous(const PV &pv, const std::string &ind,
+                std::vector<PV> &temps);
+  std::string ptrOf(const PV &v) const {
+    return v.buf >= 0 ? "&" + v.p : v.p;
+  }
+  void rotate(const PV &src, const Plc &sp, const std::vector<int64_t> &sext,
+              const PV &dst, const Plc &dp, const std::vector<int64_t> &dext,
+              const std::vector<int64_t> &shift,
+              const std::function<std::string(const std::string &,
+                                              const std::string &)> &comb,
+              const std::string &ind, int kind = -1);
+  /// rotate() through the region's sh_rot helper (one call instead of the
+  /// inline loops); false when the shape or combine does not suit it.
+  bool rotateCall(const PV &src, const Plc &sp,
+                  const std::vector<int64_t> &sext, const PV &dst,
+                  const Plc &dp, const std::vector<int64_t> &dext,
+                  const std::vector<int64_t> &shift, int kind,
+                  const std::string &ind);
+  bool needRot = false;
+  bool combineChain(const PV &part, const Plc &pp, const PV &acc,
+                    const std::function<std::string(const std::string &,
+                                                    const std::string &)>
+                        &comb,
+                    const std::string &ind);
+  /// The rotations' staging buffer (one round's block; rotations never
+  /// overlap, so one buffer serves them all), and typed views of it.
+  int64_t stgWords = 0;
+  PV staging(const TT &t) {
+    stgWords = std::max(stgWords, t.n * elemWords(t.et));
+    PV v;
+    v.t = t;
+    ET w = wordOf(t.et);
+    v.p = std::string("xgs") + (w == ET::F32 ? "f" : w == ET::I64 ? "l" : "i") +
+          "@@PE@@";
+    return v;
+  }
+
+public:
+  /// PE code bytes beyond the per-line estimate: the sh_rot helper.
+  int64_t extraCodeBytes() const { return needRot ? 1600 : 0; }
+
+private:
+  struct Bind {
+    mlir::Value v;
+    PV old;
+    bool wasDying;
+  };
+  void bindOperand(mlir::Operation *op, unsigned k, const Plc &target,
+                   const std::string &ind, llvm::DenseSet<mlir::Value> &dying,
+                   std::vector<Bind> &binds, std::vector<PV> &temps);
+  void unbind(std::vector<Bind> &binds, std::vector<PV> &temps,
+              llvm::DenseSet<mlir::Value> &dying);
+  bool lowerOpSpmd(mlir::Operation *op, const std::string &ind,
+                   llvm::DenseSet<mlir::Value> &dying);
+  bool lowerOpLocal(mlir::Operation *op, const std::string &ind,
+                    llvm::DenseSet<mlir::Value> &dying);
+  bool spmdElementwise(mlir::Operation *op, const std::string &ind,
+                       llvm::DenseSet<mlir::Value> &dying);
+  bool spmdView(mlir::Operation *op, const std::string &ind,
+                llvm::DenseSet<mlir::Value> &dying);
+  bool spmdDot(mlir::Operation *op, const std::string &ind,
+               llvm::DenseSet<mlir::Value> &dying);
+  bool spmdReduce(mlir::Operation *op, const std::string &ind,
+                  llvm::DenseSet<mlir::Value> &dying);
+  bool spmdWindowPull(mlir::Operation *op, const std::string &ind,
+                      llvm::DenseSet<mlir::Value> &dying);
+  bool spmdUpdateSlice(mlir::Operation *op, const std::string &ind,
+                       llvm::DenseSet<mlir::Value> &dying);
+  bool spmdBoxMove(mlir::Operation *op, const std::string &ind,
+                   llvm::DenseSet<mlir::Value> &dying);
+  bool spmdScatter(mlir::Operation *op, const std::string &ind,
+                   llvm::DenseSet<mlir::Value> &dying);
+  void moveFlat(const PV &src, const Plc &sp, const TT &gi, const PV &dst,
+                const Plc &dp, const TT &go, const std::string &ind);
+  bool spmdLocalOrReplicate(mlir::Operation *op, const std::string &ind,
+                            llvm::DenseSet<mlir::Value> &dying,
+                            const std::vector<std::vector<bool>> &batchDims);
 };
 
 unsigned PeGen::inputOperand(unsigned hostIdx, ET et, const std::string &ind,
@@ -2447,6 +2785,13 @@ bool PeGen::regionScalar(mlir::Region &r, llvm::ArrayRef<std::string> args,
 
 bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
                     llvm::DenseSet<mlir::Value> &dying) {
+  if (grp > 1)
+    return lowerOpSpmd(op, ind, dying);
+  return lowerOpLocal(op, ind, dying);
+}
+
+bool PeGen::lowerOpLocal(mlir::Operation *op, const std::string &ind,
+                         llvm::DenseSet<mlir::Value> &dying) {
   llvm::StringRef nm = op->getName().getStringRef();
   auto operand = [&](unsigned k) -> PV { return vals.lookup(op->getOperand(k)); };
 
@@ -2617,7 +2962,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
              }
              code += in2 + sto(r.p, linear(iv, ost)) + " = " + rnd(ex) +
                      ";\n";
-           });
+           }, &t.sx);
       if (!ok)
         return fail(e2);
       vals[op->getResult(0)] = r;
@@ -2815,7 +3160,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
                           iv[d] + ")";
            code += in2 + sto(r.p, linear(iv, st)) + " = " + atv(in, terms) +
                    ";\n";
-         });
+         }, &t.sx);
     vals[op->getResult(0)] = r;
     return true;
   }
@@ -2868,7 +3213,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
              code += in2 + asg + "\n";
            else
              code += in2 + "if (" + cond + ") { " + asg + " }\n";
-         });
+         }, &in.t.sx);
     vals[op->getResult(0)] = r;
     return true;
   }
@@ -2895,7 +3240,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
              if (o)
                oi += " + " + std::to_string(o * ost[dim]);
              code += in2 + sto(r.p, oi) + " = " + atv(in, iv) + ";\n";
-           });
+           }, &in.t.sx);
       off += in.t.shape[dim];
     }
     vals[op->getResult(0)] = r;
@@ -2949,8 +3294,11 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     if (lb.size() + lf.size() + rf.size() != t.shape.size())
       return fail("stablehlo.dot_general: result rank mismatch");
     std::vector<int64_t> cshape;
-    for (int64_t d : lc)
+    std::vector<std::string> csx;
+    for (int64_t d : lc) {
       cshape.push_back(l.t.shape[d]);
+      csx.push_back(d < (int64_t)l.t.sx.size() ? l.t.sx[d] : "");
+    }
     auto lst = stridesOf(l.t.shape), rst = stridesOf(rr.t.shape);
     auto ost = stridesOf(t.shape);
     PV r = newBuf(t);
@@ -2979,9 +3327,9 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
                   }
                   code += in3 + acc + " = " + acc + " + " +
                           atv(l, lt) + " * " + atv(rr, rt) + ";\n";
-                });
+                }, &csx);
            code += in2 + sto(r.p, linear(iv, ost)) + " = " + acc + ";\n";
-         });
+         }, &t.sx);
     vals[op->getResult(0)] = r;
     return true;
   }
@@ -2996,12 +3344,15 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     PV in0 = operand(0);
     const std::vector<int64_t> &ishape = in0.t.shape;
     std::vector<int64_t> keep, red, kshape, rshape;
+    std::vector<std::string> ksx, rsx;
     for (int64_t d = 0; d < (int64_t)ishape.size(); ++d) {
       bool isRed = false;
       for (int64_t x : dims)
         isRed |= x == d;
       (isRed ? red : keep).push_back(d);
       (isRed ? rshape : kshape).push_back(ishape[d]);
+      (isRed ? rsx : ksx).push_back(d < (int64_t)in0.t.sx.size() ? in0.t.sx[d]
+                                                                : "");
     }
     std::vector<PV> outs;
     for (unsigned k = 0; k < nres; ++k) {
@@ -3058,11 +3409,11 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
                   }
                   for (unsigned k = 0; k < nres; ++k)
                     code += in3 + accs[k] + " = " + res[k] + ";\n";
-                });
+                }, &rsx);
            for (unsigned k = 0; k < nres; ++k)
              code += in2 + sto(outs[k].p, linear(kv, ost)) + " = " +
                      accs[k] + ";\n";
-         });
+         }, &ksx);
     if (!ok)
       return false;
     for (unsigned k = 0; k < nres; ++k)
@@ -3212,7 +3563,7 @@ bool PeGen::lowerGather(mlir::Operation *op, const std::string &ind) {
   if (idxDimOfBatch.size() != bdims.size())
     return fail("stablehlo.gather: batch rank mismatch");
   for (size_t k = 0; k < bdims.size(); ++k)
-    if (bshape[k] != ishape[idxDimOfBatch[k]])
+    if (bshape[k] != ishape[idxDimOfBatch[k]] && grp == 1)
       return fail("stablehlo.gather: batch extent mismatch");
   // Operand dims that carry a window offset, in order, pair with offset_dims.
   std::vector<int64_t> wdims;
@@ -3222,11 +3573,15 @@ bool PeGen::lowerGather(mlir::Operation *op, const std::string &ind) {
   if (wdims.size() != offDims.size())
     return fail("stablehlo.gather: offset rank mismatch");
   std::vector<int64_t> wshape;
+  std::vector<std::string> bsx, wsx;
   for (size_t k = 0; k < wdims.size(); ++k) {
-    if (t.shape[offDims[k]] != sizes[wdims[k]])
+    if (t.shape[offDims[k]] != sizes[wdims[k]] && grp == 1)
       return fail("stablehlo.gather: offset extent mismatch");
     wshape.push_back(t.shape[offDims[k]]);
+    wsx.push_back(offDims[k] < (int64_t)t.sx.size() ? t.sx[offDims[k]] : "");
   }
+  for (int64_t d : bdims)
+    bsx.push_back(d < (int64_t)t.sx.size() ? t.sx[d] : "");
   for (int64_t d = 0; d < orank; ++d)
     if ((contains(collapsed, d) || contains(obd, d)) && sizes[d] != 1)
       return fail("stablehlo.gather: collapsed dim with slice size != 1");
@@ -3274,8 +3629,8 @@ bool PeGen::lowerGather(mlir::Operation *op, const std::string &ind) {
                 }
                 code += in3 + sto(r.p, linear(rv, ost)) + " = " +
                         atv(in, oterms) + ";\n";
-              });
-       });
+              }, &wsx);
+       }, &bsx);
   vals[op->getResult(0)] = r;
   return true;
 }
@@ -3464,6 +3819,9 @@ bool PeGen::lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
     win = upd.t.shape;
   } else if (!readI64s(getAttr(op, "slice_sizes"), win)) {
     return fail("stablehlo.dynamic_slice: bad slice_sizes");
+  } else if (grp > 1 && win.size() == t.shape.size()) {
+    // SPMD: the window's local block (whole along the split dimensions).
+    win = t.shape;
   }
   if ((int64_t)win.size() != rank)
     return fail(std::string(name) + ": window rank mismatch");
@@ -3507,7 +3865,7 @@ bool PeGen::lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
          [&](const std::vector<std::string> &iv, const std::string &in2) {
            code += in2 + sto(r.p, linear(iv, wst)) + " = " +
                    atv(in, offTerms(iv)) + ";\n";
-         });
+         }, &t.sx);
     vals[op->getResult(0)] = r;
     return true;
   }
@@ -3516,7 +3874,7 @@ bool PeGen::lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
        [&](const std::vector<std::string> &iv, const std::string &in2) {
          code += in2 + sto(r.p, offset(iv)) + " = " +
                  atv(upd, iv) + ";\n";
-       });
+       }, &upd.t.sx);
   vals[op->getResult(0)] = r;
   return true;
 }
@@ -3560,6 +3918,9 @@ bool PeGen::lowerCholesky(mlir::Operation *op, const std::string &ind) {
                 attrText(getAttr(op, "lower")));
   int64_t n = t.shape[rank - 1];
   std::vector<int64_t> bshape(t.shape.begin(), t.shape.end() - 2);
+  std::vector<std::string> bsx;
+  for (size_t d = 0; d < bshape.size(); ++d)
+    bsx.push_back(d < t.sx.size() ? t.sx[d] : "");
   auto ost = stridesOf(t.shape);
   PV r = newBuf(t);
   nest(bshape, ind,
@@ -3622,7 +3983,7 @@ bool PeGen::lowerCholesky(mlir::Operation *op, const std::string &ind) {
          code += in2 + "if (" + bad + ") {\n";
          fill("sh_nan()", in3);
          code += in2 + "}\n";
-       });
+       }, &bsx);
   vals[op->getResult(0)] = r;
   return true;
 }
@@ -3667,6 +4028,10 @@ bool PeGen::lowerTriangularSolve(mlir::Operation *op, const std::string &ind,
   auto xst = stridesOf(t.shape);
   std::vector<int64_t> outer(t.shape.begin(), t.shape.end() - 2);
   outer.push_back(*left ? k : m);
+  std::vector<std::string> osx;
+  for (size_t d = 0; d + 1 < outer.size(); ++d)
+    osx.push_back(d < t.sx.size() ? t.sx[d] : "");
+  osx.push_back("");
   // The matrix of the substitution: op(a) for left_side, op(a)ᵀ otherwise;
   // lower triangular exactly when `effLower`.
   bool mTrans = *left ? trans : !trans;
@@ -3705,7 +4070,7 @@ bool PeGen::lowerTriangularSolve(mlir::Operation *op, const std::string &ind,
          code += in3 + sto(x.p, X(i)) + " = " +
                  (*unit ? sacc : sacc + " / " + M(i, i)) + ";\n";
          code += in2 + "}\n";
-       });
+       }, &osx);
   vals[op->getResult(0)] = x;
   return true;
 }
@@ -3746,6 +4111,9 @@ bool PeGen::lowerSort(mlir::Operation *op, const std::string &ind,
     auto st = stridesOf(shape);
     std::vector<int64_t> oshape = shape;
     oshape[dim] = 1;
+    std::vector<std::string> osx = rts[0].sx;
+    if (dim < (int64_t)osx.size())
+      osx[dim].clear();
     bool ok = true;
     nest(oshape, ind,
          [&](const std::vector<std::string> &ov, const std::string &in2) {
@@ -3793,7 +4161,7 @@ bool PeGen::lowerSort(mlir::Operation *op, const std::string &ind,
            for (unsigned k = 0; k < n; ++k)
              code += in3 + sto(outs[k].p, pos(j)) + " = " + cur[k] + ";\n";
            code += in2 + "}\n";
-         });
+         }, &osx);
     if (!ok)
       return false;
   }
@@ -4365,8 +4733,42 @@ bool PeGen::lowerSeq(llvm::ArrayRef<mlir::Operation *> ops,
     });
     llvm::DenseSet<mlir::Value> wasDying = dying;
     code += ind + "// " + op->getName().getStringRef().str() + "\n";
+    size_t codeBefore = code.size();
     if (!lowerOp(op, ind, dying) || !snapResults(op, ind))
       return false;
+    if (grp > 1 && std::getenv("CEREBRASSTABLEHLO_SPMD_DEBUG")) {
+      llvm::errs() << "  " << op->getName().getStringRef();
+      for (mlir::Value r : op->getResults()) {
+        llvm::errs() << " " << typeStr(r.getType()) << " ";
+        PV v = vals.lookup(r);
+        if (isVirtual(v))
+          llvm::errs() << "virtual";
+        else if (v.splat)
+          llvm::errs() << "splat";
+        else {
+          Plc p = plcOf(r);
+          llvm::errs() << "{";
+          for (auto &g : p.dg)
+            llvm::errs() << g.dim << ":" << g.blk << "x" << g.cnt << " ";
+          llvm::errs() << "}";
+        }
+      }
+      size_t lines = 0;
+      for (size_t q = codeBefore; q < code.size(); ++q)
+        lines += code[q] == '\n';
+      int64_t live = 0, all = 0;
+      for (const Buf &b : bufs) {
+        all += b.cap * elemBytes(b.word);
+        if (b.refs)
+          live += b.cap * elemBytes(b.word);
+      }
+      llvm::errs() << " live " << live << " pool " << all;
+      llvm::errs() << " +" << lines << " lines"
+                   << (code.find("grp_bcast", codeBefore) != std::string::npos
+                           ? " ROT"
+                           : "")
+                   << "\n";
+    }
     if (viewMisuse)
       return fail("internal error: a strided view reached flat indexing in "
                   "'" + op->getName().getStringRef().str() + "'");
@@ -4430,6 +4832,33 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind,
   std::vector<bool> pass(n, false);
   for (unsigned k = 0; k < n; ++k)
     pass[k] = bterm0->getOperand(k) == bb.getArgument(k);
+  // SPMD: each carried value keeps one placement through the loop (its
+  // init's when split, else whole when small, else a fresh split); inits
+  // and body results in another placement are brought to it.
+  std::vector<Plc> stp(n);
+  std::vector<Bind> wbinds;
+  std::vector<PV> wtemps;
+  if (grp > 1) {
+    for (unsigned k = 0; k < n; ++k) {
+      mlir::Value init = op->getOperand(k);
+      TT g;
+      if (!typeOf(op->getResult(k), g, true))
+        return false;
+      if (unplaced.contains(init))
+        adopt(init, smallT(g) ? Plc() : fresh(g));
+      PV iv = vals.lookup(init);
+      bool split = !iv.splat && !isVirtual(iv) && plcs.count(init);
+      Plc p = split ? plcOf(init) : (pass[k] || smallT(g)) ? Plc() : fresh(g);
+      if (split && !pass[k] && (weak(p, g) || refines(p, fresh(g))))
+        p = fresh(g);
+      stp[k] = p;
+      if (!pass[k] && (iv.splat || isVirtual(iv) || !samePlc(plcOf(init), p)))
+        bindOperand(op, k, p, ind, dying, wbinds, wtemps);
+      setPlc(op->getResult(k), p);
+      setPlc(cb.getArgument(k), p);
+      setPlc(bb.getArgument(k), p);
+    }
+  }
   // The loop state: one buffer per carried value, filled from the inits. An
   // init this loop reads last hands over its buffer instead of being copied.
   std::vector<PV> st;
@@ -4552,6 +4981,21 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind,
     std::vector<PV> res, temps;
     for (unsigned k = 0; k < n; ++k)
       res.push_back(vals.lookup(bterm->getOperand(k)));
+    std::vector<PV> btemps;
+    if (grp > 1)
+      for (unsigned k = 0; k < n; ++k) {
+        if (pass[k])
+          continue;
+        mlir::Value bv = bterm->getOperand(k);
+        ensurePlaced(bv);
+        res[k] = vals.lookup(bv);
+        Plc cur = res[k].splat || isVirtual(res[k]) ? Plc() : plcOf(bv);
+        if (res[k].splat || isVirtual(res[k]) || !samePlc(cur, stp[k])) {
+          TT g;
+          typeOf(op->getResult(k), g, true);
+          res[k] = frameOfPV(res[k], g, cur, stp[k], in2, btemps);
+        }
+      }
     // Already in place: the result is the state buffer itself.
     auto inPlace = [&](unsigned k) {
       return isPlain(res[k]) && res[k].p == st[k].p;
@@ -4575,6 +5019,8 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind,
         copyInto(st[k], res[k], in2);
     for (const PV &t : temps)
       release(t);
+    for (const PV &t : btemps)
+      release(t);
     // Body values the new state was copied from. A pass-through argument is
     // the init's reference held by the loop result: kept.
     llvm::DenseSet<mlir::Value> released;
@@ -4592,6 +5038,7 @@ bool PeGen::lowerWhile(mlir::Operation *op, const std::string &ind,
   code += ind + "}\n";
   for (unsigned k = 0; k < n; ++k)
     vals[op->getResult(k)] = st[k];
+  unbind(wbinds, wtemps, dying);
   return true;
 }
 
@@ -4613,8 +5060,17 @@ bool PeGen::lowerBranches(mlir::Operation *op, const std::string &ind) {
     return fail(std::string(name) + (isIf ? ": predicate must be a scalar i1"
                                           : ": index must be a scalar i32"));
   std::vector<PV> res;
+  std::vector<Plc> rp;
   for (mlir::Value r : op->getResults()) {
     TT t;
+    if (grp > 1) {
+      // SPMD: each result whole when small, else split.
+      TT g;
+      if (!typeOf(r, g, true))
+        return false;
+      rp.push_back(smallT(g) ? Plc() : fresh(g));
+      setPlc(r, rp.back());
+    }
     if (!typeOf(r, t))
       return false;
     res.push_back(newBuf(t));
@@ -4660,12 +5116,24 @@ bool PeGen::lowerBranches(mlir::Operation *op, const std::string &ind) {
       keep.insert(v);
     if (!lowerSeq(ops, in2, keep, &owned))
       return false;
+    std::vector<PV> btemps;
     for (unsigned k = 0; k < res.size(); ++k) {
-      PV v = vals.lookup(term->getOperand(k));
+      mlir::Value tv = term->getOperand(k);
+      PV v = vals.lookup(tv);
+      if (grp > 1) {
+        ensurePlaced(tv);
+        v = vals.lookup(tv);
+        TT g;
+        typeOf(op->getResult(k), g, true);
+        Plc cur = v.splat || isVirtual(v) ? Plc() : plcOf(tv);
+        v = frameOfPV(v, g, cur, rp[k], in2, btemps);
+      }
       if (v.t.n != res[k].t.n || v.t.et != res[k].t.et)
         return fail(std::string(name) + ": branch result type mismatch");
       copyInto(res[k], v, in2);
     }
+    for (const PV &t : btemps)
+      release(t);
     llvm::DenseSet<mlir::Value> released;
     for (mlir::Value v : term->getOperands())
       if (owned.contains(v) && released.insert(v).second) {
@@ -4677,6 +5145,3351 @@ bool PeGen::lowerBranches(mlir::Operation *op, const std::string &ind) {
   for (unsigned k = 0; k < res.size(); ++k)
     vals[op->getResult(k)] = res[k];
   return true;
+}
+
+//===-- SPMD groups (DESIGN.md §3.5) ---------------------------------------===//
+//
+// A result whose cone does not fit one PE runs on a group of ranks (PEs on
+// the composer's snake) that all execute the same region. Every value has a
+// placement (Plc): held whole by every rank (replicated, "R"), or split into
+// blocks along some dimensions (a block distribution over the ranks). The
+// region's code works on each rank's block — the loop extents of a split
+// dimension are comptime names that differ by rank — and moves data between
+// ranks only through grp_bcast (the composer's group primitive): in round s
+// every rank receives rank s's block and keeps the part it needs. A value
+// that is cheap to recompute where it is read (an iota, an elementwise op of
+// replicated values) is virtual: it has no storage and no placement.
+
+/// Words above which a value is split across the group instead of being
+/// held whole by every rank (CEREBRASSTABLEHLO_SPMD_REP_WORDS overrides it:
+/// tests split small tensors).
+int64_t repMaxWords() {
+  static int64_t v = [] {
+    const char *e = std::getenv("CEREBRASSTABLEHLO_SPMD_REP_WORDS");
+    return e ? std::max<int64_t>(1, std::atoll(e)) : (int64_t)1024;
+  }();
+  return v;
+}
+
+bool PeGen::smallT(const TT &g) const {
+  return g.n * elemWords(g.et) <= repMaxWords();
+}
+
+/// Elements of a rank's block of a value of type g placed p.
+int64_t localWords(const Plc &p, const TT &g) {
+  int64_t local = 1;
+  for (size_t d = 0; d < g.shape.size(); ++d) {
+    int64_t e = g.shape[d];
+    for (const Plc::Dg &x : p.dg)
+      if (x.dim == (int64_t)d)
+        e = std::min(e, x.blk);
+    local *= e;
+  }
+  return local;
+}
+
+/// A split that leaves a big value on less than half of the group's ranks'
+/// worth of blocks: a fresh split of the result does better.
+bool PeGen::weak(const Plc &p, const TT &g) const {
+  int64_t local = localWords(p, g);
+  return local > repMaxWords() && local * grp > 2 * g.n;
+}
+
+std::string PeGen::symDecl(const std::string &key, const std::string &type,
+                           const std::string &expr) {
+  auto it = symNames.find(key);
+  if (it != symNames.end())
+    return it->second;
+  std::string name = "xg@@PE@@_" + std::to_string(symNames.size());
+  symNames[key] = name;
+  symDecls += "const " + name + ": " + type + " = " + expr + ";\n";
+  return name;
+}
+
+std::string PeGen::digitSym(const Plc &p, size_t k) {
+  int64_t place = p.place(k), cnt = p.dg[k].cnt;
+  return symDecl("d:" + std::to_string(place) + ":" + std::to_string(cnt),
+                 "i32",
+                 "(@as(i32, grp_rank) / " + std::to_string(place) + ") % " +
+                     std::to_string(cnt));
+}
+
+std::string PeGen::offSym(const Plc &p, size_t k) {
+  int64_t place = p.place(k), cnt = p.dg[k].cnt, blk = p.dg[k].blk;
+  std::string d = digitSym(p, k);
+  return symDecl("o:" + std::to_string(place) + ":" + std::to_string(cnt) +
+                     ":" + std::to_string(blk),
+                 ixT(),
+                 "@as(" + std::string(ixT()) + ", " + d + " * " +
+                     std::to_string(blk) + ")");
+}
+
+/// The valid extent of dimension dg[k].dim (global extent `ext`) on this
+/// rank; "" when it is the block on every rank.
+std::string PeGen::extSym(const Plc &p, size_t k, int64_t ext) {
+  int64_t blk = p.dg[k].blk, cnt = p.dg[k].cnt, tot = p.ranks();
+  if (ext == cnt * blk && tot == grp)
+    return "";
+  std::string d = digitSym(p, k);
+  std::string e = std::to_string(ext), b = std::to_string(blk);
+  std::string rem = "(" + e + " - " + d + " * " + b + ")";
+  return symDecl("e:" + std::to_string(p.place(k)) + ":" +
+                     std::to_string(cnt) + ":" + b + ":" + e + ":" +
+                     std::to_string(tot),
+                 ixT(),
+                 "@as(" + std::string(ixT()) + ", if (@as(i32, grp_rank) >= " +
+                     std::to_string(tot) + ") @as(i32, 0) else if (" + rem +
+                     " >= " + b + ") @as(i32, " + b + ") else if (" + rem +
+                     " > 0) " + rem + " else @as(i32, 0))");
+}
+
+TT PeGen::localTT(const TT &g, const Plc &p) {
+  TT t = g;
+  t.sx.assign(g.shape.size(), "");
+  bool any = false;
+  for (size_t k = 0; k < p.dg.size(); ++k) {
+    int64_t d = p.dg[k].dim;
+    if (d < 0 || d >= (int64_t)g.shape.size())
+      continue;
+    int64_t ext = g.shape[d];
+    t.shape[d] = std::min(p.dg[k].blk, ext);
+    t.sx[d] = extSym(p, k, ext);
+    any |= !t.sx[d].empty();
+  }
+  if (!any)
+    t.sx.clear();
+  t.n = 1;
+  for (int64_t e : t.shape)
+    t.n *= e;
+  return t;
+}
+
+/// Blocks of a dimension of extent `ext` over at most `rem` ranks: whole
+/// blocks (a divisor count) when that keeps at least half the ranks busy —
+/// a reshape then maps the blocks — else the fewest blocks of equal size.
+static void splitDim(int64_t ext, int64_t rem, int64_t &blk, int64_t &cnt) {
+  cnt = std::min(ext, rem);
+  for (int64_t c = cnt; c >= 2 && 2 * c >= cnt; --c)
+    if (ext % c == 0) {
+      blk = ext / c;
+      cnt = c;
+      return;
+    }
+  blk = (ext + cnt - 1) / cnt;
+  cnt = (ext + blk - 1) / blk;
+}
+
+/// A placement for a value no operand constrains: blocks along its outer
+/// dimensions (those `allowed`), as many ranks as the group has.
+Plc PeGen::fresh(const TT &g, const std::vector<bool> *allowed) {
+  // The program's split axes (axisAnalysis): every value split along them
+  // the same way, so values meet in the same blocks.
+  if (!axes.empty() && g.src) {
+    Plc a;
+    bool any = false;
+    std::vector<bool> used(g.shape.size(), false);
+    auto ok = [&](size_t d) {
+      return !used[d] && (!allowed || (d < allowed->size() && (*allowed)[d]));
+    };
+    for (const Axis &x : axes) {
+      int64_t dim = -1, blk = x.blk;
+      for (size_t d = 0; d < g.shape.size() && dim < 0; ++d) {
+        auto it = axisKey.find({g.src.getAsOpaquePointer(), (int64_t)d});
+        if (it != axisKey.end() && findAxis(it->second) == x.cls && ok(d))
+          dim = d;
+      }
+      // A dimension merged from the axis (its outermost component) and
+      // whole inner ones: the axis's blocks times the inner extent.
+      for (size_t d = 0; d < g.shape.size() && dim < 0; ++d) {
+        auto it = axisComp.find({g.src.getAsOpaquePointer(), (int64_t)d});
+        if (it == axisComp.end() || it->second.empty() || !ok(d))
+          continue;
+        auto k0 = axisKey.find(it->second[0]);
+        if (k0 == axisKey.end() || findAxis(k0->second) != x.cls)
+          continue;
+        int64_t inner = 1;
+        for (size_t q = 1; q < it->second.size(); ++q) {
+          mlir::Value cv = mlir::Value::getFromOpaquePointer(it->second[q].first);
+          inner *= mlir::cast<mlir::RankedTensorType>(cv.getType())
+                       .getShape()[it->second[q].second];
+        }
+        dim = d;
+        blk = x.blk * inner;
+      }
+      if (dim >= 0)
+        used[dim] = true;
+      a.dg.push_back({dim, blk, x.cnt});
+      any |= dim >= 0;
+    }
+    if (any && !weak(a, g))
+      return a;
+  }
+  Plc p;
+  int64_t rem = grp;
+  for (size_t d = 0; d < g.shape.size() && rem >= 2; ++d) {
+    if (allowed && (d >= allowed->size() || !(*allowed)[d]))
+      continue;
+    int64_t ext = g.shape[d];
+    if (ext <= 1)
+      continue;
+    int64_t c, blk;
+    splitDim(ext, rem, blk, c);
+    p.dg.push_back({(int64_t)d, blk, c});
+    rem /= c;
+  }
+  return p;
+}
+
+void PeGen::adopt(mlir::Value v, const Plc &p0) {
+  if (!unplaced.contains(v))
+    return;
+  unplaced.erase(v);
+  Plc p = p0;
+  p.norm();
+  setPlc(v, p);
+  TT g;
+  typeOf(v, g, true);
+  PV &pv = vals[v];
+  pv.t = p.dg.empty() ? g : localTT(g, p);
+  dataBytes += pv.t.n * elemBytes(pv.t.et);
+  if (std::getenv("CEREBRASSTABLEHLO_SPMD_DEBUG")) {
+    llvm::errs() << "  input " << typeStr(v.getType()) << " {";
+    for (auto &x : p.dg)
+      llvm::errs() << x.dim << ":" << x.blk << "x" << x.cnt << " ";
+    llvm::errs() << "} " << pv.t.n << " words\n";
+  }
+}
+
+void PeGen::ensurePlaced(mlir::Value v) {
+  if (!unplaced.contains(v))
+    return;
+  TT g;
+  typeOf(v, g, true);
+  adopt(v, smallT(g) ? Plc() : fresh(g));
+}
+
+/// `pv`, a value every rank holds whole (or a virtual one), read in the
+/// frame of placement `target`: this rank's block, as a view.
+PV PeGen::localView(const PV &pv, const TT &g, const Plc &target) {
+  TT lt = localTT(g, target);
+  if (pv.splat) {
+    PV r = pv;
+    r.t = lt;
+    return r;
+  }
+  if (isVirtual(pv)) {
+    PV r = pv;
+    r.t = lt;
+    r.goff.assign(g.shape.size(), "");
+    for (size_t k = 0; k < target.dg.size(); ++k)
+      if (target.dg[k].dim >= 0)
+        r.goff[target.dg[k].dim] = offSym(target, k);
+    retain(r);
+    return r;
+  }
+  auto st = viewStrides(pv);
+  PV r = viewOf(pv, lt, st, pv.voff);
+  for (size_t k = 0; k < target.dg.size(); ++k) {
+    int64_t d = target.dg[k].dim;
+    if (d < 0 || st[d] == 0)
+      continue;
+    std::string term = offSym(target, k);
+    if (st[d] != 1)
+      term += "*" + std::to_string(st[d]);
+    r.vx = r.vx.empty() ? term : r.vx + " + " + term;
+  }
+  if (!r.vx.empty())
+    r.view = true;
+  return r;
+}
+
+PV PeGen::contiguous(const PV &pv, const std::string &ind,
+                     std::vector<PV> &temps) {
+  if (isPlain(pv))
+    return pv;
+  PV r = newBuf(pv.t);
+  copyAll(r, pv, ind);
+  temps.push_back(r);
+  return r;
+}
+
+PV PeGen::frameOf(mlir::Value v, const Plc &target, const std::string &ind,
+                  std::vector<PV> &temps) {
+  if (unplaced.contains(v)) {
+    adopt(v, target);
+    return vals[v];
+  }
+  TT g;
+  typeOf(v, g, true);
+  PV pv = vals.lookup(v);
+  Plc cur = plcOf(v);
+  // A broadcast or transposed view of a split value, wanted in another
+  // placement: move the (smaller) viewed value into the placement the
+  // target pulls back to, and view it again.
+  mlir::Operation *def = v.getDefiningOp();
+  if (def && !pv.splat && !isVirtual(pv) && !cur.dg.empty() &&
+      !samePlc(cur, target) && isView(pv)) {
+    llvm::StringRef nm = def->getName().getStringRef();
+    mlir::Value src = def->getNumOperands() ? def->getOperand(0)
+                                            : mlir::Value();
+    TT gs;
+    if (src && (nm == "stablehlo.broadcast_in_dim" ||
+                nm == "stablehlo.transpose") &&
+        plcs.count(src) && !unplaced.contains(src) && typeOf(src, gs, true)) {
+      std::vector<int64_t> map; // result dimension -> operand dimension
+      map.assign(g.shape.size(), -1);
+      bool okMap = true;
+      if (nm == "stablehlo.broadcast_in_dim") {
+        std::vector<int64_t> bd;
+        okMap = readI64s(getAttr(def, "broadcast_dimensions"), bd) &&
+                bd.size() == gs.shape.size();
+        for (size_t d = 0; okMap && d < bd.size(); ++d)
+          if (gs.shape[d] != 1)
+            map[bd[d]] = d;
+      } else {
+        std::vector<int64_t> perm;
+        okMap = readI64s(getAttr(def, "permutation"), perm) &&
+                perm.size() == g.shape.size();
+        for (size_t j = 0; okMap && j < perm.size(); ++j)
+          map[j] = perm[j];
+      }
+      if (okMap) {
+        Plc pulled;
+        for (const Plc::Dg &x : target.dg)
+          pulled.dg.push_back({x.dim < 0 ? x.dim : map[x.dim], x.blk, x.cnt});
+        PV xs = frameOf(src, pulled, ind, temps);
+        TT lt = localTT(g, target);
+        auto ist = viewStrides(xs);
+        std::vector<int64_t> vst(g.shape.size(), 0);
+        for (size_t j = 0; j < g.shape.size(); ++j)
+          if (map[j] >= 0)
+            vst[j] = ist[map[j]];
+        PV r = viewOf(xs, lt, vst, xs.voff);
+        r.view = true;
+        temps.push_back(r);
+        return r;
+      }
+    }
+  }
+  return frameOfPV(pv, g, cur, target, ind, temps);
+}
+
+PV PeGen::frameOfPV(const PV &pv, const TT &g, const Plc &cur0,
+                    const Plc &target0, const std::string &ind,
+                    std::vector<PV> &temps) {
+  Plc cur = cur0, target = target0;
+  cur.norm();
+  target.norm();
+  if (pv.splat) {
+    PV r = pv;
+    r.t = localTT(g, target);
+    return r;
+  }
+  if (!isVirtual(pv) && samePlc(cur, target))
+    return pv;
+  if (isVirtual(pv) || cur.dg.empty()) {
+    PV r = localView(pv, g, target);
+    temps.push_back(r);
+    return r;
+  }
+  // A refinement: the same digits, the target splitting along some digit a
+  // dimension the value holds whole (it is replicated along that digit) —
+  // each rank already holds its block: a view at the block's offset.
+  if (cur.dg.size() == target.dg.size()) {
+    bool refine = true;
+    std::vector<size_t> extra;
+    for (size_t k = 0; k < cur.dg.size() && refine; ++k) {
+      const Plc::Dg &c = cur.dg[k], &t = target.dg[k];
+      if (c.cnt != t.cnt)
+        refine = false;
+      else if (c.dim == t.dim && (c.dim < 0 || c.blk == t.blk))
+        continue;
+      else if (c.dim == -1 && t.dim >= 0 && cur.find(t.dim) < 0)
+        extra.push_back(k);
+      else
+        refine = false;
+    }
+    if (refine) {
+      TT lt = localTT(g, target);
+      auto st = viewStrides(pv);
+      PV r = viewOf(pv, lt, st, pv.voff);
+      for (size_t k : extra) {
+        int64_t d = target.dg[k].dim;
+        if (st[d] == 0)
+          continue;
+        std::string term = offSym(target, k);
+        if (st[d] != 1)
+          term += "*" + std::to_string(st[d]);
+        r.vx = r.vx.empty() ? term : r.vx + " + " + term;
+      }
+      temps.push_back(r);
+      return r;
+    }
+  }
+  // Another split: through the group.
+  PV src = contiguous(pv, ind, temps);
+  PV dst = newBuf(localTT(g, target));
+  rotate(src, cur, g.shape, dst, target, g.shape,
+         std::vector<int64_t>(g.shape.size(), 0), nullptr, ind);
+  temps.push_back(dst);
+  return dst;
+}
+
+/// Moves `src` (placement sp, global extents sext) into `dst` (placement
+/// dp, global extents dext; a plain local array): every element of src at
+/// global index i lands at dst's global index i + shift, where that index is
+/// in this rank's block of dst (and inside dext). `comb` combines the
+/// incoming element with dst's (null: overwrite). A split src goes through
+/// the group: one grp_bcast round per block of src (one rank per
+/// replication class; every rank of a partial class, -2); a src every rank
+/// holds whole is read directly.
+void PeGen::rotate(const PV &src, const Plc &sp0, const std::vector<int64_t> &sext,
+                   const PV &dst, const Plc &dp0,
+                   const std::vector<int64_t> &dext,
+                   const std::vector<int64_t> &shift,
+                   const std::function<std::string(const std::string &,
+                                                   const std::string &)> &comb,
+                   const std::string &ind, int kind) {
+  if ((comb ? kind > 0 : true) &&
+      rotateCall(src, sp0, sext, dst, dp0, dext, shift, comb ? kind : 0, ind))
+    return;
+  Plc sp = sp0, dp = dp0;
+  dp.norm();
+  bool rounds = !sp.rep() || [&] {
+    for (const Plc::Dg &d : sp.dg)
+      if (d.dim == -2)
+        return true;
+    return false;
+  }();
+  size_t rank = sext.size();
+  const char *ix = ixT();
+  std::string in2 = ind;
+  PV stg;
+  std::string xs;
+  if (rounds) {
+    stg = staging(src.t);
+    xs = fresh("xr");
+    code += ind + "for (@range(i16, " + std::to_string(sp.ranks()) + " + sh_z)) |" +
+            xs + "| {\n";
+    in2 += "  ";
+    std::string cond;
+    for (size_t k = 0; k < sp.dg.size(); ++k)
+      if (sp.dg[k].dim == -1)
+        cond += std::string(cond.empty() ? "" : " and ") + "(" + xs + " / " +
+                std::to_string(sp.place(k)) + ") % " +
+                std::to_string(sp.dg[k].cnt) + " == 0";
+    if (!cond.empty()) {
+      code += in2 + "if (" + cond + ") {\n";
+      in2 += "  ";
+    }
+    code += in2 + "grp_bcast(@ptrcast([*]u32, " + ptrOf(src) + "), " + xs +
+            ", @ptrcast([*]u32, " + ptrOf(stg) + "), " +
+            std::to_string(src.t.n * elemWords(src.t.et)) + ");\n";
+  }
+  // Per dimension: the part of this round's source block (global
+  // [sl, sl + sn)) that lands in this rank's block of dst ([dl, dl + dn)).
+  std::vector<std::string> cnt(rank), dbase, sbase, conds;
+  std::vector<std::string> dterm(rank), sterm(rank);
+  auto dst_st = stridesOf(dst.t.shape);
+  auto src_st = stridesOf(src.t.shape);
+  std::string db, sb;
+  for (size_t d = 0; d < rank; ++d) {
+    int ks = sp.find((int64_t)d);
+    int kd = dp.find((int64_t)d);
+    if (ks < 0 && kd < 0 && shift[d] == 0 && sext[d] == dext[d]) {
+      cnt[d] = "";  // the whole dimension, static
+      continue;
+    }
+    std::string sl = "0", sn = std::to_string(sext[d]);
+    if (ks >= 0) {
+      const Plc::Dg &g = sp.dg[ks];
+      sl = fresh("xs");
+      code += in2 + "const " + sl + ": " + ix + " = @as(" + ix + ", (" + xs +
+              " / " + std::to_string(sp.place(ks)) + ") % " +
+              std::to_string(g.cnt) + ") * " + std::to_string(g.blk) + ";\n";
+      sn = fresh("xs");
+      code += in2 + "var " + sn + ": " + ix + " = " + std::to_string(sext[d]) +
+              " - " + sl + ";\n";
+      code += in2 + "if (" + sn + " > " + std::to_string(g.blk) + ") { " + sn +
+              " = " + std::to_string(g.blk) + "; }\n";
+    }
+    std::string tl = shift[d] ? "(" + sl + " + " + std::to_string(shift[d]) + ")"
+                              : sl;
+    std::string dl = "0", dn = std::to_string(dext[d]);
+    if (kd >= 0) {
+      dl = offSym(dp, kd);
+      std::string e = extSym(dp, kd, dext[d]);
+      dn = e.empty() ? std::to_string(dp.dg[kd].blk) : e;
+    }
+    std::string lo = fresh("xs"), hi = fresh("xs");
+    code += in2 + "var " + lo + ": " + ix + " = " + tl + ";\n";
+    code += in2 + "if (" + dl + " > " + lo + ") { " + lo + " = " + dl + "; }\n";
+    code += in2 + "var " + hi + ": " + ix + " = " + tl + " + " + sn + ";\n";
+    code += in2 + "if (" + dl + " + " + dn + " < " + hi + ") { " + hi + " = " +
+            dl + " + " + dn + "; }\n";
+    cnt[d] = fresh("xs");
+    code += in2 + "const " + cnt[d] + ": " + ix + " = " + hi + " - " + lo +
+            ";\n";
+    conds.push_back(cnt[d] + " > 0");
+    auto addTerm = [](std::string &acc, const std::string &t, int64_t st) {
+      if (st == 0)
+        return;
+      std::string x = st == 1 ? "(" + t + ")" : "(" + t + ")*" + std::to_string(st);
+      acc = acc.empty() ? x : acc + " + " + x;
+    };
+    addTerm(db, lo + " - " + dl, dst_st[d]);
+    if (rounds)
+      addTerm(sb, lo + " - " + tl, src_st[d]);
+    else
+      sterm[d] = lo + " - " + std::to_string(shift[d]);
+  }
+  std::string in3 = in2;
+  if (!conds.empty()) {
+    std::string c;
+    for (auto &x : conds)
+      c += (c.empty() ? "" : " and ") + x;
+    code += in2 + "if (" + c + ") {\n";
+    in3 += "  ";
+  }
+  std::vector<int64_t> shp(rank);
+  std::vector<std::string> sx(rank);
+  for (size_t d = 0; d < rank; ++d) {
+    shp[d] = cnt[d].empty() ? dext[d] : 0;
+    sx[d] = cnt[d];
+  }
+  nest(shp, in3,
+       [&](const std::vector<std::string> &iv, const std::string &in4) {
+         std::string di = linear(iv, dst_st);
+         if (!db.empty())
+           di = di == "0" ? db : db + " + " + di;
+         std::string x;
+         if (rounds) {
+           std::string si = linear(iv, src_st);
+           if (!sb.empty())
+             si = si == "0" ? sb : sb + " + " + si;
+           x = stg.p + "[" + si + "]";
+         } else {
+           std::vector<std::string> gi(rank);
+           for (size_t d = 0; d < rank; ++d) {
+             if (sterm[d].empty())
+               gi[d] = iv[d];
+             else
+               gi[d] = iv[d] == "0" ? "(" + sterm[d] + ")"
+                                    : "(" + sterm[d] + " + " + iv[d] + ")";
+           }
+           x = atv(src, gi);
+         }
+         std::string dref = dst.p + "[" + di + "]";
+         code += in4 + sto(dst.p, di) + " = " + (comb ? comb(dref, x) : x) +
+                 ";\n";
+       },
+       &sx);
+  if (!conds.empty())
+    code += in2 + "}\n";
+  if (rounds) {
+    while (in2.size() > ind.size()) {
+      in2.resize(in2.size() - 2);
+      code += in2 + "}\n";
+    }
+  }
+}
+
+/// The SPMD region's generic rotation (rotate()): `p` describes the move —
+/// p[0] rank, p[1] rounds, p[2] words per block, p[3] source digits; then
+/// per digit (place, cnt, blk, dim); then per dimension (source extent,
+/// shift, this rank's destination offset and extent, destination stride,
+/// staging stride). `comb`: 0 copy, else the combine of rotateCall's table.
+static const char *kRotHelper = R"CSL(
+fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16) void {
+  const R = p[0];
+  const nd = p[3];
+  var cnt = @zeros([6]i16);
+  var dst_st = @zeros([6]i16);
+  var stg_st = @zeros([6]i16);
+  for (@range(i16, p[1] + sh_z)) |s| {
+    var skip = false;
+    for (@range(i16, nd + sh_z)) |k| {
+      if (p[4 + 4 * k + 3] == -1 and (s / p[4 + 4 * k]) % p[4 + 4 * k + 1] != 0) {
+        skip = true;
+      }
+    }
+    if (!skip) {
+      grp_bcast(src, s, stg, p[2]);
+      var ok = true;
+      var db: i16 = 0;
+      var sb: i16 = 0;
+      for (@range(i16, 6 + sh_z)) |d| {
+        cnt[d] = 1;
+        dst_st[d] = 0;
+        stg_st[d] = 0;
+        if (d < R) {
+          const b = 4 + 4 * nd + 6 * d;
+          var sl: i16 = 0;
+          var sn: i16 = p[b];
+          for (@range(i16, nd + sh_z)) |k| {
+            if (p[4 + 4 * k + 3] == d) {
+              sl = ((s / p[4 + 4 * k]) % p[4 + 4 * k + 1]) * p[4 + 4 * k + 2];
+              sn = p[b] - sl;
+              if (sn > p[4 + 4 * k + 2]) { sn = p[4 + 4 * k + 2]; }
+            }
+          }
+          const tl = sl + p[b + 1];
+          var lo = tl;
+          if (p[b + 2] > lo) { lo = p[b + 2]; }
+          var hi = tl + sn;
+          if (p[b + 2] + p[b + 3] < hi) { hi = p[b + 2] + p[b + 3]; }
+          cnt[d] = hi - lo;
+          if (cnt[d] <= 0) { ok = false; }
+          dst_st[d] = p[b + 4];
+          stg_st[d] = p[b + 5];
+          db += (lo - p[b + 2]) * p[b + 4];
+          sb += (lo - tl) * p[b + 5];
+        }
+      }
+      if (ok) {
+        for (@range(i16, cnt[0] + sh_z)) |a0| {
+          const d0 = db + a0 * dst_st[0];
+          const s0 = sb + a0 * stg_st[0];
+          for (@range(i16, cnt[1] + sh_z)) |a1| {
+            const d1 = d0 + a1 * dst_st[1];
+            const s1 = s0 + a1 * stg_st[1];
+            for (@range(i16, cnt[2] + sh_z)) |a2| {
+              const d2 = d1 + a2 * dst_st[2];
+              const s2 = s1 + a2 * stg_st[2];
+              for (@range(i16, cnt[3] + sh_z)) |a3| {
+                const d3 = d2 + a3 * dst_st[3];
+                const s3 = s2 + a3 * stg_st[3];
+                for (@range(i16, cnt[4] + sh_z)) |a4| {
+                  const d4 = d3 + a4 * dst_st[4];
+                  const s4 = s3 + a4 * stg_st[4];
+                  for (@range(i16, cnt[5] + sh_z)) |a5| {
+                    const x = d4 + a5 * dst_st[5];
+                    const y = stg[s4 + a5 * stg_st[5]];
+                    const o = dst[x];
+                    var v: u32 = y;
+                    if (comb == 1) {
+                      v = @bitcast(u32, @bitcast(f32, o) + @bitcast(f32, y));
+                    } else if (comb == 2) {
+                      v = @bitcast(u32, @bitcast(i32, o) + @bitcast(i32, y));
+                    } else if (comb == 3) {
+                      v = @bitcast(u32, @bitcast(f32, o) * @bitcast(f32, y));
+                    } else if (comb == 4) {
+                      v = @bitcast(u32, @bitcast(i32, o) * @bitcast(i32, y));
+                    } else if (comb == 5) {
+                      v = @bitcast(u32, sh_maxf(@bitcast(f32, o), @bitcast(f32, y)));
+                    } else if (comb == 6) {
+                      v = @bitcast(u32, sh_minf(@bitcast(f32, o), @bitcast(f32, y)));
+                    } else if (comb == 7) {
+                      if (@bitcast(i32, o) > @bitcast(i32, y)) { v = o; }
+                    } else if (comb == 8) {
+                      if (@bitcast(i32, o) < @bitcast(i32, y)) { v = o; }
+                    } else if (comb == 9) {
+                      if (o > y) { v = o; }
+                    } else if (comb == 10) {
+                      if (o < y) { v = o; }
+                    } else if (comb == 11) {
+                      v = o & y;
+                    } else if (comb == 12) {
+                      v = o | y;
+                    } else if (comb == 13) {
+                      v = o ^ y;
+                    }
+                    dst[x | sh_z] = v;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+)CSL";
+
+bool PeGen::rotateCall(const PV &src, const Plc &sp0,
+                       const std::vector<int64_t> &sext, const PV &dst,
+                       const Plc &dp0, const std::vector<int64_t> &dext,
+                       const std::vector<int64_t> &shift, int kind,
+                       const std::string &ind) {
+  Plc sp = sp0, dp = dp0;
+  dp.norm();
+  size_t rank = sext.size();
+  bool rounds = !sp.dg.empty();
+  if (!rounds || rank > 6 || elemWords(src.t.et) != 1 ||
+      elemWords(dst.t.et) != 1 || gWideIdx)
+    return false;
+  PV stg = staging(src.t);
+  std::vector<std::string> pv;
+  pv.push_back(std::to_string(rank));
+  pv.push_back(std::to_string(sp.ranks()));
+  pv.push_back(std::to_string(src.t.n));
+  pv.push_back(std::to_string(sp.dg.size()));
+  for (size_t k = 0; k < sp.dg.size(); ++k) {
+    pv.push_back(std::to_string(sp.place(k)));
+    pv.push_back(std::to_string(sp.dg[k].cnt));
+    pv.push_back(std::to_string(sp.dg[k].blk));
+    pv.push_back(std::to_string(sp.dg[k].dim));
+  }
+  auto dst_st = stridesOf(dst.t.shape), src_st = stridesOf(src.t.shape);
+  for (size_t d = 0; d < rank; ++d) {
+    std::string dl = "0", dn = std::to_string(dext[d]);
+    int kd = dp.find((int64_t)d);
+    if (kd >= 0) {
+      dl = offSym(dp, kd);
+      std::string e = extSym(dp, kd, dext[d]);
+      dn = e.empty() ? std::to_string(dp.dg[kd].blk) : e;
+    }
+    pv.push_back(std::to_string(sext[d]));
+    pv.push_back(std::to_string(shift[d]));
+    pv.push_back(dl);
+    pv.push_back(dn);
+    pv.push_back(std::to_string(dst_st[d]));
+    pv.push_back(std::to_string(src_st[d]));
+  }
+  std::string arr = "xg@@PE@@_r" + std::to_string(tmp++);
+  std::string lst;
+  for (auto &x : pv)
+    lst += (lst.empty() ? "" : ", ") + std::string("@as(i16, ") + x + ")";
+  symDecls += "var " + arr + " = [" + std::to_string(pv.size()) + "]i16 { " +
+              lst + " };\n";
+  dataBytes += 2 * pv.size();
+  code += ind + "sh_rot@@PE@@(@ptrcast([*]u32, " + ptrOf(src) +
+          "), @ptrcast([*]u32, " + ptrOf(stg) + "), @ptrcast([*]u32, " +
+          ptrOf(dst) + "), &" + arr + ", " + std::to_string(kind) + ");\n";
+  needRot = true;
+  return true;
+}
+
+/// The sh_rot combine of a reduction body op on element type `et` (-1:
+/// none fits; the rotation then runs inline).
+static int rotKind(llvm::StringRef nm, ET et, NK nk) {
+  bool f = et == ET::F32, i = et == ET::I32 || et == ET::I1;
+  bool u = nk == NK::U32 || nk == NK::U8 || nk == NK::U16;
+  if (nk != NK::None && f)
+    return -1;
+  if (nm == "stablehlo.add")
+    return f ? 1 : i ? 2 : -1;
+  if (nm == "stablehlo.multiply")
+    return f ? 3 : i ? 4 : -1;
+  if (nm == "stablehlo.maximum")
+    return f ? 5 : i ? (u ? 9 : 7) : -1;
+  if (nm == "stablehlo.minimum")
+    return f ? 6 : i ? (u ? 10 : 8) : -1;
+  if (nm == "stablehlo.and")
+    return i ? 11 : -1;
+  if (nm == "stablehlo.or")
+    return i ? 12 : -1;
+  if (nm == "stablehlo.xor")
+    return i ? 13 : -1;
+  return -1;
+}
+
+/// Partial results combined along the group's forward chain instead of by
+/// rotation, when each class of partials is a run of consecutive ranks
+/// (the partial digits are the least significant): rank q of a class adds
+/// its predecessor's running result to its own and passes it on, and the
+/// class's last rank broadcasts the total (one grp_bcast per class). The
+/// partials are combined in rank order, so every rank of a class ends with
+/// the same bits.
+bool PeGen::combineChain(const PV &part, const Plc &pp0, const PV &acc,
+                         const std::function<std::string(const std::string &,
+                                                         const std::string &)>
+                             &comb,
+                         const std::string &ind) {
+  Plc pp = pp0;
+  size_t j = 0;
+  while (j < pp.dg.size() && pp.dg[j].dim >= 0)
+    ++j;
+  int64_t S = 1;
+  for (size_t k = j; k < pp.dg.size(); ++k) {
+    if (pp.dg[k].dim != -2)
+      return false;
+    S *= pp.dg[k].cnt;
+  }
+  if (j == pp.dg.size() || S < 2 || !isPlain(part) || !isPlain(acc))
+    return false;
+  int64_t C = pp.ranks() / S;
+  int64_t n = part.t.n, w = n * elemWords(part.t.et);
+  PV stg = staging(part.t);
+  std::string sS = std::to_string(S), in2 = ind + "  ", in3 = in2 + "  ";
+  code += ind + "if (grp_rank < " + std::to_string(C * S) + ") {\n";
+  code += in2 + "if (grp_rank % " + sS + " > 0) {\n";
+  code += in3 + "grp_recv_prev(@ptrcast([*]u32, " + stg.p + "), " +
+          std::to_string(w) + ");\n";
+  code += in3 + forRange(n) + " |xe| { " + sto(part.p, "xe") + " = " +
+          comb(stg.p + "[xe]", part.p + "[xe]") + "; }\n";
+  code += in2 + "}\n";
+  code += in2 + "if (grp_rank % " + sS + " < " + std::to_string(S - 1) +
+          ") {\n";
+  code += in3 + "grp_send_next(@ptrcast([*]u32, " + ptrOf(part) + "), " +
+          std::to_string(w) + ");\n";
+  code += in2 + "}\n";
+  code += ind + "}\n";
+  std::string c = fresh("xr");
+  code += ind + "for (@range(i16, " + std::to_string(C) + " + sh_z)) |" + c +
+          "| {\n";
+  code += in2 + "grp_bcast(@ptrcast([*]u32, " + ptrOf(part) + "), " + c +
+          " * " + sS + " + " + std::to_string(S - 1) + ", @ptrcast([*]u32, " +
+          stg.p + "), " + std::to_string(w) + ");\n";
+  // With no split dimension left the result is replicated: every rank,
+  // idle ones included, takes the total.
+  code += in2 + (j == 0 ? std::string("{\n")
+                        : "if (grp_rank / " + sS + " == " + c + ") {\n");
+  code += in3 + forRange(n) + " |xe| { " + sto(acc.p, "xe") + " = " +
+          stg.p + "[xe]; }\n";
+  code += in2 + "}\n";
+  code += ind + "}\n";
+  return true;
+}
+
+void PeGen::bindOperand(mlir::Operation *op, unsigned k, const Plc &target,
+                        const std::string &ind,
+                        llvm::DenseSet<mlir::Value> &dying,
+                        std::vector<Bind> &binds, std::vector<PV> &temps) {
+  mlir::Value v = op->getOperand(k);
+  for (const Bind &b : binds)
+    if (b.v == v)
+      return;
+  if (unplaced.contains(v)) {
+    adopt(v, target);
+    return;
+  }
+  PV old = vals.lookup(v);
+  size_t before = temps.size();
+  PV f = frameOf(v, target, ind, temps);
+  if (!old.splat && !isVirtual(old) && temps.size() == before)
+    return;
+  binds.push_back({v, old, dying.contains(v)});
+  vals[v] = f;
+  dying.erase(v);
+}
+
+void PeGen::unbind(std::vector<Bind> &binds, std::vector<PV> &temps,
+                   llvm::DenseSet<mlir::Value> &dying) {
+  for (auto it = binds.rbegin(); it != binds.rend(); ++it) {
+    vals[it->v] = it->old;
+    if (it->wasDying)
+      dying.insert(it->v);
+  }
+  binds.clear();
+  for (const PV &t : temps)
+    release(t);
+  temps.clear();
+}
+
+/// Elementwise ops cheap enough to recompute wherever a virtual value is
+/// read.
+static bool cheapElementwise(llvm::StringRef nm) {
+  static const char *kCheap[] = {
+      "stablehlo.compare",  "stablehlo.select",   "stablehlo.and",
+      "stablehlo.or",       "stablehlo.xor",      "stablehlo.not",
+      "stablehlo.add",      "stablehlo.subtract", "stablehlo.multiply",
+      "stablehlo.negate",   "stablehlo.maximum",  "stablehlo.minimum",
+      "stablehlo.clamp",    "stablehlo.convert",  "stablehlo.abs"};
+  for (const char *c : kCheap)
+    if (nm == c)
+      return true;
+  return false;
+}
+
+static int vxNodes(const PV &v) {
+  if (!isVirtual(v))
+    return 0;
+  int n = 1;
+  for (const PV &a : v.vexpr->args)
+    n += vxNodes(a);
+  return n;
+}
+
+std::string PeGen::evalVX(const VX &x, const TT &t,
+                          const std::vector<std::string> &g) {
+  auto argAt = [&](const PV &a, const std::vector<std::string> &gi) {
+    if (a.splat)
+      return a.s;
+    if (isVirtual(a))
+      return evalVX(*a.vexpr, a.t, gi);
+    return atv(a, gi);
+  };
+  if (x.kind == VX::Iota) {
+    std::string i = g[x.dim];
+    if (t.et == ET::F32)
+      return "@as(f32, " + i + ")";
+    if (i == "0")
+      return intLit(t.et, 0);
+    return "@as(" + std::string(cslTy(t.et)) + ", " + i + ")";
+  }
+  if (x.kind == VX::Map) {
+    const PV &a = x.args[0];
+    std::vector<std::string> gi(x.mj.size());
+    for (size_t d = 0; d < x.mj.size(); ++d) {
+      if (x.mj[d] < 0) {
+        gi[d] = std::to_string(x.mc[d]);
+        continue;
+      }
+      std::string s = g[x.mj[d]];
+      if (x.ma[d] != 1 && s != "0")
+        s = s + "*" + std::to_string(x.ma[d]);
+      if (x.mc[d])
+        s = s == "0" ? std::to_string(x.mc[d])
+                     : "(" + s + " + " + std::to_string(x.mc[d]) + ")";
+      gi[d] = s;
+    }
+    return argAt(a, gi);
+  }
+  std::vector<std::string> a;
+  std::vector<ET> aet;
+  for (const PV &arg : x.args) {
+    a.push_back(argAt(arg, arg.t.shape.size() != g.size()
+                               ? std::vector<std::string>(arg.t.shape.size(),
+                                                          "0")
+                               : g));
+    aet.push_back(arg.t.et);
+  }
+  std::string e, e2;
+  scalarExpr(x.op, a, aet, t.et, e, e2);
+  llvm::StringRef nm = x.op->getName().getStringRef();
+  bool exact = nm == "stablehlo.select" || nm == "stablehlo.maximum" ||
+               nm == "stablehlo.minimum" || nm == "stablehlo.clamp";
+  return t.nk == NK::None || exact ? e : snapExpr(t.nk, e);
+}
+
+/// The placement of reshape(v), v placed `pi`, when every rank's block of v
+/// is still one block of the result (the reshape is then local: the block's
+/// array is reinterpreted). Dimensions are matched in groups whose extents
+/// multiply alike; inside a group, split dimensions must be a run of
+/// whole-index dimensions then one blocked dimension (a merge), or one
+/// dimension blocked by a multiple of the inner extents (a split), with no
+/// partial block.
+static bool reshapePlc(const std::vector<int64_t> &in, const Plc &pi,
+                       const std::vector<int64_t> &out, Plc &po) {
+  std::vector<int64_t> a, b;
+  for (size_t d = 0; d < in.size(); ++d)
+    if (in[d] > 1)
+      a.push_back(d);
+  for (size_t d = 0; d < out.size(); ++d)
+    if (out[d] > 1)
+      b.push_back(d);
+  po = Plc();
+  // A split dimension of extent 1 holds data on its first block's ranks
+  // only: no reshape keeps that.
+  for (const Plc::Dg &g : pi.dg)
+    if (g.dim >= 0 && in[g.dim] == 1)
+      return false;
+  std::vector<std::vector<Plc::Dg>> repl(pi.dg.size());
+  for (size_t k = 0; k < pi.dg.size(); ++k)
+    if (pi.dg[k].dim < 0)
+      repl[k] = {pi.dg[k]};
+  size_t i = 0, j = 0;
+  while (i < a.size() || j < b.size()) {
+    if (i >= a.size() || j >= b.size())
+      return false;
+    std::vector<int64_t> A{a[i]}, B{b[j]};
+    int64_t pa = in[a[i++]], pb = out[b[j++]];
+    while (pa != pb) {
+      if (pa < pb) {
+        if (i >= a.size())
+          return false;
+        A.push_back(a[i]);
+        pa *= in[a[i++]];
+      } else {
+        if (j >= b.size())
+          return false;
+        B.push_back(b[j]);
+        pb *= out[b[j++]];
+      }
+    }
+    std::vector<int> ks;
+    for (int64_t d : A)
+      if (int k = pi.find(d); k >= 0)
+        ks.push_back(k);
+    if (ks.empty())
+      continue;
+    if (A.size() == 1 && B.size() == 1) {
+      Plc::Dg g = pi.dg[ks[0]];
+      g.dim = B[0];
+      repl[ks[0]] = {g};
+      continue;
+    }
+    if (B.size() == 1) {
+      // Merge: A[0..m] split (consecutive digits), A[0..m-1] by single
+      // index, the rest whole.
+      size_t m = ks.size() - 1;
+      for (size_t q = 0; q < ks.size(); ++q) {
+        if (pi.dg[ks[q]].dim != A[q])
+          return false;
+        if (q && ks[q] != ks[q - 1] + 1)
+          return false;
+        if (q < m && pi.dg[ks[q]].blk != 1)
+          return false;
+      }
+      const Plc::Dg &last = pi.dg[ks[m]];
+      if (in[A[m]] % last.blk || last.cnt * last.blk != in[A[m]])
+        return false;
+      int64_t inner = 1, cnt = 1;
+      for (size_t q = m + 1; q < A.size(); ++q)
+        inner *= in[A[q]];
+      for (int k : ks)
+        cnt *= pi.dg[k].cnt;
+      repl[ks[0]] = {{B[0], last.blk * inner, cnt}};
+      for (size_t q = 1; q < ks.size(); ++q)
+        repl[ks[q]] = {};
+      continue;
+    }
+    if (A.size() == 1) {
+      // Split: the block is a multiple of the trailing extents.
+      const Plc::Dg &g = pi.dg[ks[0]];
+      if (g.cnt * g.blk != in[A[0]])
+        return false;
+      int64_t T = 1;
+      int jj = (int)B.size() - 1;
+      for (; jj >= 0; --jj) {
+        if (g.blk % T == 0 && g.blk / T <= out[B[jj]] &&
+            out[B[jj]] % (g.blk / T) == 0 && g.blk / T >= 1)
+          break;
+        T *= out[B[jj]];
+        if (T > g.blk)
+          return false;
+      }
+      if (jj < 0)
+        return false;
+      std::vector<Plc::Dg> nd;
+      for (int q = 0; q < jj; ++q)
+        nd.push_back({B[q], 1, out[B[q]]});
+      int64_t bb = g.blk / T;
+      nd.push_back({B[jj], bb, out[B[jj]] / bb});
+      int64_t c = 1;
+      for (auto &x : nd)
+        c *= x.cnt;
+      if (c != g.cnt)
+        return false;
+      repl[ks[0]] = nd;
+      continue;
+    }
+    return false;
+  }
+  for (auto &r : repl)
+    for (auto &g : r)
+      if (g.cnt > 1 || g.dim < 0)
+        po.dg.push_back(g);
+  return true;
+}
+
+/// A reduce body that is one commutative op of its two arguments with
+/// `init` (a splat constant) its identity: partial reductions of the
+/// blocks then combine exactly (each element once, init no more often
+/// than the identity allows). Returns the op, or null.
+static mlir::Operation *identityReduce(mlir::Operation *op) {
+  if (op->getNumResults() != 1 || op->getNumRegions() != 1 ||
+      !op->getRegion(0).hasOneBlock())
+    return nullptr;
+  mlir::Block &blk = op->getRegion(0).front();
+  if (blk.getNumArguments() != 2)
+    return nullptr;
+  auto it = blk.begin();
+  mlir::Operation *body = &*it;
+  if (++it == blk.end())
+    return nullptr;
+  mlir::Operation *ret = &*it;
+  if (ret->getName().getStringRef() != "stablehlo.return" ||
+      ret->getNumOperands() != 1 || ret->getOperand(0) != body->getResult(0))
+    return nullptr;
+  if (body->getNumOperands() != 2 ||
+      !((body->getOperand(0) == blk.getArgument(0) &&
+         body->getOperand(1) == blk.getArgument(1)) ||
+        (body->getOperand(1) == blk.getArgument(0) &&
+         body->getOperand(0) == blk.getArgument(1))))
+    return nullptr;
+  mlir::Operation *init = op->getOperand(1).getDefiningOp();
+  if (!init || init->getName().getStringRef() != "stablehlo.constant")
+    return nullptr;
+  auto da = mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(
+      getAttr(init, "value"));
+  if (!da || !da.isSplat())
+    return nullptr;
+  llvm::StringRef nm = body->getName().getStringRef();
+  mlir::Type et = da.getElementType();
+  if (mlir::isa<mlir::FloatType>(et)) {
+    llvm::APFloat v = da.getSplatValue<llvm::APFloat>();
+    if ((nm == "stablehlo.add" && v.isZero()) ||
+        (nm == "stablehlo.multiply" && v.isExactlyValue(1.0)) ||
+        (nm == "stablehlo.maximum" && v.isInfinity() && v.isNegative()) ||
+        (nm == "stablehlo.minimum" && v.isInfinity() && !v.isNegative()))
+      return body;
+    return nullptr;
+  }
+  auto it2 = mlir::dyn_cast<mlir::IntegerType>(et);
+  if (!it2)
+    return nullptr;
+  llvm::APInt v = da.getSplatValue<llvm::APInt>();
+  bool uns = it2.isUnsigned();
+  if ((nm == "stablehlo.add" && v.isZero()) ||
+      (nm == "stablehlo.or" && v.isZero()) ||
+      (nm == "stablehlo.xor" && v.isZero()) ||
+      (nm == "stablehlo.multiply" && v.isOne()) ||
+      (nm == "stablehlo.and" && v.isAllOnes()) ||
+      (nm == "stablehlo.maximum" &&
+       (uns ? v.isZero() : v.isMinSignedValue())) ||
+      (nm == "stablehlo.minimum" &&
+       (uns ? v.isAllOnes() : v.isMaxSignedValue())))
+    return body;
+  return nullptr;
+}
+
+bool PeGen::lowerOpSpmd(mlir::Operation *op, const std::string &ind,
+                        llvm::DenseSet<mlir::Value> &dying) {
+  llvm::StringRef nm = op->getName().getStringRef();
+  if (nm == "stablehlo.constant") {
+    TT g;
+    if (!typeOf(op->getResult(0), g, true))
+      return false;
+    auto da = mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(
+        getAttr(op, "value"));
+    if (!da || da.isSplat() || smallT(g))
+      return lowerOpLocal(op, ind, dying);
+    // A big dense constant is a captured host input: split like an
+    // argument, by its first reader.
+    if (!lowerOpLocal(op, ind, dying))
+      return false;
+    dataBytes -= g.n * elemBytes(g.et);
+    unplaced.insert(op->getResult(0));
+    hostIdxOf[op->getResult(0)] = ps.captureIdx[op];
+    return true;
+  }
+  if (nm == "stablehlo.iota") {
+    TT g;
+    if (!typeOf(op->getResult(0), g, true))
+      return false;
+    auto da = mlir::dyn_cast_or_null<mlir::IntegerAttr>(
+        getAttr(op, "iota_dimension"));
+    if (!da || da.getInt() < 0 || da.getInt() >= (int64_t)g.shape.size() ||
+        g.et == ET::I1)
+      return fail("stablehlo.iota: bad iota_dimension or i1 result");
+    PV v;
+    v.t = g;
+    v.vexpr = std::make_shared<VX>();
+    v.vexpr->kind = VX::Iota;
+    v.vexpr->dim = da.getInt();
+    vals[op->getResult(0)] = v;
+    return true;
+  }
+  if (nm == "stablehlo.bitcast_convert" &&
+      mlir::cast<mlir::ShapedType>(op->getResult(0).getType()).getRank() !=
+          mlir::cast<mlir::ShapedType>(op->getOperand(0).getType()).getRank())
+    return spmdLocalOrReplicate(op, ind, dying, {});
+  if (isElementwise(nm))
+    return spmdElementwise(op, ind, dying);
+  if (nm == "stablehlo.broadcast_in_dim" || nm == "stablehlo.transpose" ||
+      nm == "stablehlo.reshape" || nm == "stablehlo.slice")
+    return spmdView(op, ind, dying);
+  if (nm == "stablehlo.dot_general")
+    return spmdDot(op, ind, dying);
+  if (nm == "stablehlo.reduce")
+    return spmdReduce(op, ind, dying);
+  if (nm == "stablehlo.gather" || nm == "stablehlo.dynamic_slice")
+    return spmdWindowPull(op, ind, dying);
+  if (nm == "stablehlo.dynamic_update_slice")
+    return spmdUpdateSlice(op, ind, dying);
+  if (nm == "stablehlo.scatter")
+    return spmdScatter(op, ind, dying);
+  if (nm == "stablehlo.pad" || nm == "stablehlo.concatenate" ||
+      nm == "stablehlo.reverse")
+    return spmdBoxMove(op, ind, dying);
+  if (nm == "stablehlo.while" || nm == "stablehlo.if" ||
+      nm == "stablehlo.case")
+    return lowerOpLocal(op, ind, dying);
+  if (nm == "stablehlo.sort") {
+    int64_t rank =
+        mlir::cast<mlir::ShapedType>(op->getOperand(0).getType()).getRank();
+    auto da = mlir::dyn_cast_or_null<mlir::IntegerAttr>(getAttr(op, "dimension"));
+    int64_t dim = da ? da.getInt() : -1;
+    if (dim < 0)
+      dim += rank;
+    std::vector<bool> bd(rank, true);
+    if (dim >= 0 && dim < rank)
+      bd[dim] = false;
+    return spmdLocalOrReplicate(
+        op, ind, dying,
+        std::vector<std::vector<bool>>(op->getNumOperands(), bd));
+  }
+  if (nm == "stablehlo.cholesky" || nm == "stablehlo.triangular_solve") {
+    std::vector<std::vector<bool>> bds;
+    for (mlir::Value o : op->getOperands()) {
+      int64_t rank = mlir::cast<mlir::ShapedType>(o.getType()).getRank();
+      std::vector<bool> bd(rank, true);
+      for (int64_t d = std::max<int64_t>(0, rank - 2); d < rank; ++d)
+        bd[d] = false;
+      bds.push_back(bd);
+    }
+    return spmdLocalOrReplicate(op, ind, dying, bds);
+  }
+  // Everything else runs on values every rank holds whole.
+  return spmdLocalOrReplicate(op, ind, dying, {});
+}
+
+/// An op that is local when its operands are split only along the
+/// dimensions `batchDims[k]` marks (all of them in the same way); otherwise
+/// (or with no batchDims) its operands are first gathered whole onto every
+/// rank. Results take the operands' placement.
+bool PeGen::spmdLocalOrReplicate(
+    mlir::Operation *op, const std::string &ind,
+    llvm::DenseSet<mlir::Value> &dying,
+    const std::vector<std::vector<bool>> &batchDims) {
+  Plc target;
+  bool found = false;
+  if (!batchDims.empty()) {
+    for (unsigned k = 0; k < op->getNumOperands() && !found; ++k) {
+      mlir::Value v = op->getOperand(k);
+      if (unplaced.contains(v) || !plcs.count(v))
+        continue;
+      Plc p = plcOf(v);
+      for (Plc::Dg &g : p.dg)
+        if (g.dim >= 0 && (g.dim >= (int64_t)batchDims[k].size() ||
+                           !batchDims[k][g.dim]))
+          g.dim = -1;
+      // Rank-matching operands share their batch dimensions.
+      p.norm();
+      target = p;
+      found = true;
+      TT g;
+      typeOf(v, g, true);
+      if (weak(target, g)) {
+        Plc f = fresh(g, &batchDims[k]);
+        if (localWords(f, g) < localWords(target, g))
+          target = f;
+      }
+    }
+    if (!found) {
+      bool big = false;
+      TT g0;
+      for (unsigned k = 0; k < op->getNumOperands(); ++k) {
+        TT g;
+        if (!typeOf(op->getOperand(k), g, true))
+          return false;
+        if (!smallT(g) && !big) {
+          big = true;
+          target = fresh(g, &batchDims[k]);
+        }
+      }
+    }
+  }
+  std::vector<Bind> binds;
+  std::vector<PV> temps;
+  for (unsigned k = 0; k < op->getNumOperands(); ++k) {
+    TT g;
+    if (!typeOf(op->getOperand(k), g, true))
+      return false;
+    if (!target.rep() &&
+        mlir::cast<mlir::ShapedType>(op->getOperand(k).getType()).getRank() !=
+            mlir::cast<mlir::ShapedType>(op->getOperand(0).getType())
+                .getRank())
+      return fail("'" + op->getName().getStringRef().str() +
+                  "' on operands of different ranks split across an SPMD "
+                  "group is not supported");
+    if (target.rep() && !smallT(g) && !isVirtual(vals.lookup(op->getOperand(k))))
+      return fail("'" + op->getName().getStringRef().str() + "' needs its "
+                  "operand " + typeStr(op->getOperand(k).getType()) +
+                  " whole on every rank of an SPMD group, and it is too big "
+                  "to replicate (the generic lowering splits only " +
+                  "elementwise ops, views, dot_general, reduce, gather, "
+                  "dynamic slices, pad and concatenate, and batched "
+                  "sort / cholesky / triangular_solve, across ranks)");
+    bindOperand(op, k, target, ind, dying, binds, temps);
+  }
+  for (mlir::Value r : op->getResults())
+    setPlc(r, target);
+  bool ok = lowerOpLocal(op, ind, dying);
+  unbind(binds, temps, dying);
+  if (!ok)
+    return false;
+  // A result held whole along a split axis of the region (the op needed
+  // its dimension whole) is cut back to its block: a local copy that frees
+  // the rest.
+  for (mlir::Value r : op->getResults()) {
+    TT g;
+    if (!typeOf(r, g, true) || smallT(g))
+      continue;
+    PV v = vals.lookup(r);
+    if (!isPlain(v) || v.buf < 0)
+      continue;
+    Plc cur = plcOf(r), f = fresh(g);
+    if (cur.dg.size() != f.dg.size() || samePlc(cur, f))
+      continue;
+    bool refine = true;
+    for (size_t k = 0; k < cur.dg.size() && refine; ++k) {
+      const Plc::Dg &c = cur.dg[k], &t = f.dg[k];
+      refine = c.cnt == t.cnt &&
+               ((c.dim == t.dim && (c.dim < 0 || c.blk == t.blk)) ||
+                (c.dim == -1 && t.dim >= 0 && cur.find(t.dim) < 0));
+    }
+    if (!refine)
+      continue;
+    std::vector<PV> rt;
+    PV view = frameOfPV(v, g, cur, f, ind, rt);
+    setPlc(r, f);
+    TT lt;
+    typeOf(r, lt);
+    PV m = newBuf(lt);
+    copyAll(m, view, ind);
+    for (const PV &x : rt)
+      release(x);
+    release(v);
+    vals[r] = m;
+  }
+  return true;
+}
+
+bool PeGen::spmdElementwise(mlir::Operation *op, const std::string &ind,
+                            llvm::DenseSet<mlir::Value> &dying) {
+  TT g;
+  if (!typeOf(op->getResult(0), g, true))
+    return false;
+  // The placement of the operand with the most elements wins; the others
+  // are brought to it.
+  Plc target;
+  bool anyS = false, anyU = false;
+  int64_t bestN = -1;
+  for (mlir::Value o : op->getOperands()) {
+    if (unplaced.contains(o)) {
+      anyU = true;
+      continue;
+    }
+    auto it = plcs.find(o);
+    if (it == plcs.end())
+      continue;
+    TT go;
+    typeOf(o, go, true);
+    if (go.n > bestN) {
+      bestN = go.n;
+      target = it->second;
+      anyS = true;
+    }
+  }
+  if (anyS && weak(target, g))
+    target = fresh(g);
+  if (anyS) {
+    Plc f = fresh(g);
+    if (refines(target, f))
+      target = f;
+  }
+  if (!anyS) {
+    if (smallT(g)) {
+      target = Plc();
+    } else if (!anyU && cheapElementwise(op->getName().getStringRef())) {
+      // Replicated, iota and splat operands only, too big to hold: a
+      // virtual value (each reader recomputes the elements it reads).
+      PV v;
+      v.t = g;
+      v.vexpr = std::make_shared<VX>();
+      v.vexpr->kind = VX::Op;
+      v.vexpr->op = op;
+      int nodes = 1;
+      for (mlir::Value o : op->getOperands()) {
+        PV a = vals.lookup(o);
+        nodes += vxNodes(a);
+        v.vexpr->args.push_back(a);
+      }
+      std::vector<std::string> probe;
+      std::vector<ET> pet;
+      for (const PV &a : v.vexpr->args) {
+        probe.push_back("x");
+        pet.push_back(a.t.et);
+      }
+      std::string e, e2;
+      if (nodes <= 12 && scalarExpr(op, probe, pet, g.et, e, e2)) {
+        retain(v);
+        vals[op->getResult(0)] = v;
+        return true;
+      }
+      target = fresh(g);
+    } else {
+      target = fresh(g);
+    }
+  }
+  std::vector<Bind> binds;
+  std::vector<PV> temps;
+  for (unsigned k = 0; k < op->getNumOperands(); ++k)
+    bindOperand(op, k, target, ind, dying, binds, temps);
+  setPlc(op->getResult(0), target);
+  bool ok = lowerOpLocal(op, ind, dying);
+  unbind(binds, temps, dying);
+  return ok;
+}
+
+/// broadcast_in_dim, transpose, reshape, slice: views of the operand's
+/// block when they keep each rank's block one block; otherwise the
+/// operand is redistributed first.
+bool PeGen::spmdView(mlir::Operation *op, const std::string &ind,
+                     llvm::DenseSet<mlir::Value> &dying) {
+  llvm::StringRef nm = op->getName().getStringRef();
+  mlir::Value in = op->getOperand(0);
+  TT gi, go;
+  if (!typeOf(in, gi, true) || !typeOf(op->getResult(0), go, true))
+    return false;
+  ensurePlaced(in);
+  PV ip = vals.lookup(in);
+  int64_t ri = gi.shape.size(), ro = go.shape.size();
+  // A virtual operand: a virtual index map.
+  auto mapVirtual = [&](std::vector<int64_t> mj, std::vector<int64_t> ma,
+                        std::vector<int64_t> mc) {
+    PV v;
+    v.t = go;
+    v.vexpr = std::make_shared<VX>();
+    v.vexpr->kind = VX::Map;
+    v.vexpr->args.push_back(ip);
+    v.vexpr->mj = std::move(mj);
+    v.vexpr->ma = std::move(ma);
+    v.vexpr->mc = std::move(mc);
+    retain(v);
+    vals[op->getResult(0)] = v;
+    return true;
+  };
+  Plc pi = plcOf(in);
+  if (nm == "stablehlo.broadcast_in_dim") {
+    std::vector<int64_t> bd;
+    if (!readI64s(getAttr(op, "broadcast_dimensions"), bd) ||
+        (int64_t)bd.size() != ri)
+      return fail("stablehlo.broadcast_in_dim: bad broadcast_dimensions");
+    if (isVirtual(ip)) {
+      std::vector<int64_t> mj(ri), ma(ri, 1), mc(ri, 0);
+      for (int64_t d = 0; d < ri; ++d)
+        mj[d] = gi.shape[d] == 1 ? -1 : bd[d];
+      return mapVirtual(mj, ma, mc);
+    }
+    if (ip.splat || pi.dg.empty())
+      return lowerOpLocal(op, ind, dying);
+    // A split dimension of extent 1 (a slice of a split dimension) holds
+    // data on the ranks of its first block only: the broadcast needs it on
+    // every rank along that digit.
+    std::vector<PV> btemps;
+    {
+      Plc pu = pi;
+      bool unit = false;
+      for (Plc::Dg &g : pu.dg)
+        if (g.dim >= 0 && gi.shape[g.dim] == 1) {
+          g.dim = -1;
+          unit = true;
+        }
+      if (unit) {
+        ip = frameOf(in, pu, ind, btemps);
+        pi = pu;
+        pi.norm();
+        if (pi.dg.empty()) {
+          // Now replicated: a plain view of every rank's copy.
+          PV v = viewOf(ip, go, viewStrides(ip), ip.voff);
+          std::vector<int64_t> vst(ro, 0);
+          auto ist0 = viewStrides(ip);
+          for (int64_t d = 0; d < ri; ++d)
+            if (gi.shape[d] != 1)
+              vst[bd[d]] = ist0[d];
+          release(v);
+          vals[op->getResult(0)] = viewOf(ip, go, vst, ip.voff);
+          for (const PV &x : btemps)
+            release(x);
+          return true;
+        }
+      }
+    }
+    Plc po = pi;
+    for (Plc::Dg &g : po.dg)
+      if (g.dim >= 0)
+        g.dim = bd[g.dim];
+    setPlc(op->getResult(0), po);
+    TT t;
+    typeOf(op->getResult(0), t);
+    auto ist = viewStrides(ip);
+    std::vector<int64_t> vst(ro, 0);
+    for (int64_t d = 0; d < ri; ++d)
+      if (gi.shape[d] != 1)
+        vst[bd[d]] = ist[d];
+    vals[op->getResult(0)] = viewOf(ip, t, vst, ip.voff);
+    for (const PV &x : btemps)
+      release(x);
+    return true;
+  }
+  if (nm == "stablehlo.transpose") {
+    std::vector<int64_t> perm;
+    if (!readI64s(getAttr(op, "permutation"), perm) ||
+        (int64_t)perm.size() != ro)
+      return fail("stablehlo.transpose: bad permutation");
+    if (isVirtual(ip)) {
+      std::vector<int64_t> mj(ri), ma(ri, 1), mc(ri, 0);
+      for (int64_t j = 0; j < ro; ++j)
+        mj[perm[j]] = j;
+      return mapVirtual(mj, ma, mc);
+    }
+    if (!ip.splat && !pi.dg.empty()) {
+      Plc po = pi;
+      for (Plc::Dg &g : po.dg)
+        if (g.dim >= 0)
+          for (int64_t j = 0; j < ro; ++j)
+            if (perm[j] == g.dim) {
+              g.dim = j;
+              break;
+            }
+      setPlc(op->getResult(0), po);
+    }
+    return lowerOpLocal(op, ind, dying);
+  }
+  if (nm == "stablehlo.slice") {
+    std::vector<int64_t> starts, strides;
+    if (!readI64s(getAttr(op, "start_indices"), starts) ||
+        (int64_t)starts.size() != ri)
+      return fail("stablehlo.slice: bad start_indices");
+    if (!readI64s(getAttr(op, "strides"), strides))
+      strides.assign(ri, 1);
+    if (isVirtual(ip)) {
+      std::vector<int64_t> mj(ri), ma = strides, mc = starts;
+      for (int64_t d = 0; d < ri; ++d)
+        mj[d] = d;
+      return mapVirtual(mj, ma, mc);
+    }
+    if (ip.splat || pi.dg.empty())
+      return lowerOpLocal(op, ind, dying);
+    bool local = true, unit = true;
+    for (int64_t d = 0; d < ri; ++d)
+      unit &= strides[d] == 1;
+    for (const Plc::Dg &g : pi.dg)
+      if (g.dim >= 0 && (starts[g.dim] != 0 || strides[g.dim] != 1))
+        local = false;
+    if (local) {
+      setPlc(op->getResult(0), pi);
+      return lowerOpLocal(op, ind, dying);
+    }
+    std::vector<PV> temps;
+    if (!unit) {
+      if (!smallT(gi))
+        return fail("a strided stablehlo.slice along a dimension split "
+                    "across an SPMD group is not supported");
+      std::vector<Bind> binds;
+      bindOperand(op, 0, Plc(), ind, dying, binds, temps);
+      bool ok = lowerOpLocal(op, ind, dying);
+      unbind(binds, temps, dying);
+      return ok;
+    }
+    Plc po = smallT(go) ? Plc() : fresh(go);
+    setPlc(op->getResult(0), po);
+    TT t;
+    typeOf(op->getResult(0), t);
+    PV r = newBuf(t);
+    PV src = contiguous(ip, ind, temps);
+    std::vector<int64_t> shift(ri);
+    for (int64_t d = 0; d < ri; ++d)
+      shift[d] = -starts[d];
+    rotate(src, pi, gi.shape, r, po, go.shape, shift, nullptr, ind);
+    for (const PV &x : temps)
+      release(x);
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+  // reshape
+  if (isVirtual(ip)) {
+    std::vector<int64_t> a, b;
+    for (int64_t d = 0; d < ri; ++d)
+      if (gi.shape[d] != 1)
+        a.push_back(d);
+    for (int64_t d = 0; d < ro; ++d)
+      if (go.shape[d] != 1)
+        b.push_back(d);
+    bool unitOnly = a.size() == b.size();
+    for (size_t k = 0; unitOnly && k < a.size(); ++k)
+      unitOnly = gi.shape[a[k]] == go.shape[b[k]];
+    if (unitOnly) {
+      std::vector<int64_t> mj(ri, -1), ma(ri, 1), mc(ri, 0);
+      for (size_t k = 0; k < a.size(); ++k)
+        mj[a[k]] = b[k];
+      return mapVirtual(mj, ma, mc);
+    }
+  }
+  if (ip.splat)
+    return lowerOpLocal(op, ind, dying);
+  if (pi.dg.empty() && !isVirtual(ip) && smallT(go))
+    return lowerOpLocal(op, ind, dying);
+  Plc po;
+  std::vector<Bind> binds;
+  std::vector<PV> temps;
+  if (pi.dg.empty() && !isVirtual(ip)) {
+    // A replicated operand: the result is held whole too.
+    return lowerOpLocal(op, ind, dying);
+  }
+  if (!isVirtual(ip) && reshapePlc(gi.shape, pi, go.shape, po)) {
+    setPlc(op->getResult(0), po);
+    return lowerOpLocal(op, ind, dying);
+  }
+  // Redistribute the operand into blocks that map onto a split of the
+  // result: the result split on its outer dimensions if some operand split
+  // maps onto it, else on the dimensions the reshape leaves alone; failing
+  // both, every element moves by its flat index.
+  Plc pi2;
+  bool found = smallT(go);
+  if (!found) {
+    std::vector<bool> keep(ro, false);
+    {
+      // Result dimensions in a one-to-one group of the reshape.
+      std::vector<int64_t> a, b;
+      for (int64_t d = 0; d < ri; ++d)
+        if (gi.shape[d] > 1)
+          a.push_back(d);
+      for (int64_t d = 0; d < ro; ++d)
+        if (go.shape[d] > 1)
+          b.push_back(d);
+      size_t i = 0, j = 0;
+      while (i < a.size() && j < b.size()) {
+        int64_t pa = gi.shape[a[i]], pb = go.shape[b[j]];
+        size_t i0 = i, j0 = j;
+        ++i;
+        ++j;
+        while (pa != pb && i <= a.size() && j <= b.size()) {
+          if (pa < pb && i < a.size())
+            pa *= gi.shape[a[i++]];
+          else if (pb < pa && j < b.size())
+            pb *= go.shape[b[j++]];
+          else
+            break;
+        }
+        if (i - i0 == 1 && j - j0 == 1)
+          keep[b[j0]] = true;
+      }
+    }
+    for (int attempt = 0; attempt < 2 && !found; ++attempt) {
+      Plc cand = attempt == 0 ? fresh(go) : fresh(go, &keep);
+      Plc back, chk;
+      if (!cand.dg.empty() && reshapePlc(go.shape, cand, gi.shape, back) &&
+          reshapePlc(gi.shape, back, go.shape, chk) && samePlc(chk, cand)) {
+        po = cand;
+        pi2 = back;
+        found = true;
+      }
+    }
+  }
+  if (!found) {
+    po = fresh(go);
+    setPlc(op->getResult(0), po);
+    TT t;
+    typeOf(op->getResult(0), t);
+    PV r = newBuf(t);
+    PV src = isVirtual(ip) || pi.dg.empty() ? ip : contiguous(ip, ind, temps);
+    moveFlat(src, isVirtual(ip) ? Plc() : pi, gi, r, po, go, ind);
+    for (const PV &x : temps)
+      release(x);
+    vals[op->getResult(0)] = r;
+    return true;
+  }
+  bindOperand(op, 0, pi2, ind, dying, binds, temps);
+  setPlc(op->getResult(0), po);
+  bool ok = lowerOpLocal(op, ind, dying);
+  unbind(binds, temps, dying);
+  return ok;
+}
+
+/// Every element of `src` (placement sp, global type gi) to the element of
+/// `dst` (placement dp, global type go) with the same row-major flat index
+/// — a reshape no block layout maps — through the group: in each round,
+/// each rank copies the elements of its block whose source is in the
+/// round's block (an index computation per element and round).
+void PeGen::moveFlat(const PV &src, const Plc &sp, const TT &gi,
+                     const PV &dst, const Plc &dp, const TT &go,
+                     const std::string &ind) {
+  const char *ix = gWideIdx ? "i32" : "i32";
+  std::string in2 = ind;
+  bool rounds = !sp.dg.empty();
+  PV stg;
+  std::vector<std::string> sl(gi.shape.size(), "0"),
+      sn(gi.shape.size());
+  for (size_t d = 0; d < gi.shape.size(); ++d)
+    sn[d] = std::to_string(gi.shape[d]);
+  if (rounds) {
+    stg = staging(src.t);
+    std::string xs = fresh("xr");
+    code += ind + "for (@range(i16, " + std::to_string(sp.ranks()) +
+            " + sh_z)) |" + xs + "| {\n";
+    in2 += "  ";
+    std::string cond;
+    for (size_t k = 0; k < sp.dg.size(); ++k)
+      if (sp.dg[k].dim == -1)
+        cond += std::string(cond.empty() ? "" : " and ") + "(" + xs + " / " +
+                std::to_string(sp.place(k)) + ") % " +
+                std::to_string(sp.dg[k].cnt) + " == 0";
+    if (!cond.empty()) {
+      code += in2 + "if (" + cond + ") {\n";
+      in2 += "  ";
+    }
+    code += in2 + "grp_bcast(@ptrcast([*]u32, " + ptrOf(src) + "), " + xs +
+            ", @ptrcast([*]u32, " + ptrOf(stg) + "), " +
+            std::to_string(src.t.n * elemWords(src.t.et)) + ");\n";
+    for (size_t k = 0; k < sp.dg.size(); ++k) {
+      const Plc::Dg &g = sp.dg[k];
+      if (g.dim < 0)
+        continue;
+      sl[g.dim] = fresh("xs");
+      code += in2 + "const " + sl[g.dim] + ": " + ix + " = @as(" + ix +
+              ", (" + xs + " / " + std::to_string(sp.place(k)) + ") % " +
+              std::to_string(g.cnt) + ") * " + std::to_string(g.blk) + ";\n";
+      sn[g.dim] = fresh("xs");
+      code += in2 + "var " + sn[g.dim] + ": " + ix + " = " +
+              std::to_string(gi.shape[g.dim]) + " - " + sl[g.dim] + ";\n";
+      code += in2 + "if (" + sn[g.dim] + " > " + std::to_string(g.blk) +
+              ") { " + sn[g.dim] + " = " + std::to_string(g.blk) + "; }\n";
+    }
+  }
+  auto gost = stridesOf(go.shape), gist = stridesOf(gi.shape);
+  auto dst_st = stridesOf(dst.t.shape);
+  auto sst = rounds ? stridesOf(stg.t.shape) : std::vector<int64_t>();
+  nest(dst.t.shape, in2,
+       [&](const std::vector<std::string> &iv, const std::string &in3) {
+         // Global flat index of this element.
+         std::string f = fresh("xs");
+         std::string e = "0";
+         for (size_t j = 0; j < go.shape.size(); ++j) {
+           std::string g = iv[j];
+           int k = dp.find(j);
+           if (k >= 0)
+             g = g == "0" ? offSym(dp, k) : "(" + g + " + " + offSym(dp, k) + ")";
+           if (g == "0")
+             continue;
+           e += " + @as(i32, " + g + ")*" + std::to_string(gost[j]);
+         }
+         code += in3 + "const " + f + ": i32 = " + e + ";\n";
+         std::vector<std::string> sc(gi.shape.size());
+         std::string inb;
+         for (size_t d = 0; d < gi.shape.size(); ++d) {
+           sc[d] = fresh("xs");
+           code += in3 + "const " + sc[d] + ": i32 = (" + f + " / " +
+                   std::to_string(gist[d]) + ") % " +
+                   std::to_string(gi.shape[d]) + ";\n";
+           if (rounds && sl[d] != "0")
+             inb += std::string(inb.empty() ? "" : " and ") + sc[d] +
+                    " >= " + sl[d] + " and " + sc[d] + " < " + sl[d] +
+                    " + " + sn[d];
+         }
+         std::string val;
+         std::vector<std::string> li(gi.shape.size());
+         for (size_t d = 0; d < gi.shape.size(); ++d)
+           li[d] = "@as(" + std::string(ixT()) + ", " +
+                   (rounds && sl[d] != "0" ? sc[d] + " - " + sl[d] : sc[d]) +
+                   ")";
+         if (rounds)
+           val = stg.p + "[" + linear(li, sst) + "]";
+         else
+           val = atv(src, li);
+         std::string st = sto(dst.p, linear(iv, dst_st)) + " = " + val + ";";
+         code += in3 + (inb.empty() ? st : "if (" + inb + ") { " + st + " }") +
+                 "\n";
+       },
+       &dst.t.sx);
+  if (rounds) {
+    while (in2.size() > ind.size()) {
+      in2.resize(in2.size() - 2);
+      code += in2 + "}\n";
+    }
+  }
+}
+
+/// The dot_general dimension numbers.
+static bool dotDims(mlir::Operation *op, std::vector<int64_t> &lb,
+                    std::vector<int64_t> &rb, std::vector<int64_t> &lc,
+                    std::vector<int64_t> &rc) {
+  mlir::Attribute dnA = getAttr(op, "dot_dimension_numbers");
+  auto dn = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(dnA);
+  if (dnA && !dn)
+    return false;
+  auto rd = [&](const char *k, std::vector<int64_t> &o) {
+    mlir::Attribute a = dn ? dn.get(k) : getAttr(op, k);
+    if (!a) {
+      o.clear();
+      return true;
+    }
+    return readI64s(a, o);
+  };
+  return rd("lhs_batching_dimensions", lb) &&
+         rd("rhs_batching_dimensions", rb) &&
+         rd("lhs_contracting_dimensions", lc) &&
+         rd("rhs_contracting_dimensions", rc) && lb.size() == rb.size() &&
+         lc.size() == rc.size();
+}
+
+/// Fills a local array with one value.
+static void fillCode(std::string &code, const std::string &ind,
+                     const std::string &p, int64_t n,
+                     const std::string &val) {
+  code += ind + forRange(n) + " |xe| {\n" + ind + "  " + sto(p, "xe") +
+          " = " + val + ";\n" + ind + "}\n";
+}
+
+bool PeGen::spmdDot(mlir::Operation *op, const std::string &ind,
+                    llvm::DenseSet<mlir::Value> &dying) {
+  mlir::Value L = op->getOperand(0), R = op->getOperand(1),
+              res = op->getResult(0);
+  TT gl, gr, go;
+  if (!typeOf(L, gl, true) || !typeOf(R, gr, true) || !typeOf(res, go, true))
+    return false;
+  std::vector<int64_t> lb, rb, lc, rc;
+  if (!dotDims(op, lb, rb, lc, rc))
+    return lowerOpLocal(op, ind, dying); // reports the error
+  auto pos = [](int64_t v, const std::vector<int64_t> &s) -> int {
+    for (size_t k = 0; k < s.size(); ++k)
+      if (s[k] == v)
+        return (int)k;
+    return -1;
+  };
+  std::vector<int64_t> lf, rf;
+  for (int64_t d = 0; d < (int64_t)gl.shape.size(); ++d)
+    if (pos(d, lb) < 0 && pos(d, lc) < 0)
+      lf.push_back(d);
+  for (int64_t d = 0; d < (int64_t)gr.shape.size(); ++d)
+    if (pos(d, rb) < 0 && pos(d, rc) < 0)
+      rf.push_back(d);
+  int64_t nb = lb.size();
+  // Result dimension of an lhs / rhs dimension (-1: contracted).
+  auto outOf = [&](bool lhs, int64_t d) -> int64_t {
+    const auto &b = lhs ? lb : rb;
+    const auto &f = lhs ? lf : rf;
+    if (int k = pos(d, b); k >= 0)
+      return k;
+    if (int k = pos(d, f); k >= 0)
+      return nb + (lhs ? 0 : (int64_t)lf.size()) + k;
+    return -1;
+  };
+  // Operand dimension of a result dimension (-1: the other operand's).
+  auto inOf = [&](bool lhs, int64_t j) -> int64_t {
+    if (j < nb)
+      return (lhs ? lb : rb)[j];
+    j -= nb;
+    if (j < (int64_t)lf.size())
+      return lhs ? lf[j] : -1;
+    j -= lf.size();
+    return lhs ? -1 : rf[j];
+  };
+  // A big host input nothing has split yet: split it now (on its outer
+  // dimensions, which may be contracted: then the partials are added up).
+  for (mlir::Value v : {L, R})
+    if (unplaced.contains(v)) {
+      TT g;
+      typeOf(v, g, true);
+      if (!smallT(g))
+        adopt(v, fresh(g));
+    }
+  auto splitOf = [&](mlir::Value v) -> std::optional<Plc> {
+    if (unplaced.contains(v) || !plcs.count(v))
+      return std::nullopt;
+    return plcOf(v);
+  };
+  std::optional<Plc> pl = splitOf(L), pr = splitOf(R);
+  auto contracted = [&](const std::optional<Plc> &p, bool lhs) {
+    if (!p)
+      return false;
+    for (const Plc::Dg &g : p->dg)
+      if (g.dim >= 0 && outOf(lhs, g.dim) < 0)
+        return true;
+    return false;
+  };
+  std::vector<Bind> binds;
+  std::vector<PV> temps;
+  bool cl = contracted(pl, true), cr = !cl && contracted(pr, false);
+  if (cl || cr) {
+    // A split contraction: each rank multiplies its blocks (a partial
+    // result) and the group adds the partials up.
+    bool lhs = cl;
+    const Plc &pa = lhs ? *pl : *pr;
+    Plc pp, pb;
+    for (const Plc::Dg &g : pa.dg) {
+      if (g.dim < 0) {
+        pp.dg.push_back(g);
+        pb.dg.push_back(g);
+        continue;
+      }
+      int64_t j = outOf(lhs, g.dim);
+      if (j >= 0) {
+        pp.dg.push_back({j, g.blk, g.cnt});
+        int64_t od = inOf(!lhs, j);
+        pb.dg.push_back({od, g.blk, g.cnt});
+        continue;
+      }
+      int k = pos(g.dim, lhs ? lc : rc);
+      pp.dg.push_back({-2, g.blk, g.cnt});
+      pb.dg.push_back({(lhs ? rc : lc)[k], g.blk, g.cnt});
+    }
+    Plc pt = pp;
+    for (Plc::Dg &g : pt.dg)
+      if (g.dim == -2)
+        g.dim = -1;
+    bindOperand(op, lhs ? 0 : 1, pa, ind, dying, binds, temps);
+    bindOperand(op, lhs ? 1 : 0, pb, ind, dying, binds, temps);
+    setPlc(res, pp);
+    bool ok = lowerOpLocal(op, ind, dying);
+    unbind(binds, temps, dying);
+    if (!ok)
+      return false;
+    PV part = vals[res];
+    pt.norm();
+    TT tt = localTT(go, pt);
+    PV acc = newBuf(tt);
+    auto add = [](const std::string &a, const std::string &x) {
+      return a + " + " + x;
+    };
+    if (go.nk == NK::None && combineChain(part, pp, acc, add, ind)) {
+      release(part);
+      vals[res] = acc;
+      setPlc(res, pt);
+      return true;
+    }
+    fillCode(code, ind, acc.p, tt.n, zeroOf(tt.et));
+    rotate(part, pp, go.shape, acc, pt, go.shape,
+           std::vector<int64_t>(go.shape.size(), 0),
+           [](const std::string &a, const std::string &x) {
+             return a + " + " + x;
+           },
+           ind, go.nk == NK::None ? (go.et == ET::F32 ? 1 : 2) : -1);
+    release(part);
+    vals[res] = acc;
+    setPlc(res, pt);
+    return true;
+  }
+  Plc po;
+  if (pl) {
+    for (const Plc::Dg &g : pl->dg)
+      po.dg.push_back({g.dim < 0 ? g.dim : outOf(true, g.dim), g.blk, g.cnt});
+  } else if (pr) {
+    for (const Plc::Dg &g : pr->dg)
+      po.dg.push_back({g.dim < 0 ? g.dim : outOf(false, g.dim), g.blk, g.cnt});
+  } else if (!smallT(go)) {
+    po = fresh(go);
+  }
+  if (!po.dg.empty() && weak(po, go))
+    po = fresh(go);
+  if (!po.dg.empty()) {
+    Plc f = fresh(go);
+    if (refines(po, f))
+      po = f;
+  }
+  auto frameFor = [&](bool lhs) {
+    Plc f;
+    for (const Plc::Dg &g : po.dg)
+      f.dg.push_back({g.dim < 0 ? g.dim : inOf(lhs, g.dim), g.blk, g.cnt});
+    return f;
+  };
+  bindOperand(op, 0, frameFor(true), ind, dying, binds, temps);
+  bindOperand(op, 1, frameFor(false), ind, dying, binds, temps);
+  setPlc(res, po);
+  bool ok = lowerOpLocal(op, ind, dying);
+  unbind(binds, temps, dying);
+  return ok;
+}
+
+bool PeGen::spmdReduce(mlir::Operation *op, const std::string &ind,
+                       llvm::DenseSet<mlir::Value> &dying) {
+  unsigned nres = op->getNumResults();
+  if (op->getNumOperands() != 2 * nres)
+    return lowerOpLocal(op, ind, dying);
+  std::vector<int64_t> dims;
+  if (!readI64s(getAttr(op, "dimensions"), dims))
+    return fail("stablehlo.reduce: bad dimensions");
+  mlir::Value in0 = op->getOperand(0);
+  TT gi, go;
+  if (!typeOf(in0, gi, true) || !typeOf(op->getResult(0), go, true))
+    return false;
+  auto isRed = [&](int64_t d) {
+    for (int64_t x : dims)
+      if (x == d)
+        return true;
+    return false;
+  };
+  std::vector<int64_t> outDim(gi.shape.size(), -1);
+  int64_t j = 0;
+  for (int64_t d = 0; d < (int64_t)gi.shape.size(); ++d)
+    if (!isRed(d))
+      outDim[d] = j++;
+  // The inputs' placement: the first split one's, else a fresh one when
+  // they are too big to hold (or a virtual input is read in it).
+  Plc pin;
+  bool split = false;
+  for (unsigned k = 0; k < nres && !split; ++k) {
+    mlir::Value v = op->getOperand(k);
+    if (!unplaced.contains(v) && plcs.count(v)) {
+      pin = plcOf(v);
+      split = true;
+    }
+  }
+  if ((!split && !smallT(gi)) || (split && weak(pin, gi)))
+    pin = fresh(gi);
+  if (split) {
+    Plc f = fresh(gi);
+    if (refines(pin, f))
+      pin = f;
+  }
+  bool partial = false;
+  for (const Plc::Dg &g : pin.dg)
+    partial |= g.dim >= 0 && isRed(g.dim);
+  mlir::Operation *body = partial ? identityReduce(op) : nullptr;
+  if (partial && !body) {
+    if (!smallT(gi))
+      return fail("stablehlo.reduce over a dimension split across an SPMD "
+                  "group needs one commutative op as its body (add, "
+                  "multiply, maximum, minimum, and, or, xor) and that op's "
+                  "identity as init; this one is not supported");
+    pin = Plc();
+    partial = false;
+  }
+  Plc pp;
+  for (const Plc::Dg &g : pin.dg)
+    pp.dg.push_back({g.dim < 0 ? g.dim : (isRed(g.dim) ? -2 : outDim[g.dim]),
+                     g.blk, g.cnt});
+  std::vector<Bind> binds;
+  std::vector<PV> temps;
+  for (unsigned k = 0; k < nres; ++k)
+    bindOperand(op, k, pin, ind, dying, binds, temps);
+  for (unsigned k = 0; k < nres; ++k)
+    setPlc(op->getResult(k), pp);
+  bool ok = lowerOpLocal(op, ind, dying);
+  unbind(binds, temps, dying);
+  if (!ok || !partial)
+    return ok;
+  Plc pt = pp;
+  for (Plc::Dg &g : pt.dg)
+    if (g.dim == -2)
+      g.dim = -1;
+  pt.norm();
+  mlir::Value r = op->getResult(0);
+  PV part = vals[r];
+  TT tt = localTT(go, pt);
+  PV acc = newBuf(tt);
+  ET et0 = go.et;
+  if (combineChain(part, pp, acc,
+                   [&](const std::string &a, const std::string &x) {
+                     std::string e, e2;
+                     scalarExpr(body, {a, x}, {et0, et0}, et0, e, e2);
+                     return e;
+                   },
+                   ind)) {
+    release(part);
+    vals[r] = acc;
+    setPlc(r, pt);
+    return true;
+  }
+  PV init = vals.lookup(op->getOperand(1));
+  fillCode(code, ind, acc.p, tt.n, atv(init, zerosIdx(init)));
+  ET et = go.et;
+  rotate(part, pp, go.shape, acc, pt, go.shape,
+         std::vector<int64_t>(go.shape.size(), 0),
+         [&](const std::string &a, const std::string &x) {
+           std::string e, e2;
+           scalarExpr(body, {a, x}, {et, et}, et, e, e2);
+           return e;
+         },
+         ind, rotKind(body->getName().getStringRef(), et, go.nk));
+  release(part);
+  vals[r] = acc;
+  setPlc(r, pt);
+  return true;
+}
+
+/// gather / dynamic_slice in an SPMD group. When the operand is held whole
+/// (or virtual), or split only along dimensions the window takes whole,
+/// every rank computes its block of the result locally. Otherwise each
+/// rank pulls its block of the result out of the operand's blocks as
+/// they go round the group: in round s it copies the part of each of its
+/// windows that falls in rank s's block (DESIGN.md §3.5).
+bool PeGen::spmdWindowPull(mlir::Operation *op, const std::string &ind,
+                           llvm::DenseSet<mlir::Value> &dying) {
+  bool isGather = op->getName().getStringRef() == "stablehlo.gather";
+  mlir::Value X = op->getOperand(0), res = op->getResult(0);
+  TT gx, go;
+  if (!typeOf(X, gx, true) || !typeOf(res, go, true))
+    return false;
+  int64_t orank = gx.shape.size(), rrank = go.shape.size();
+  // Window description: for every operand dimension, either the result
+  // dimension its window runs along (wout >= 0) or a single index.
+  std::vector<int64_t> wout(orank, -1), sizes;
+  std::vector<int64_t> sim, obd, sibd, bdims, idxDimOfBatch, offDims;
+  int64_t ivd = 0;
+  bool implicitIvd = false;
+  if (isGather) {
+    mlir::DictionaryAttr dn = dimNumbers(op, "dimension_numbers");
+    std::vector<int64_t> collapsed;
+    if (!dn || !dnList(dn, "offset_dims", offDims) ||
+        !dnList(dn, "collapsed_slice_dims", collapsed) ||
+        !dnList(dn, "start_index_map", sim) ||
+        !dnList(dn, "operand_batching_dims", obd) ||
+        !dnList(dn, "start_indices_batching_dims", sibd) ||
+        !dnInt(dn, "index_vector_dim", ivd) ||
+        !readI64s(getAttr(op, "slice_sizes"), sizes) ||
+        (int64_t)sizes.size() != orank)
+      return lowerOpLocal(op, ind, dying); // reports the error
+    TT gi;
+    if (!typeOf(op->getOperand(1), gi, true))
+      return false;
+    int64_t irank = gi.shape.size();
+    implicitIvd = ivd == irank;
+    for (int64_t d = 0; d < rrank; ++d)
+      if (!contains(offDims, d))
+        bdims.push_back(d);
+    for (int64_t d = 0; d < irank; ++d)
+      if (d != ivd)
+        idxDimOfBatch.push_back(d);
+    std::vector<int64_t> wd;
+    for (int64_t d = 0; d < orank; ++d)
+      if (!contains(collapsed, d) && !contains(obd, d))
+        wd.push_back(d);
+    if (wd.size() != offDims.size() || bdims.size() != idxDimOfBatch.size())
+      return lowerOpLocal(op, ind, dying);
+    for (size_t k = 0; k < wd.size(); ++k)
+      wout[wd[k]] = offDims[k];
+  } else {
+    if (!readI64s(getAttr(op, "slice_sizes"), sizes) ||
+        (int64_t)sizes.size() != orank ||
+        op->getNumOperands() != 1 + (unsigned)orank)
+      return lowerOpLocal(op, ind, dying);
+    for (int64_t d = 0; d < orank; ++d)
+      wout[d] = d;
+  }
+  if (unplaced.contains(X))
+    adopt(X, smallT(gx) ? Plc() : fresh(gx));
+  PV xp = vals.lookup(X);
+  Plc px = isVirtual(xp) ? Plc() : plcOf(X);
+  // The result's placement: whole when small, else split along its batch
+  // dimensions (gather) or any (dynamic_slice).
+  Plc po;
+  if (!smallT(go))
+    po = fresh(go);
+  bool batchOnly = true;
+  for (const Plc::Dg &g : po.dg)
+    if (g.dim >= 0 && contains(offDims, g.dim))
+      batchOnly = false;
+  std::vector<Bind> binds;
+  std::vector<PV> temps;
+  if (px.dg.empty() && ((isGather && batchOnly) || po.dg.empty())) {
+    if (isGather) {
+      Plc fi;
+      for (const Plc::Dg &g : po.dg) {
+        int k = -1;
+        for (size_t q = 0; q < bdims.size(); ++q)
+          if (bdims[q] == g.dim)
+            k = q;
+        fi.dg.push_back({k < 0 ? -1 : idxDimOfBatch[k], g.blk, g.cnt});
+      }
+      bindOperand(op, 1, fi, ind, dying, binds, temps);
+    } else {
+      for (unsigned k = 1; k < op->getNumOperands(); ++k)
+        bindOperand(op, k, Plc(), ind, dying, binds, temps);
+    }
+    setPlc(res, po);
+    bool ok = lowerOpLocal(op, ind, dying);
+    unbind(binds, temps, dying);
+    return ok;
+  }
+  // Split only along dimensions whose window is whole: local.
+  bool local = !px.dg.empty();
+  for (const Plc::Dg &g : px.dg)
+    if (g.dim >= 0 && (wout[g.dim] < 0 || sizes[g.dim] != gx.shape[g.dim] ||
+                       contains(sim, g.dim)))
+      local = false;
+  if (local) {
+    Plc pl = px;
+    for (Plc::Dg &g : pl.dg)
+      if (g.dim >= 0)
+        g.dim = wout[g.dim];
+    for (unsigned k = 1; k < op->getNumOperands(); ++k)
+      bindOperand(op, k, Plc(), ind, dying, binds, temps);
+    setPlc(res, pl);
+    bool ok = lowerOpLocal(op, ind, dying);
+    unbind(binds, temps, dying);
+    return ok;
+  }
+  // Pull through the group. The indices are read in the result's frame:
+  // each rank's batch positions.
+  Plc fi;
+  for (const Plc::Dg &g : po.dg) {
+    int k = -1;
+    for (size_t q = 0; q < bdims.size(); ++q)
+      if (bdims[q] == g.dim)
+        k = q;
+    fi.dg.push_back({k < 0 ? -1 : idxDimOfBatch[k], g.blk, g.cnt});
+  }
+  for (unsigned k = 1; k < op->getNumOperands(); ++k)
+    bindOperand(op, k, isGather ? fi : Plc(), ind, dying, binds, temps);
+  const char *ix = ixT();
+  setPlc(res, po);
+  TT tl;
+  typeOf(res, tl);
+  PV out = newBuf(tl);
+  auto ost = stridesOf(tl.shape);
+  // dynamic_slice: the window's start, clamped (global indices).
+  std::vector<std::string> dstart(orank, "0");
+  if (!isGather)
+    for (int64_t d = 0; d < orank; ++d) {
+      PV s = vals.lookup(op->getOperand(1 + d));
+      if (!isIndex(s.t) || s.t.n != 1)
+        return fail("stablehlo.dynamic_slice: start indices must be integer "
+                    "scalars");
+      if (gx.shape[d] == sizes[d])
+        continue;
+      dstart[d] = fresh("xs");
+      code += ind + "var " + dstart[d] + ": " + ix + " = @as(" + ix + ", " +
+              clampIdx(s.t, atv(s, zerosIdx(s)), gx.shape[d] - sizes[d]) +
+              ");\n";
+    }
+  bool rounds = !px.dg.empty();
+  std::string in2 = ind;
+  PV src, stg;
+  std::vector<std::string> sl(orank, "0"), sn(orank);
+  for (int64_t d = 0; d < orank; ++d)
+    sn[d] = std::to_string(gx.shape[d]);
+  if (rounds) {
+    src = contiguous(xp, ind, temps);
+    stg = staging(src.t);
+    std::string xs = fresh("xr");
+    code += ind + "for (@range(i16, " + std::to_string(px.ranks()) +
+            " + sh_z)) |" + xs + "| {\n";
+    in2 += "  ";
+    std::string cond;
+    for (size_t k = 0; k < px.dg.size(); ++k)
+      if (px.dg[k].dim == -1)
+        cond += std::string(cond.empty() ? "" : " and ") + "(" + xs + " / " +
+                std::to_string(px.place(k)) + ") % " +
+                std::to_string(px.dg[k].cnt) + " == 0";
+    for (size_t k = 0; k < px.dg.size(); ++k) {
+      const Plc::Dg &g = px.dg[k];
+      if (g.dim < 0)
+        continue;
+      int64_t d = g.dim;
+      sl[d] = fresh("xs");
+      code += in2 + "const " + sl[d] + ": " + ix + " = @as(" + ix + ", (" +
+              xs + " / " + std::to_string(px.place(k)) + ") % " +
+              std::to_string(g.cnt) + ") * " + std::to_string(g.blk) + ";\n";
+      sn[d] = fresh("xs");
+      code += in2 + "var " + sn[d] + ": " + ix + " = " +
+              std::to_string(gx.shape[d]) + " - " + sl[d] + ";\n";
+      code += in2 + "if (" + sn[d] + " > " + std::to_string(g.blk) + ") { " +
+              sn[d] + " = " + std::to_string(g.blk) + "; }\n";
+      if (!isGather) {
+        // No rank needs a block outside the window: skip its round.
+        std::string a = dstart[d], b = "(" + dstart[d] + " + " +
+                                       std::to_string(sizes[d]) + ")";
+        cond += std::string(cond.empty() ? "" : " and ") + sl[d] + " < " + b +
+                " and " + a + " < " + sl[d] + " + " + sn[d];
+      }
+    }
+    if (!cond.empty()) {
+      code += in2 + "if (" + cond + ") {\n";
+      in2 += "  ";
+    }
+    code += in2 + "grp_bcast(@ptrcast([*]u32, " + ptrOf(src) + "), " + xs +
+            ", @ptrcast([*]u32, " + ptrOf(stg) + "), " +
+            std::to_string(src.t.n * elemWords(src.t.et)) + ");\n";
+  }
+  auto sst = rounds ? stridesOf(stg.t.shape) : std::vector<int64_t>();
+  // This rank's range of result dimension j: [ol, ol + on).
+  auto outRange = [&](int64_t j, std::string &ol, std::string &on) {
+    int k = po.find(j);
+    if (k < 0) {
+      ol = "0";
+      on = std::to_string(go.shape[j]);
+      return;
+    }
+    ol = offSym(po, k);
+    std::string e = extSym(po, k, go.shape[j]);
+    on = e.empty() ? std::to_string(po.dg[k].blk) : e;
+  };
+  // Batch positions (gather): this rank's block of the batch dimensions.
+  std::vector<int64_t> bshape;
+  std::vector<std::string> bsx;
+  for (int64_t d : bdims) {
+    bshape.push_back(tl.shape[d]);
+    bsx.push_back(d < (int64_t)tl.sx.size() ? tl.sx[d] : "");
+  }
+  PV idx;
+  if (isGather)
+    idx = vals.lookup(op->getOperand(1));
+  bool ok = true;
+  nest(bshape, in2,
+       [&](const std::vector<std::string> &bv, const std::string &in3) {
+         // Global batch coordinates.
+         std::vector<std::string> gb(bdims.size());
+         for (size_t k = 0; k < bdims.size(); ++k) {
+           std::string ol, on;
+           outRange(bdims[k], ol, on);
+           gb[k] = ol == "0" ? bv[k]
+                   : bv[k] == "0" ? ol
+                                  : "(" + bv[k] + " + " + ol + ")";
+         }
+         std::vector<std::string> st = dstart;
+         if (isGather) {
+           std::vector<std::string> iterms(idx.t.shape.size(), "0");
+           for (size_t k = 0; k < bdims.size(); ++k)
+             iterms[idxDimOfBatch[k]] = bv[k];
+           for (size_t k = 0; k < sim.size(); ++k) {
+             if (!implicitIvd)
+               iterms[ivd] = std::to_string(k);
+             std::string s = fresh("xs");
+             code += in3 + "var " + s + ": " + ix + " = @as(" + ix + ", " +
+                     clampIdx(idx.t, atv(idx, iterms),
+                              gx.shape[sim[k]] - sizes[sim[k]]) +
+                     ");\n";
+             st[sim[k]] = s;
+           }
+           for (size_t k = 0; k < obd.size(); ++k)
+             for (size_t q = 0; q < bdims.size(); ++q)
+               if (idxDimOfBatch[q] == sibd[k])
+                 st[obd[k]] = gb[q];
+         }
+         // Per operand dimension: the part of the window inside the block.
+         std::vector<std::string> lo(orank), cnt(orank), wlo(orank);
+         std::string conds;
+         for (int64_t d = 0; d < orank; ++d) {
+           std::string a = st[d], n = "1";
+           std::string ol = "0";
+           if (wout[d] >= 0) {
+             std::string on;
+             outRange(wout[d], ol, on);
+             if (ol != "0")
+               a = "(" + st[d] + " + " + ol + ")";
+             n = on;
+           }
+           wlo[d] = ol;
+           bool whole = sl[d] == "0" && sn[d] == std::to_string(gx.shape[d]);
+           if (whole && a == "0" && n == sn[d]) {
+             lo[d] = "0";
+             cnt[d] = "";
+             continue;
+           }
+           lo[d] = fresh("xs");
+           std::string hi = fresh("xs");
+           code += in3 + "var " + lo[d] + ": " + ix + " = " + a + ";\n";
+           if (!whole)
+             code += in3 + "if (" + sl[d] + " > " + lo[d] + ") { " + lo[d] +
+                     " = " + sl[d] + "; }\n";
+           code += in3 + "var " + hi + ": " + ix + " = " + a + " + " + n +
+                   ";\n";
+           if (!whole)
+             code += in3 + "if (" + sl[d] + " + " + sn[d] + " < " + hi +
+                     ") { " + hi + " = " + sl[d] + " + " + sn[d] + "; }\n";
+           cnt[d] = fresh("xs");
+           code += in3 + "const " + cnt[d] + ": " + ix + " = " + hi + " - " +
+                   lo[d] + ";\n";
+           conds += (conds.empty() ? "" : " and ") + cnt[d] + " > 0";
+         }
+         std::string in4 = in3;
+         if (!conds.empty()) {
+           code += in3 + "if (" + conds + ") {\n";
+           in4 += "  ";
+         }
+         // Loop over the window dimensions (by result dimension order).
+         std::vector<int64_t> wd;
+         std::vector<int64_t> wsh;
+         std::vector<std::string> wsx;
+         for (int64_t j = 0; j < rrank; ++j)
+           for (int64_t d = 0; d < orank; ++d)
+             if (wout[d] == j) {
+               wd.push_back(d);
+               wsh.push_back(cnt[d].empty() ? gx.shape[d] : 0);
+               wsx.push_back(cnt[d]);
+             }
+         nest(wsh, in4,
+              [&](const std::vector<std::string> &wv,
+                  const std::string &in5) {
+                std::vector<std::string> rv(rrank, "0");
+                for (size_t k = 0; k < bdims.size(); ++k)
+                  rv[bdims[k]] = bv[k];
+                std::vector<std::string> xv(orank);
+                for (int64_t d = 0; d < orank; ++d)
+                  xv[d] = lo[d] == "0" ? "0" : "(" + lo[d] + ")";
+                for (size_t k = 0; k < wd.size(); ++k) {
+                  int64_t d = wd[k], j = wout[d];
+                  // result index: lo - st - ol + w; operand: lo + w.
+                  std::string base =
+                      lo[d] == "0" ? "0"
+                                   : "(" + lo[d] + " - " + st[d] +
+                                         (wlo[d] == "0" ? "" : " - " + wlo[d]) +
+                                         ")";
+                  rv[j] = base == "0" ? wv[k]
+                          : wv[k] == "0" ? base
+                                         : "(" + base + " + " + wv[k] + ")";
+                  xv[d] = xv[d] == "0" ? wv[k]
+                          : wv[k] == "0" ? xv[d]
+                                         : "(" + xv[d] + " + " + wv[k] + ")";
+                }
+                std::string val;
+                if (rounds) {
+                  std::vector<std::string> sv(orank);
+                  for (int64_t d = 0; d < orank; ++d)
+                    sv[d] = sl[d] == "0" ? xv[d]
+                                         : "(" + xv[d] + " - " + sl[d] + ")";
+                  val = stg.p + "[" + linear(sv, sst) + "]";
+                } else {
+                  val = atv(xp, xv);
+                }
+                code += in5 + sto(out.p, linear(rv, ost)) + " = " + val +
+                        ";\n";
+              },
+              &wsx);
+         if (!conds.empty())
+           code += in3 + "}\n";
+       },
+       &bsx);
+  if (rounds) {
+    while (in2.size() > ind.size()) {
+      in2.resize(in2.size() - 2);
+      code += in2 + "}\n";
+    }
+  }
+  unbind(binds, temps, dying);
+  vals[res] = out;
+  return ok;
+}
+
+/// dynamic_update_slice in an SPMD group: local when the operand is split
+/// only along dimensions the update covers whole; otherwise every rank
+/// writes the part of the update that lands in its block of the operand
+/// (the update going round the group when it is split itself).
+bool PeGen::spmdUpdateSlice(mlir::Operation *op, const std::string &ind,
+                            llvm::DenseSet<mlir::Value> &dying) {
+  mlir::Value X = op->getOperand(0), U = op->getOperand(1),
+              res = op->getResult(0);
+  TT gx, gu;
+  if (!typeOf(X, gx, true) || !typeOf(U, gu, true))
+    return false;
+  int64_t rank = gx.shape.size();
+  if (op->getNumOperands() != 2 + (unsigned)rank ||
+      (int64_t)gu.shape.size() != rank)
+    return lowerOpLocal(op, ind, dying);
+  if (unplaced.contains(X))
+    adopt(X, smallT(gx) ? Plc() : fresh(gx));
+  Plc px = isVirtual(vals.lookup(X)) ? Plc() : plcOf(X);
+  if (px.dg.empty() && !smallT(gx))
+    px = fresh(gx); // a big virtual / splat operand gets split
+  std::vector<Bind> binds;
+  std::vector<PV> temps;
+  bool local = true;
+  for (const Plc::Dg &g : px.dg)
+    if (g.dim >= 0 && gu.shape[g.dim] != gx.shape[g.dim])
+      local = false;
+  if (local) {
+    bindOperand(op, 0, px, ind, dying, binds, temps);
+    bindOperand(op, 1, px, ind, dying, binds, temps);
+    for (unsigned k = 2; k < op->getNumOperands(); ++k)
+      bindOperand(op, k, Plc(), ind, dying, binds, temps);
+    setPlc(res, px);
+    bool ok = lowerOpLocal(op, ind, dying);
+    unbind(binds, temps, dying);
+    return ok;
+  }
+  // Owner writes.
+  bindOperand(op, 0, px, ind, dying, binds, temps);
+  for (unsigned k = 2; k < op->getNumOperands(); ++k)
+    bindOperand(op, k, Plc(), ind, dying, binds, temps);
+  setPlc(res, px);
+  TT tl;
+  typeOf(res, tl);
+  PV r = resultFrom(vals.lookup(X), X, op, tl, ind, dying);
+  const char *ix = ixT();
+  std::vector<int64_t> shift(rank, 0);
+  // The start (clamped) is a runtime shift: write it as a rotation from the
+  // update's placement with a per-dimension runtime offset. rotate() takes
+  // static shifts, so the update is first moved with offset 0 into the
+  // frame (start-relative) here.
+  std::vector<std::string> st(rank, "0");
+  for (int64_t d = 0; d < rank; ++d) {
+    PV s = vals.lookup(op->getOperand(2 + d));
+    if (!isIndex(s.t) || s.t.n != 1)
+      return fail("stablehlo.dynamic_update_slice: start indices must be "
+                  "integer scalars");
+    if (gx.shape[d] == gu.shape[d])
+      continue;
+    st[d] = fresh("xs");
+    code += ind + "var " + st[d] + ": " + ix + " = @as(" + ix + ", " +
+            clampIdx(s.t, atv(s, zerosIdx(s)), gx.shape[d] - gu.shape[d]) +
+            ");\n";
+  }
+  if (unplaced.contains(U))
+    adopt(U, smallT(gu) ? Plc() : fresh(gu));
+  PV up = vals.lookup(U);
+  Plc pu = isVirtual(up) ? Plc() : plcOf(U);
+  bool rounds = !pu.dg.empty();
+  std::string in2 = ind;
+  PV src, stg;
+  std::vector<std::string> ul(rank, "0"), un(rank);
+  for (int64_t d = 0; d < rank; ++d)
+    un[d] = std::to_string(gu.shape[d]);
+  if (rounds) {
+    src = contiguous(up, ind, temps);
+    stg = staging(src.t);
+    std::string xs = fresh("xr");
+    code += ind + "for (@range(i16, " + std::to_string(pu.ranks()) +
+            " + sh_z)) |" + xs + "| {\n";
+    in2 += "  ";
+    std::string cond;
+    for (size_t k = 0; k < pu.dg.size(); ++k)
+      if (pu.dg[k].dim == -1)
+        cond += std::string(cond.empty() ? "" : " and ") + "(" + xs + " / " +
+                std::to_string(pu.place(k)) + ") % " +
+                std::to_string(pu.dg[k].cnt) + " == 0";
+    if (!cond.empty()) {
+      code += in2 + "if (" + cond + ") {\n";
+      in2 += "  ";
+    }
+    code += in2 + "grp_bcast(@ptrcast([*]u32, " + ptrOf(src) + "), " + xs +
+            ", @ptrcast([*]u32, " + ptrOf(stg) + "), " +
+            std::to_string(src.t.n * elemWords(src.t.et)) + ");\n";
+    for (size_t k = 0; k < pu.dg.size(); ++k) {
+      const Plc::Dg &g = pu.dg[k];
+      if (g.dim < 0)
+        continue;
+      int64_t d = g.dim;
+      ul[d] = fresh("xs");
+      code += in2 + "const " + ul[d] + ": " + ix + " = @as(" + ix + ", (" +
+              xs + " / " + std::to_string(pu.place(k)) + ") % " +
+              std::to_string(g.cnt) + ") * " + std::to_string(g.blk) + ";\n";
+      un[d] = fresh("xs");
+      code += in2 + "var " + un[d] + ": " + ix + " = " +
+              std::to_string(gu.shape[d]) + " - " + ul[d] + ";\n";
+      code += in2 + "if (" + un[d] + " > " + std::to_string(g.blk) + ") { " +
+              un[d] + " = " + std::to_string(g.blk) + "; }\n";
+    }
+  }
+  // Per dimension: operand range [st + ul, st + ul + un) ∩ this rank's
+  // block [xl, xl + xn).
+  std::vector<std::string> lo(rank), cnt(rank), xl(rank);
+  std::string conds;
+  for (int64_t d = 0; d < rank; ++d) {
+    int k = px.find(d);
+    std::string xn = std::to_string(gx.shape[d]);
+    xl[d] = "0";
+    if (k >= 0) {
+      xl[d] = offSym(px, k);
+      std::string e = extSym(px, k, gx.shape[d]);
+      xn = e.empty() ? std::to_string(px.dg[k].blk) : e;
+    }
+    std::string a = st[d] == "0" ? ul[d]
+                    : ul[d] == "0" ? st[d]
+                                   : "(" + st[d] + " + " + ul[d] + ")";
+    if (k < 0 && a == "0" && un[d] == xn) {
+      lo[d] = "0";
+      cnt[d] = "";
+      continue;
+    }
+    lo[d] = fresh("xs");
+    std::string hi = fresh("xs");
+    code += in2 + "var " + lo[d] + ": " + ix + " = " + a + ";\n";
+    code += in2 + "if (" + xl[d] + " > " + lo[d] + ") { " + lo[d] + " = " +
+            xl[d] + "; }\n";
+    code += in2 + "var " + hi + ": " + ix + " = " + a + " + " + un[d] + ";\n";
+    code += in2 + "if (" + xl[d] + " + " + xn + " < " + hi + ") { " + hi +
+            " = " + xl[d] + " + " + xn + "; }\n";
+    cnt[d] = fresh("xs");
+    code += in2 + "const " + cnt[d] + ": " + ix + " = " + hi + " - " + lo[d] +
+            ";\n";
+    conds += (conds.empty() ? "" : " and ") + cnt[d] + " > 0";
+  }
+  std::string in3 = in2;
+  if (!conds.empty()) {
+    code += in2 + "if (" + conds + ") {\n";
+    in3 += "  ";
+  }
+  std::vector<int64_t> shp(rank);
+  for (int64_t d = 0; d < rank; ++d)
+    shp[d] = cnt[d].empty() ? gx.shape[d] : 0;
+  auto rst = stridesOf(tl.shape);
+  auto sst = rounds ? stridesOf(stg.t.shape) : std::vector<int64_t>();
+  nest(shp, in3,
+       [&](const std::vector<std::string> &iv, const std::string &in4) {
+         std::vector<std::string> xi(rank), ui(rank);
+         for (int64_t d = 0; d < rank; ++d) {
+           auto plus = [](const std::string &a, const std::string &b) {
+             return a == "0" ? b : b == "0" ? a : "(" + a + " + " + b + ")";
+           };
+           std::string base = lo[d] == "0" ? "0" : "(" + lo[d] + ")";
+           std::string xbase =
+               xl[d] == "0" ? base : "(" + base + " - " + xl[d] + ")";
+           xi[d] = plus(xbase, iv[d]);
+           std::string ubase = base;
+           if (st[d] != "0")
+             ubase = "(" + ubase + " - " + st[d] + ")";
+           if (ul[d] != "0")
+             ubase = "(" + ubase + " - " + ul[d] + ")";
+           ui[d] = plus(ubase, iv[d]);
+         }
+         std::string val =
+             rounds ? stg.p + "[" + linear(ui, sst) + "]" : atv(up, ui);
+         code += in4 + sto(r.p, linear(xi, rst)) + " = " + val + ";\n";
+       },
+       &cnt);
+  if (!conds.empty())
+    code += in2 + "}\n";
+  if (rounds) {
+    while (in2.size() > ind.size()) {
+      in2.resize(in2.size() - 2);
+      code += in2 + "}\n";
+    }
+  }
+  unbind(binds, temps, dying);
+  vals[res] = r;
+  return true;
+}
+
+/// pad / concatenate / reverse in an SPMD group: local when no split
+/// dimension moves (pad only at the high end, concatenation and reversal
+/// along whole dimensions); otherwise the operands' blocks go round the
+/// group into the result's placement.
+bool PeGen::spmdBoxMove(mlir::Operation *op, const std::string &ind,
+                        llvm::DenseSet<mlir::Value> &dying) {
+  llvm::StringRef nm = op->getName().getStringRef();
+  mlir::Value res = op->getResult(0);
+  TT go;
+  if (!typeOf(res, go, true))
+    return false;
+  int64_t rank = go.shape.size();
+  std::vector<Bind> binds;
+  std::vector<PV> temps;
+  auto splitOf = [&](mlir::Value v) -> std::optional<Plc> {
+    if (unplaced.contains(v) || !plcs.count(v))
+      return std::nullopt;
+    return plcOf(v);
+  };
+  auto finishLocal = [&](const Plc &p) {
+    setPlc(res, p);
+    bool ok = lowerOpLocal(op, ind, dying);
+    unbind(binds, temps, dying);
+    return ok;
+  };
+  if (nm == "stablehlo.reverse") {
+    std::vector<int64_t> dims;
+    if (!readI64s(getAttr(op, "dimensions"), dims))
+      return fail("stablehlo.reverse: bad dimensions");
+    ensurePlaced(op->getOperand(0));
+    Plc p = isVirtual(vals.lookup(op->getOperand(0)))
+                ? Plc()
+                : plcOf(op->getOperand(0));
+    for (Plc::Dg &g : p.dg)
+      if (g.dim >= 0 && contains(dims, g.dim))
+        g.dim = -1;
+    p.norm();
+    if (p.dg.empty() && !smallT(go))
+      return fail("stablehlo.reverse of a tensor split across an SPMD group "
+                  "along a reversed dimension is not supported");
+    bindOperand(op, 0, p, ind, dying, binds, temps);
+    return finishLocal(p);
+  }
+  if (nm == "stablehlo.pad") {
+    mlir::Value in = op->getOperand(0);
+    TT gi;
+    if (!typeOf(in, gi, true))
+      return false;
+    std::vector<int64_t> lo, hi, interior;
+    if (!readI64s(getAttr(op, "edge_padding_low"), lo) ||
+        !readI64s(getAttr(op, "edge_padding_high"), hi) ||
+        (int64_t)lo.size() != rank)
+      return fail("stablehlo.pad: bad padding attributes");
+    if (!readI64s(getAttr(op, "interior_padding"), interior))
+      interior.assign(rank, 0);
+    std::optional<Plc> pi = splitOf(in);
+    bool interiorAny = false;
+    for (int64_t x : interior)
+      interiorAny |= x != 0;
+    // The placement a local pad needs: low padding and interior padding
+    // only along dimensions that are not split, and room in the blocks.
+    auto localOk = [&](const Plc &p) {
+      for (const Plc::Dg &g : p.dg)
+        if (g.dim >= 0 && (lo[g.dim] != 0 || interior[g.dim] != 0 ||
+                           g.cnt * g.blk < go.shape[g.dim]))
+          return false;
+      return true;
+    };
+    bindOperand(op, 1, Plc(), ind, dying, binds, temps);
+    if (pi && localOk(*pi) && !weak(*pi, go))
+      return finishLocal(*pi);
+    if (!pi && smallT(go) && (smallT(gi) || isVirtual(vals.lookup(in)))) {
+      bindOperand(op, 0, Plc(), ind, dying, binds, temps);
+      return finishLocal(Plc());
+    }
+    if (!pi && unplaced.contains(in)) {
+      // The input is split the way the result will be.
+      Plc po = fresh(go);
+      Plc pin;
+      for (const Plc::Dg &g : po.dg)
+        pin.dg.push_back({g.dim, g.blk, g.cnt});
+      if (localOk(pin)) {
+        bindOperand(op, 0, pin, ind, dying, binds, temps);
+        return finishLocal(pin);
+      }
+    }
+    if (interiorAny) {
+      if (!smallT(gi) || !smallT(go))
+        return fail("stablehlo.pad with interior padding of a tensor split "
+                    "across an SPMD group is not supported");
+      bindOperand(op, 0, Plc(), ind, dying, binds, temps);
+      return finishLocal(Plc());
+    }
+    ensurePlaced(in);
+    Plc po = smallT(go) ? Plc() : fresh(go);
+    setPlc(res, po);
+    TT tl;
+    typeOf(res, tl);
+    PV r = newBuf(tl);
+    PV pv = vals.lookup(op->getOperand(1));
+    fillCode(code, ind, r.p, tl.n, atv(pv, zerosIdx(pv)));
+    PV ip = vals.lookup(in);
+    Plc pin = isVirtual(ip) ? Plc() : plcOf(in);
+    PV src = pin.dg.empty() ? ip : contiguous(ip, ind, temps);
+    rotate(src, pin, gi.shape, r, po, go.shape, lo, nullptr, ind);
+    unbind(binds, temps, dying);
+    vals[res] = r;
+    return true;
+  }
+  // concatenate
+  auto da = mlir::dyn_cast_or_null<mlir::IntegerAttr>(getAttr(op, "dimension"));
+  if (!da)
+    return fail("stablehlo.concatenate: missing dimension");
+  int64_t dim = da.getInt();
+  std::optional<Plc> common;
+  bool same = true;
+  for (mlir::Value o : op->getOperands()) {
+    std::optional<Plc> p = splitOf(o);
+    if (!p)
+      continue;
+    if (!common)
+      common = p;
+    else if (!samePlc(*common, *p))
+      same = false;
+  }
+  if (common && same && common->find(dim) < 0 && !weak(*common, go)) {
+    for (unsigned k = 0; k < op->getNumOperands(); ++k)
+      bindOperand(op, k, *common, ind, dying, binds, temps);
+    return finishLocal(*common);
+  }
+  if (smallT(go)) {
+    for (unsigned k = 0; k < op->getNumOperands(); ++k)
+      bindOperand(op, k, Plc(), ind, dying, binds, temps);
+    return finishLocal(Plc());
+  }
+  Plc po = fresh(go);
+  setPlc(res, po);
+  TT tl;
+  typeOf(res, tl);
+  PV r = newBuf(tl);
+  int64_t off = 0;
+  for (mlir::Value o : op->getOperands()) {
+    TT gi;
+    typeOf(o, gi, true);
+    ensurePlaced(o);
+    PV ip = vals.lookup(o);
+    Plc pin = isVirtual(ip) ? Plc() : plcOf(o);
+    PV src = pin.dg.empty() ? ip : contiguous(ip, ind, temps);
+    std::vector<int64_t> shift(rank, 0);
+    shift[dim] = off;
+    rotate(src, pin, gi.shape, r, po, go.shape, shift, nullptr, ind);
+    off += gi.shape[dim];
+  }
+  unbind(binds, temps, dying);
+  vals[res] = r;
+  return true;
+}
+
+/// scatter in an SPMD group: every rank applies the updates that land in
+/// its block of the operand (each operand element is owned by one rank, so
+/// the update computation runs once per element, in update order). The
+/// indices are held whole; split updates go round the group.
+bool PeGen::spmdScatter(mlir::Operation *op, const std::string &ind,
+                        llvm::DenseSet<mlir::Value> &dying) {
+  unsigned nres = op->getNumResults();
+  mlir::Value X = op->getOperand(0), res = op->getResult(0);
+  TT gx;
+  if (!typeOf(X, gx, true))
+    return false;
+  if (unplaced.contains(X))
+    adopt(X, smallT(gx) ? Plc() : fresh(gx));
+  Plc px = isVirtual(vals.lookup(X)) ? Plc() : plcOf(X);
+  if (px.dg.empty() && !smallT(gx))
+    px = fresh(gx);
+  std::vector<Bind> binds;
+  std::vector<PV> temps;
+  if (px.dg.empty() || nres != 1) {
+    // Held whole: every operand whole too.
+    for (unsigned k = 0; k < op->getNumOperands(); ++k) {
+      TT g;
+      typeOf(op->getOperand(k), g, true);
+      if (!smallT(g) && !isVirtual(vals.lookup(op->getOperand(k))))
+        return fail("stablehlo.scatter: operand " +
+                    typeStr(op->getOperand(k).getType()) +
+                    " is too big to hold whole on every rank of an SPMD "
+                    "group (a multi-operand scatter into a split tensor is "
+                    "not supported)");
+      bindOperand(op, k, Plc(), ind, dying, binds, temps);
+    }
+    for (mlir::Value r : op->getResults())
+      setPlc(r, Plc());
+    bool ok = lowerOpLocal(op, ind, dying);
+    unbind(binds, temps, dying);
+    return ok;
+  }
+  mlir::DictionaryAttr dn = dimNumbers(op, "scatter_dimension_numbers");
+  std::vector<int64_t> uwd, iwd, ibd, sibd, sdod;
+  int64_t ivd;
+  if (!dn || !dnList(dn, "update_window_dims", uwd) ||
+      !dnList(dn, "inserted_window_dims", iwd) ||
+      !dnList(dn, "input_batching_dims", ibd) ||
+      !dnList(dn, "scatter_indices_batching_dims", sibd) ||
+      !dnList(dn, "scatter_dims_to_operand_dims", sdod) ||
+      !dnInt(dn, "index_vector_dim", ivd))
+    return lowerOpLocal(op, ind, dying);
+  mlir::Value I = op->getOperand(1), U = op->getOperand(2);
+  TT gi, gu;
+  if (!typeOf(I, gi, true) || !typeOf(U, gu, true))
+    return false;
+  int64_t orank = gx.shape.size(), urank = gu.shape.size(),
+          irank = gi.shape.size();
+  bool implicitIvd = ivd == irank;
+  std::vector<int64_t> sdims, idxDimOfScatter, wdims;
+  for (int64_t d = 0; d < urank; ++d)
+    if (!contains(uwd, d))
+      sdims.push_back(d);
+  for (int64_t d = 0; d < irank; ++d)
+    if (d != ivd)
+      idxDimOfScatter.push_back(d);
+  for (int64_t d = 0; d < orank; ++d)
+    if (!contains(iwd, d) && !contains(ibd, d))
+      wdims.push_back(d);
+  if (sdims.size() != idxDimOfScatter.size() || wdims.size() != uwd.size())
+    return lowerOpLocal(op, ind, dying);
+  std::vector<int64_t> winSize(orank, 1), uOfX(orank, -1);
+  for (size_t k = 0; k < uwd.size(); ++k) {
+    winSize[wdims[k]] = gu.shape[uwd[k]];
+    uOfX[wdims[k]] = uwd[k];
+  }
+  bindOperand(op, 0, px, ind, dying, binds, temps);
+  bindOperand(op, 1, Plc(), ind, dying, binds, temps);
+  setPlc(res, px);
+  TT tl;
+  typeOf(res, tl);
+  PV r = resultFrom(vals.lookup(X), X, op, tl, ind, dying);
+  if (unplaced.contains(U))
+    adopt(U, smallT(gu) ? Plc() : fresh(gu));
+  PV up = vals.lookup(U);
+  Plc pu = isVirtual(up) ? Plc() : plcOf(U);
+  PV idx = vals.lookup(I);
+  const char *ix = ixT();
+  bool rounds = !pu.dg.empty();
+  std::string in2 = ind;
+  PV src, stg;
+  std::vector<std::string> ul(urank, "0"), un(urank);
+  for (int64_t d = 0; d < urank; ++d)
+    un[d] = std::to_string(gu.shape[d]);
+  if (rounds) {
+    src = contiguous(up, ind, temps);
+    stg = staging(src.t);
+    std::string xs = fresh("xr");
+    code += ind + "for (@range(i16, " + std::to_string(pu.ranks()) +
+            " + sh_z)) |" + xs + "| {\n";
+    in2 += "  ";
+    std::string cond;
+    for (size_t k = 0; k < pu.dg.size(); ++k)
+      if (pu.dg[k].dim == -1)
+        cond += std::string(cond.empty() ? "" : " and ") + "(" + xs + " / " +
+                std::to_string(pu.place(k)) + ") % " +
+                std::to_string(pu.dg[k].cnt) + " == 0";
+    if (!cond.empty()) {
+      code += in2 + "if (" + cond + ") {\n";
+      in2 += "  ";
+    }
+    code += in2 + "grp_bcast(@ptrcast([*]u32, " + ptrOf(src) + "), " + xs +
+            ", @ptrcast([*]u32, " + ptrOf(stg) + "), " +
+            std::to_string(src.t.n * elemWords(src.t.et)) + ");\n";
+    for (size_t k = 0; k < pu.dg.size(); ++k) {
+      const Plc::Dg &g = pu.dg[k];
+      if (g.dim < 0)
+        continue;
+      int64_t d = g.dim;
+      ul[d] = fresh("xs");
+      code += in2 + "const " + ul[d] + ": " + ix + " = @as(" + ix + ", (" +
+              xs + " / " + std::to_string(pu.place(k)) + ") % " +
+              std::to_string(g.cnt) + ") * " + std::to_string(g.blk) + ";\n";
+      un[d] = fresh("xs");
+      code += in2 + "var " + un[d] + ": " + ix + " = " +
+              std::to_string(gu.shape[d]) + " - " + ul[d] + ";\n";
+      code += in2 + "if (" + un[d] + " > " + std::to_string(g.blk) + ") { " +
+              un[d] + " = " + std::to_string(g.blk) + "; }\n";
+    }
+  }
+  auto ost = stridesOf(tl.shape);
+  auto sst = rounds ? stridesOf(stg.t.shape) : std::vector<int64_t>();
+  // The update's scatter positions (in this round's block).
+  std::vector<int64_t> sshape;
+  std::vector<std::string> ssx;
+  for (int64_t d : sdims) {
+    bool dyn = un[d] != std::to_string(gu.shape[d]);
+    sshape.push_back(dyn ? 0 : gu.shape[d]);
+    ssx.push_back(dyn ? un[d] : "");
+  }
+  bool ok = true;
+  auto plus = [](const std::string &a, const std::string &b) {
+    return a == "0" ? b : b == "0" ? a : "(" + a + " + " + b + ")";
+  };
+  nest(sshape, in2,
+       [&](const std::vector<std::string> &sv, const std::string &in3) {
+         // Global scatter coordinates.
+         std::vector<std::string> gs(sdims.size());
+         for (size_t k = 0; k < sdims.size(); ++k)
+           gs[k] = plus(sv[k], ul[sdims[k]]);
+         std::vector<std::string> iterms(irank, "0");
+         for (size_t k = 0; k < sdims.size(); ++k)
+           iterms[idxDimOfScatter[k]] = gs[k];
+         std::vector<std::string> st(orank, "0");
+         std::string valid;
+         for (size_t k = 0; k < sdod.size(); ++k) {
+           if (!implicitIvd)
+             iterms[ivd] = std::to_string(k);
+           std::string s = fresh("xs");
+           code += in3 + "var " + s + ": " + cslTy(idx.t.et) + " = " +
+                   atv(idx, iterms) + ";\n";
+           st[sdod[k]] = "@as(" + std::string(ix) + ", " + s + ")";
+           valid += std::string(valid.empty() ? "" : " and ") + s +
+                    " >= 0 and " + s + " <= " +
+                    intLit(idx.t.et, gx.shape[sdod[k]] - winSize[sdod[k]]);
+         }
+         for (size_t k = 0; k < ibd.size(); ++k)
+           for (size_t q = 0; q < sdims.size(); ++q)
+             if (idxDimOfScatter[q] == sibd[k])
+               st[ibd[k]] = gs[q];
+         std::string in4 = in3;
+         if (!valid.empty()) {
+           code += in3 + "if (" + valid + ") {\n";
+           in4 += "  ";
+         }
+         std::vector<std::string> lo(orank), cnt(orank), xl(orank, "0");
+         std::string conds;
+         for (int64_t d = 0; d < orank; ++d) {
+           int k = px.find(d);
+           std::string xn = std::to_string(gx.shape[d]);
+           if (k >= 0) {
+             xl[d] = offSym(px, k);
+             std::string e = extSym(px, k, gx.shape[d]);
+             xn = e.empty() ? std::to_string(px.dg[k].blk) : e;
+           }
+           std::string a = st[d], n = "1";
+           if (uOfX[d] >= 0) {
+             a = plus(st[d], ul[uOfX[d]]);
+             n = un[uOfX[d]];
+           }
+           lo[d] = fresh("xs");
+           std::string hi = fresh("xs");
+           code += in4 + "var " + lo[d] + ": " + ix + " = " + a + ";\n";
+           code += in4 + "if (" + xl[d] + " > " + lo[d] + ") { " + lo[d] +
+                   " = " + xl[d] + "; }\n";
+           code += in4 + "var " + hi + ": " + ix + " = " + a + " + " + n +
+                   ";\n";
+           code += in4 + "if (" + xl[d] + " + " + xn + " < " + hi + ") { " +
+                   hi + " = " + xl[d] + " + " + xn + "; }\n";
+           cnt[d] = fresh("xs");
+           code += in4 + "const " + cnt[d] + ": " + ix + " = " + hi + " - " +
+                   lo[d] + ";\n";
+           conds += (conds.empty() ? "" : " and ") + cnt[d] + " > 0";
+         }
+         std::string in5 = in4 + "  ";
+         code += in4 + "if (" + conds + ") {\n";
+         std::vector<int64_t> wsh;
+         std::vector<std::string> wsx;
+         for (int64_t d : wdims) {
+           wsh.push_back(0);
+           wsx.push_back(cnt[d]);
+         }
+         nest(wsh, in5,
+              [&](const std::vector<std::string> &wv,
+                  const std::string &in6) {
+                std::vector<std::string> xi(orank), ui(urank, "0");
+                for (int64_t d = 0; d < orank; ++d)
+                  xi[d] = "(" + lo[d] + " - " + xl[d] + ")";
+                for (size_t k = 0; k < sdims.size(); ++k)
+                  ui[sdims[k]] = sv[k];
+                for (size_t k = 0; k < wdims.size(); ++k) {
+                  int64_t d = wdims[k];
+                  xi[d] = "(" + lo[d] + " - " + xl[d] + " + " + wv[k] + ")";
+                  std::string b = "(" + lo[d] + " - " + st[d] +
+                                  (ul[uOfX[d]] == "0" ? "" : " - " +
+                                                                 ul[uOfX[d]]) +
+                                  " + " + wv[k] + ")";
+                  ui[uOfX[d]] = b;
+                }
+                std::string oi = fresh("xs");
+                code += in6 + "const " + oi + ": " + ix + " = " +
+                        linear(xi, ost) + ";\n";
+                std::string old = fresh("xs"), nv = fresh("xs");
+                code += in6 + "const " + old + ": " + cslTy(tl.et) + " = " +
+                        r.p + "[" + oi + "];\n";
+                std::string uval;
+                if (rounds) {
+                  std::vector<std::string> li(urank);
+                  for (int64_t d = 0; d < urank; ++d)
+                    li[d] = ui[d];
+                  uval = stg.p + "[" + linear(li, sst) + "]";
+                } else {
+                  uval = atv(up, ui);
+                }
+                code += in6 + "const " + nv + ": " + cslTy(gu.et) + " = " +
+                        uval + ";\n";
+                std::vector<std::string> res2;
+                if (!regionScalar(op->getRegion(0), {old, nv}, res2, in6) ||
+                    res2.size() != 1) {
+                  ok = false;
+                  return;
+                }
+                code += in6 + sto(r.p, oi) + " = " + res2[0] + ";\n";
+              },
+              &wsx);
+         code += in4 + "}\n";
+         if (!valid.empty())
+           code += in3 + "}\n";
+       },
+       &ssx);
+  if (rounds) {
+    while (in2.size() > ind.size()) {
+      in2.resize(in2.size() - 2);
+      code += in2 + "}\n";
+    }
+  }
+  unbind(binds, temps, dying);
+  vals[res] = r;
+  return ok;
+}
+
+/// The split axes of an SPMD region: dimensions ops tie together form
+/// classes (union-find over (value, dimension)); each class is weighed by
+/// the bytes of the values that have it; classes some op needs whole (the
+/// matrix dimensions of cholesky / triangular_solve, a sort dimension, the
+/// windows of convolution and reduce_window) are left out, and those an op
+/// indexes at run time (gather / dynamic slices) count half. The heaviest
+/// classes, as many as the group has ranks for, are the axes every value
+/// is split along (fresh()).
+void PeGen::axisAnalysis(llvm::ArrayRef<mlir::Operation *> ops) {
+  std::vector<int64_t> ext;
+  std::vector<bool> whole;
+  std::vector<double> weight;
+  auto rank = [](mlir::Value v) -> int64_t {
+    auto rt = mlir::dyn_cast<mlir::RankedTensorType>(v.getType());
+    return rt && rt.hasStaticShape() ? rt.getRank() : -1;
+  };
+  auto extOf = [](mlir::Value v, int64_t d) -> int64_t {
+    return mlir::cast<mlir::RankedTensorType>(v.getType()).getShape()[d];
+  };
+  auto key = [&](mlir::Value v, int64_t d) -> int {
+    if (d < 0 || d >= rank(v) || extOf(v, d) <= 1)
+      return -1;
+    auto k = std::make_pair(v.getAsOpaquePointer(), d);
+    auto it = axisKey.find(k);
+    if (it != axisKey.end())
+      return it->second;
+    int id = axisPar.size();
+    axisPar.push_back(id);
+    ext.push_back(extOf(v, d));
+    whole.push_back(false);
+    weight.push_back(0);
+    axisKey[k] = id;
+    return id;
+  };
+  auto unite = [&](mlir::Value a, int64_t da, mlir::Value b, int64_t db) {
+    int x = key(a, da), y = key(b, db);
+    if (x < 0 || y < 0)
+      return;
+    x = findAxis(x);
+    y = findAxis(y);
+    if (x == y || ext[x] != ext[y])
+      return;
+    axisPar[y] = x;
+  };
+  auto same = [&](mlir::Value a, mlir::Value b) {
+    if (rank(a) != rank(b))
+      return;
+    for (int64_t d = 0; d < rank(a); ++d)
+      unite(a, d, b, d);
+  };
+  std::vector<std::pair<int, double>> scale; // (key, factor; < 0: whole)
+  auto markWhole = [&](mlir::Value v, int64_t d) {
+    if (int k = key(v, d); k >= 0)
+      scale.push_back({k, -1.0});
+  };
+  auto markDyn = [&](mlir::Value v, int64_t d) {
+    if (int k = key(v, d); k >= 0)
+      scale.push_back({k, 0.5});
+  };
+  auto markLast = [&](mlir::Value v, int64_t d) {
+    if (int k = key(v, d); k >= 0)
+      scale.push_back({k, 0.3});
+  };
+  std::vector<mlir::Value> values;
+  auto visit = [&](mlir::Operation *op) {
+    llvm::StringRef nm = op->getName().getStringRef();
+    for (mlir::Value r : op->getResults())
+      values.push_back(r);
+    for (mlir::Region &reg : op->getRegions())
+      for (mlir::Block &b : reg)
+        for (mlir::BlockArgument a : b.getArguments())
+          values.push_back(a);
+    if (op->getNumResults() == 0)
+      return;
+    mlir::Value r0 = op->getResult(0);
+    if (rank(r0) < 0)
+      return;
+    std::vector<int64_t> a1;
+    if (isElementwise(nm)) {
+      for (mlir::Value o : op->getOperands())
+        same(o, r0);
+    } else if (nm == "stablehlo.broadcast_in_dim") {
+      if (readI64s(getAttr(op, "broadcast_dimensions"), a1))
+        for (size_t d = 0; d < a1.size(); ++d)
+          unite(op->getOperand(0), d, r0, a1[d]);
+    } else if (nm == "stablehlo.transpose") {
+      if (readI64s(getAttr(op, "permutation"), a1))
+        for (size_t j = 0; j < a1.size(); ++j)
+          unite(op->getOperand(0), a1[j], r0, j);
+    } else if (nm == "stablehlo.reshape") {
+      mlir::Value in = op->getOperand(0);
+      std::vector<int64_t> a, b;
+      for (int64_t d = 0; d < rank(in); ++d)
+        if (extOf(in, d) > 1)
+          a.push_back(d);
+      for (int64_t d = 0; d < rank(r0); ++d)
+        if (extOf(r0, d) > 1)
+          b.push_back(d);
+      size_t i = 0, j = 0;
+      while (i < a.size() && j < b.size()) {
+        int64_t pa = extOf(in, a[i]), pb = extOf(r0, b[j]);
+        size_t i0 = i++, j0 = j++;
+        while (pa != pb) {
+          if (pa < pb && i < a.size())
+            pa *= extOf(in, a[i++]);
+          else if (pb < pa && j < b.size())
+            pb *= extOf(r0, b[j++]);
+          else
+            break;
+        }
+        if (i - i0 == 1 && j - j0 == 1) {
+          unite(in, a[i0], r0, b[j0]);
+        } else if (i - i0 == 1) {
+          // A split: the operand dimension is the result's, outer first.
+          auto &c = axisComp[{in.getAsOpaquePointer(), a[i0]}];
+          c.clear();
+          for (size_t q = j0; q < j; ++q) {
+            key(r0, b[q]);
+            c.push_back({r0.getAsOpaquePointer(), b[q]});
+          }
+        } else if (j - j0 == 1) {
+          auto &c = axisComp[{r0.getAsOpaquePointer(), b[j0]}];
+          c.clear();
+          for (size_t q = i0; q < i; ++q) {
+            key(in, a[q]);
+            c.push_back({in.getAsOpaquePointer(), a[q]});
+          }
+        }
+      }
+    } else if (nm == "stablehlo.slice" || nm == "stablehlo.pad" ||
+               nm == "stablehlo.reverse" || nm == "stablehlo.dynamic_slice" ||
+               nm == "stablehlo.concatenate" ||
+               nm == "stablehlo.dynamic_update_slice") {
+      mlir::Value in = op->getOperand(0);
+      for (int64_t d = 0; d < rank(r0) && rank(in) == rank(r0); ++d) {
+        if (extOf(in, d) == extOf(r0, d))
+          unite(in, d, r0, d);
+        else if (nm == "stablehlo.dynamic_slice")
+          markDyn(in, d);
+      }
+      if (nm == "stablehlo.dynamic_update_slice") {
+        mlir::Value u = op->getOperand(1);
+        for (int64_t d = 0; d < rank(u) && rank(u) == rank(in); ++d)
+          if (extOf(u, d) == extOf(in, d))
+            unite(u, d, in, d);
+          else
+            markDyn(in, d);
+      }
+      if (nm == "stablehlo.concatenate")
+        for (mlir::Value o : op->getOperands())
+          for (int64_t d = 0; d < rank(r0) && rank(o) == rank(r0); ++d)
+            if (extOf(o, d) == extOf(r0, d))
+              unite(o, d, r0, d);
+    } else if (nm == "stablehlo.dot_general") {
+      std::vector<int64_t> lb, rb, lc, rc;
+      if (dotDims(op, lb, rb, lc, rc)) {
+        mlir::Value L = op->getOperand(0), R = op->getOperand(1);
+        for (size_t k = 0; k < lb.size(); ++k) {
+          unite(L, lb[k], r0, k);
+          unite(R, rb[k], r0, k);
+        }
+        for (size_t k = 0; k < lc.size(); ++k)
+          unite(L, lc[k], R, rc[k]);
+        int64_t j = lb.size();
+        for (int64_t d = 0; d < rank(L); ++d)
+          if (!contains(lb, d) && !contains(lc, d))
+            unite(L, d, r0, j++);
+        for (int64_t d = 0; d < rank(R); ++d)
+          if (!contains(rb, d) && !contains(rc, d))
+            unite(R, d, r0, j++);
+      }
+    } else if (nm == "stablehlo.reduce") {
+      if (readI64s(getAttr(op, "dimensions"), a1)) {
+        unsigned n = op->getNumResults();
+        for (unsigned k = 0; k < n && k < op->getNumOperands(); ++k) {
+          mlir::Value in = op->getOperand(k);
+          int64_t j = 0;
+          for (int64_t d = 0; d < rank(in); ++d)
+            if (!contains(a1, d))
+              unite(in, d, op->getResult(k), j++);
+        }
+      }
+    } else if (nm == "stablehlo.while") {
+      mlir::Block &cb = op->getRegion(0).front(),
+                  &bb = op->getRegion(1).front();
+      for (unsigned k = 0; k < op->getNumOperands(); ++k) {
+        same(op->getOperand(k), op->getResult(k));
+        same(op->getOperand(k), cb.getArgument(k));
+        same(op->getOperand(k), bb.getArgument(k));
+        if (bb.mightHaveTerminator() &&
+            k < bb.getTerminator()->getNumOperands())
+          same(op->getOperand(k), bb.getTerminator()->getOperand(k));
+      }
+    } else if (nm == "stablehlo.if" || nm == "stablehlo.case") {
+      for (mlir::Region &reg : op->getRegions())
+        if (reg.hasOneBlock() && reg.front().mightHaveTerminator()) {
+          mlir::Operation *t = reg.front().getTerminator();
+          for (unsigned k = 0;
+               k < t->getNumOperands() && k < op->getNumResults(); ++k)
+            same(t->getOperand(k), op->getResult(k));
+        }
+    } else if (nm == "stablehlo.sort" || nm == "chlo.top_k") {
+      auto da = mlir::dyn_cast_or_null<mlir::IntegerAttr>(
+          getAttr(op, "dimension"));
+      for (unsigned k = 0; k < op->getNumOperands(); ++k) {
+        mlir::Value o = op->getOperand(k);
+        int64_t dim = da ? da.getInt() : rank(o) - 1;
+        if (dim < 0)
+          dim += rank(o);
+        if (k < op->getNumResults())
+          same(o, op->getResult(k));
+        markWhole(o, dim);
+      }
+    } else if (nm == "stablehlo.cholesky" ||
+               nm == "stablehlo.triangular_solve") {
+      // The matrix dimensions are gathered whole for the op itself: split
+      // them only after everything else.
+      for (mlir::Value o : op->getOperands()) {
+        int64_t rk = rank(o);
+        for (int64_t d = 0; d + 2 < rk; ++d)
+          unite(o, d, r0, d);
+        markLast(o, rk - 1);
+        markLast(o, rk - 2);
+      }
+      int64_t rk = rank(r0);
+      markLast(r0, rk - 1);
+      markLast(r0, rk - 2);
+      same(op->getOperand(op->getNumOperands() - 1), r0);
+    } else if (nm == "stablehlo.gather") {
+      mlir::DictionaryAttr dn = dimNumbers(op, "dimension_numbers");
+      std::vector<int64_t> off, col, sim, obd, sizes;
+      int64_t ivd = 0;
+      mlir::Value X = op->getOperand(0), I = op->getOperand(1);
+      if (dn && dnList(dn, "offset_dims", off) &&
+          dnList(dn, "collapsed_slice_dims", col) &&
+          dnList(dn, "start_index_map", sim) &&
+          dnList(dn, "operand_batching_dims", obd) &&
+          dnInt(dn, "index_vector_dim", ivd) &&
+          readI64s(getAttr(op, "slice_sizes"), sizes)) {
+        std::vector<int64_t> bd, idd, wd;
+        for (int64_t d = 0; d < rank(r0); ++d)
+          if (!contains(off, d))
+            bd.push_back(d);
+        for (int64_t d = 0; d < rank(I); ++d)
+          if (d != ivd)
+            idd.push_back(d);
+        for (size_t k = 0; k < bd.size() && k < idd.size(); ++k)
+          unite(I, idd[k], r0, bd[k]);
+        for (int64_t d = 0; d < rank(X); ++d)
+          if (!contains(col, d) && !contains(obd, d))
+            wd.push_back(d);
+        for (size_t k = 0; k < wd.size() && k < off.size(); ++k)
+          if (wd[k] < (int64_t)sizes.size() &&
+              sizes[wd[k]] == extOf(X, wd[k]) && !contains(sim, wd[k]))
+            unite(X, wd[k], r0, off[k]);
+        for (int64_t d : sim)
+          markDyn(X, d);
+      }
+    } else if (nm == "stablehlo.scatter") {
+      same(op->getOperand(0), r0);
+    } else if (nm == "stablehlo.convolution" ||
+               nm == "stablehlo.reduce_window" || nm == "stablehlo.fft") {
+      for (mlir::Value o : op->getOperands())
+        for (int64_t d = 0; d < rank(o); ++d)
+          markWhole(o, d);
+      for (int64_t d = 0; d < rank(r0); ++d)
+        markWhole(r0, d);
+    }
+  };
+  for (mlir::Operation *op : ops)
+    op->walk([&](mlir::Operation *in) { visit(in); });
+  // Weights: the bytes of each value, once per class it has.
+  llvm::DenseSet<const void *> seenV;
+  for (mlir::Value v : values) {
+    if (!seenV.insert(v.getAsOpaquePointer()).second || rank(v) < 0)
+      continue;
+    auto rt = mlir::cast<mlir::RankedTensorType>(v.getType());
+    double bytes = rt.getNumElements() * 4.0;
+    llvm::DenseSet<int> classes;
+    for (int64_t d = 0; d < rank(v); ++d)
+      if (int k = key(v, d); k >= 0)
+        classes.insert(findAxis(k));
+    for (int c : classes)
+      weight[c] += bytes;
+  }
+  std::map<int, double> factor;
+  for (auto &[k, f] : scale) {
+    int c = findAxis(k);
+    if (f < 0)
+      whole[c] = true;
+    else if (!factor.count(c) || f < factor[c])
+      factor[c] = f;
+  }
+  for (auto &[c, f] : factor)
+    weight[c] *= f;
+  std::vector<int> order;
+  for (int c = 0; c < (int)axisPar.size(); ++c)
+    if (findAxis(c) == c && !whole[c] && ext[c] >= 2)
+      order.push_back(c);
+  std::stable_sort(order.begin(), order.end(),
+                   [&](int a, int b) { return weight[a] > weight[b]; });
+  int64_t rem = grp;
+  for (int c : order) {
+    if (rem < 2)
+      break;
+    int64_t cnt, blk;
+    splitDim(ext[c], rem, blk, cnt);
+    axes.push_back({c, blk, cnt});
+    rem /= cnt;
+  }
+  if (std::getenv("CEREBRASSTABLEHLO_SPMD_DEBUG_AXES")) {
+    std::map<int, std::vector<std::string>> mem;
+    for (auto &[k, id] : axisKey) {
+      mlir::Value v = mlir::Value::getFromOpaquePointer(k.first);
+      if (mem[findAxis(id)].size() < 6)
+        mem[findAxis(id)].push_back(typeStr(v.getType()) + "#" +
+                                    std::to_string(k.second));
+    }
+    for (int c : order) {
+      llvm::errs() << "class " << c << " ext " << ext[c] << " w "
+                   << weight[c] << ":";
+      for (auto &m : mem[c])
+        llvm::errs() << " " << m;
+      llvm::errs() << "\n";
+    }
+    for (auto &[c, m] : mem)
+      if (whole[c]) {
+        llvm::errs() << "whole " << c << " ext " << ext[c] << ":";
+        for (auto &x : m)
+          llvm::errs() << " " << x;
+        llvm::errs() << "\n";
+      }
+  }
+  if (std::getenv("CEREBRASSTABLEHLO_SPMD_DEBUG")) {
+    llvm::errs() << "spmd " << grp << " ranks: axes";
+    for (const Axis &x : axes)
+      llvm::errs() << " [ext " << ext[x.cls] << " blk " << x.blk << " cnt "
+                   << x.cnt << " weight " << weight[x.cls] << "]";
+    llvm::errs() << "\n";
+  }
 }
 
 bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
@@ -4704,8 +8517,29 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
     auto rt = mlir::dyn_cast<mlir::RankedTensorType>(ty);
     return rt && rt.hasStaticShape() && rt.getNumElements() > 32767;
   };
-  gWideIdx = big(result.getType());
-  for (mlir::Operation *op : ops) {
+  gWideIdx = grp == 1 && big(result.getType());
+  if (grp > 1) {
+    // SPMD: every array is a rank's block (bounded by PE memory) or a
+    // value small enough to replicate; only a dimension's own extent can
+    // need i32 coordinates.
+    auto bigDim = [](mlir::Type ty) {
+      auto rt = mlir::dyn_cast<mlir::RankedTensorType>(ty);
+      if (rt && rt.hasStaticShape())
+        for (int64_t d : rt.getShape())
+          if (d > 32767)
+            return true;
+      return false;
+    };
+    gWideIdx = bigDim(result.getType());
+    for (mlir::Operation *op : ops)
+      op->walk([&](mlir::Operation *in) {
+        for (mlir::Value r : in->getResults())
+          gWideIdx |= bigDim(r.getType());
+        for (mlir::Value o : in->getOperands())
+          gWideIdx |= bigDim(o.getType());
+      });
+  }
+  for (mlir::Operation *op : grp > 1 ? std::vector<mlir::Operation *>() : ops) {
     forEachUse(op, [&](mlir::Value v) { gWideIdx |= big(v.getType()); });
     op->walk([&](mlir::Operation *in) {
       for (mlir::Value r : in->getResults())
@@ -4718,6 +8552,8 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
   }
 
   std::string ind = "  ";
+  if (grp > 1 && !std::getenv("CEREBRASSTABLEHLO_SPMD_NO_AXES"))
+    axisAnalysis(ops);
   // Host inputs the cone reads.
   llvm::DenseSet<mlir::Value> read{result};
   for (mlir::Operation *op : ops)
@@ -4726,15 +8562,23 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
     if (!read.contains(ba))
       continue;
     TT t;
-    if (!typeOf(ba, t)) {
+    if (!typeOf(ba, t, true)) {
       err = err_;
       return false;
     }
     PV v;
     v.t = t;
     inputOperand(ba.getArgNumber(), t.et, ind, v.p);
-    dataBytes += t.n * elemBytes(t.et);
     vals[ba] = v;
+    if (grp > 1) {
+      hostIdxOf[ba] = ba.getArgNumber();
+      // Too big to hold whole on every rank: split by its first reader.
+      if (!smallT(t)) {
+        unplaced.insert(ba);
+        continue;
+      }
+    }
+    dataBytes += t.n * elemBytes(t.et);
   }
 
   llvm::DenseSet<mlir::Value> keep{result};
@@ -4742,6 +8586,45 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
   if (!lowerSeq(ops, ind, keep, nullptr)) {
     err = err_;
     return false;
+  }
+
+  if (grp > 1) {
+    // The result: a virtual or splat value is materialized in its
+    // placement; every host input gets its placement for the composer.
+    ensurePlaced(result);
+    PV rv0 = vals[result];
+    if (isVirtual(rv0) || rv0.splat) {
+      TT g;
+      if (!typeOf(result, g, true)) {
+        err = err_;
+        return false;
+      }
+      Plc o = smallT(g) ? Plc() : fresh(g);
+      std::vector<PV> temps;
+      PV f = frameOfPV(rv0, g, Plc(), o, ind, temps);
+      setPlc(result, o);
+      TT lt;
+      typeOf(result, lt);
+      PV m = newBuf(lt);
+      copyAll(m, f, ind);
+      for (const PV &x : temps)
+        release(x);
+      release(rv0);
+      vals[result] = m;
+    }
+    for (mlir::Value v : llvm::SmallVector<mlir::Value>(unplaced.begin(),
+                                                        unplaced.end()))
+      ensurePlaced(v);
+    outPlc = plcOf(result);
+    typeOf(result, outGT, true);
+    for (auto &kv : hostIdxOf) {
+      Plc p = plcOf(kv.first);
+      p.norm();
+      inPlc[kv.second] = p;
+      TT g;
+      typeOf(kv.first, g, true);
+      inGT[kv.second] = g;
+    }
   }
 
   // Copy the result into the stage output.
@@ -4767,6 +8650,21 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
       bufs[rv.buf].word == wordOf(outT.et))
     outBuf = rv.buf;
   if (outBuf >= 0) {
+    // The group primitives take the array's address (SPMD).
+    {
+      std::string amp = "&" + bufName(outBuf) + ")", o2;
+      llvm::StringRef rest(code);
+      while (true) {
+        size_t a = rest.find(amp);
+        if (a == llvm::StringRef::npos) {
+          o2 += rest.str();
+          break;
+        }
+        o2 += rest.substr(0, a).str() + "xo)";
+        rest = rest.substr(a + amp.size());
+      }
+      code = o2;
+    }
     std::string from = bufName(outBuf) + "[", out;
     llvm::StringRef rest(code);
     while (true) {
@@ -4789,6 +8687,18 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
   }
 
   code = hdr + code;
+  decls = symDecls + decls;
+  if (needRot)
+    decls += kRotHelper;
+  if (stgWords) {
+    decls += "var xgsb@@PE@@ = @zeros([if (pe_id == @@PE@@) " +
+             std::to_string(stgWords) + " else 1]u32);\n";
+    code = "  const xgsf@@PE@@: [*]f32 = @ptrcast([*]f32, &xgsb@@PE@@);\n"
+           "  const xgsi@@PE@@: [*]i32 = @ptrcast([*]i32, &xgsb@@PE@@);\n"
+           "  const xgsl@@PE@@: [*]i64 = @ptrcast([*]i64, &xgsb@@PE@@);\n" +
+           code;
+    dataBytes += stgWords * 4;
+  }
 
   // Module-scope buffers: full size on this PE, one element elsewhere.
   for (size_t k = 0; k < bufs.size(); ++k) {
@@ -4927,51 +8837,117 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
   }
 
 
-  std::vector<PeGen> pes;
+  // Each result's region: on one PE when it fits (§3.4), otherwise split
+  // across an SPMD group of ranks (§3.5) — the smallest group, from the
+  // sizes below, whose ranks each fit.
+  // CEREBRASSTABLEHLO_SPMD_RANKS=<n> runs every result on n ranks instead
+  // (tests); CEREBRASSTABLEHLO_SPMD_MAX_RANKS caps the search (384).
+  int forced = 0, maxRanks = 384;
+  if (const char *f = std::getenv("CEREBRASSTABLEHLO_SPMD_RANKS"))
+    forced = std::atoi(f);
+  if (const char *f = std::getenv("CEREBRASSTABLEHLO_SPMD_MAX_RANKS"))
+    maxRanks = std::atoi(f);
+  const char *mode = std::getenv("CEREBRASSTABLEHLO_PE_MEMORY_CHECK");
+  bool linkMode = mode && std::string(mode) == "link";
+  auto kb = [](int64_t b) { return std::to_string((b + 1023) / 1024); };
+  std::vector<std::unique_ptr<PeGen>> pes;
   pes.reserve(ret.getNumOperands());
   for (unsigned i = 0; i < ret.getNumOperands(); ++i) {
-    pes.emplace_back(ps);
+    auto bounds = [&](const PeGen &pg, int64_t &lo, int64_t &hi,
+                      int64_t &helpers) {
+      helpers = helperBytes(pg.code);
+      lo = pg.dataBytes + kPeMinOverhead;
+      hi = pg.dataBytes + kPeBaseBytes + pg.codeLines() * kPeBytesPerLine +
+           helpers + (pg.grp > 1 ? kPeGroupBytes : 0) + pg.extraCodeBytes();
+      // CEREBRASSTABLEHLO_GENERIC_DUMP=<file>: append every PE's region
+      // and its size estimate (written before the budget checks, so a
+      // region that does not fit can still be inspected).
+      if (const char *dump = std::getenv("CEREBRASSTABLEHLO_GENERIC_DUMP")) {
+        std::error_code ec;
+        llvm::raw_fd_ostream os(dump, ec, llvm::sys::fs::OF_Append);
+        if (!ec)
+          os << "// ===== result " << i
+             << (pg.grp > 1 ? " on " + std::to_string(pg.grp) + " ranks"
+                            : std::string())
+             << ": " << pg.dataBytes << " data bytes, " << pg.codeLines()
+             << " code lines, " << helpers << " helper bytes, " << lo << ".."
+             << hi << " PE bytes (links up to " << kPeLinkEnd << ")\n"
+             << pg.decls << pg.code;
+      }
+    };
     std::string e;
-    if (!pes.back().run(body, ret.getOperand(i), e)) {
+    int64_t lo = 0, hi = 0, helpers = 0;
+    auto single = std::make_unique<PeGen>(ps);
+    bool singleOk = forced >= 2 ? false : single->run(body, ret.getOperand(i), e);
+    if (forced < 2 && !singleOk) {
       err = e;
       return mlir::failure();
     }
-    // CEREBRASSTABLEHLO_GENERIC_DUMP=<file>: append every PE's region and
-    // its size estimate (written before the budget checks, so a region that
-    // does not fit can still be inspected).
-    const PeGen &pg = pes.back();
-    int64_t helpers = helperBytes(pg.code);
-    int64_t lo = pg.dataBytes + kPeMinOverhead;
-    int64_t hi = pg.dataBytes + kPeBaseBytes +
-                 pg.codeLines() * kPeBytesPerLine + helpers;
-    if (const char *dump = std::getenv("CEREBRASSTABLEHLO_GENERIC_DUMP")) {
-      std::error_code ec;
-      llvm::raw_fd_ostream os(dump, ec, llvm::sys::fs::OF_Append);
-      if (!ec)
-        os << "// ===== result " << i << ": " << pg.dataBytes
-           << " data bytes, " << pg.codeLines() << " code lines, "
-           << helpers << " helper bytes, " << lo << ".." << hi
-           << " PE bytes (links up to " << kPeLinkEnd << ")\n"
-           << pg.decls << pg.code;
-    }
-    auto kb = [](int64_t b) { return std::to_string((b + 1023) / 1024); };
-    std::string sizes = kb(pg.dataBytes) + " KB of buffers and " +
-                        kb(hi - pg.dataBytes) + " KB of code and runtime at most";
-    const char *how = "; the PE has 48 KB, 47 KB of it before the task "
-                      "table); the generic lowering keeps each result's "
-                      "computation on a single PE";
-    if (lo > kPeLinkEnd) {
-      err = "result " + std::to_string(i) + " needs at least " + kb(lo) +
-            " KB on one PE (" + kb(pg.dataBytes) + " KB of buffers" + how;
-      return mlir::failure();
-    }
-    if (hi > kPeLinkEnd) {
-      const char *mode = std::getenv("CEREBRASSTABLEHLO_PE_MEMORY_CHECK");
-      if (!mode || std::string(mode) != "link") {
+    if (singleOk)
+      bounds(*single, lo, hi, helpers);
+    if (forced >= 2 || hi > kPeLinkEnd) {
+      std::vector<int> cands;
+      if (forced >= 2)
+        cands.push_back(forced);
+      else
+        for (int p : {2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192,
+                      256, 384, 512})
+          if (p <= maxRanks)
+            cands.push_back(p);
+      std::string spErr;
+      std::unique_ptr<PeGen> best;
+      for (int P : cands) {
+        auto q = std::make_unique<PeGen>(ps, P);
+        std::string qe;
+        if (!q->run(body, ret.getOperand(i), qe)) {
+          spErr = qe;
+          continue;
+        }
+        int64_t qlo, qhi, qh;
+        bounds(*q, qlo, qhi, qh);
+        if (qhi <= kPeLinkEnd || (forced >= 2 && (linkMode ? qlo : qhi) <=
+                                                     kPeLinkEnd)) {
+          if (qhi > kPeLinkEnd)
+            llvm::errs() << "note: --stablehlo-to-fabric: result " << i
+                         << " needs " << qlo << " to " << qhi
+                         << " bytes on each of " << P
+                         << " ranks; cslc's link decides\n";
+          best = std::move(q);
+          break;
+        }
+        spErr = "on " + std::to_string(P) + " ranks each needs " + kb(qlo) +
+                " to " + kb(qhi) + " KB";
+      }
+      if (best) {
+        pes.push_back(std::move(best));
+        continue;
+      }
+      if (forced >= 2) {
+        err = "result " + std::to_string(i) + " on an SPMD group of " +
+              std::to_string(forced) + " ranks: " + spErr;
+        return mlir::failure();
+      }
+      std::string why =
+          cands.empty() ? std::string()
+                        : " Split across an SPMD group of up to " +
+                              std::to_string(cands.back()) + " ranks: " +
+                              spErr;
+      std::string sizes = kb(single->dataBytes) + " KB of buffers and " +
+                          kb(hi - single->dataBytes) +
+                          " KB of code and runtime at most";
+      const char *how = "; the PE has 48 KB, 47 KB of it before the task "
+                        "table)";
+      if (lo > kPeLinkEnd) {
+        err = "result " + std::to_string(i) + " needs at least " + kb(lo) +
+              " KB on one PE (" + kb(single->dataBytes) + " KB of buffers" +
+              how + (why.empty() ? "" : "." + why);
+        return mlir::failure();
+      }
+      if (!linkMode) {
         err = "result " + std::to_string(i) + " may not fit on one PE (" +
               kb(lo) + " to " + kb(hi) + " KB: " + sizes + how +
               ". CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link lets cslc's link "
-              "decide";
+              "decide" + (why.empty() ? "" : "." + why);
         return mlir::failure();
       }
       llvm::errs() << "note: --stablehlo-to-fabric: result " << i
@@ -4979,6 +8955,7 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
                    << " bytes on one PE (it links up to " << kPeLinkEnd
                    << "); cslc's link decides\n";
     }
+    pes.push_back(std::move(single));
   }
 
   gWideIdx = false;
@@ -5005,7 +8982,7 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
           hostDtype(mlir::cast<mlir::RankedTensorType>(
                         ret.getOperand(i).getType())
                         .getElementType()),
-          pes[i].outT.shape));
+          pes[i]->grp > 1 ? pes[i]->outGT.shape : pes[i]->outT.shape));
     program->setAttr("jax_inputs", b.getArrayAttr(ins));
     program->setAttr("jax_outputs", b.getArrayAttr(outs));
   }
@@ -5043,17 +9020,50 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
 
   b.setInsertionPointToStart(&program.getBody().emplaceBlock());
   for (unsigned i = 0; i < pes.size(); ++i) {
-    PeGen &pg = pes[i];
+    PeGen &pg = *pes[i];
     auto rect = fab::RectOp::create(b, loc, mlir::TypeRange{},
                                       b.getDenseI64ArrayAttr({1, 1}),
                                       mlir::DenseI64ArrayAttr{});
     mlir::OpBuilder::InsertionGuard guard(b);
     b.setInsertionPointToStart(&rect.getBody().emplaceBlock());
     llvm::SmallVector<mlir::Value> operands;
+    // An SPMD group: how each host input and the result are split across
+    // its ranks (the composer's manifest; the host slices and assembles).
+    auto spmdDict = [&](const TT &g, const Plc &p) {
+      mlir::NamedAttrList nas;
+      nas.append("shape", b.getDenseI64ArrayAttr(g.shape));
+      llvm::SmallVector<int64_t> dims, blocks, counts;
+      for (const Plc::Dg &d : p.dg) {
+        dims.push_back(d.dim < 0 ? -1 : d.dim);
+        blocks.push_back(d.blk);
+        counts.push_back(d.cnt);
+      }
+      nas.append("dims", b.getDenseI64ArrayAttr(dims));
+      nas.append("blocks", b.getDenseI64ArrayAttr(blocks));
+      nas.append("counts", b.getDenseI64ArrayAttr(counts));
+      nas.append("words", b.getI64IntegerAttr(elemWords(g.et)));
+      return b.getDictionaryAttr(nas);
+    };
+    llvm::SmallVector<mlir::Attribute> spIn;
     for (unsigned idx : pg.operandIdx) {
       mlir::Type elt = hostEt(idx) == ET::F32 ? (mlir::Type)b.getF32Type()
                                               : (mlir::Type)b.getI32Type();
-      auto dt = fab::DTensorType::get(ctx, elt, {hostN(idx)}, {});
+      int64_t words = hostN(idx);
+      if (pg.grp > 1) {
+        const TT &g = pg.inGT[idx];
+        const Plc &p = pg.inPlc[idx];
+        int64_t n = 1;
+        for (size_t d = 0; d < g.shape.size(); ++d) {
+          int64_t e = g.shape[d];
+          for (const Plc::Dg &x : p.dg)
+            if (x.dim == (int64_t)d)
+              e = std::min(e, x.blk);
+          n *= e;
+        }
+        words = n * elemWords(g.et);
+        spIn.push_back(spmdDict(g, p));
+      }
+      auto dt = fab::DTensorType::get(ctx, elt, {words}, {});
       operands.push_back(
           fab::DistOp::create(b, loc, dt, "in" + std::to_string(idx)));
     }
@@ -5067,6 +9077,11 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
         operands);
     kernel->setAttr("csl_decls", b.getStringAttr(pg.decls));
     kernel->setAttr("csl_body", b.getStringAttr(pg.code));
+    if (pg.grp > 1) {
+      kernel->setAttr("spmd_ranks", b.getI64IntegerAttr(pg.grp));
+      kernel->setAttr("spmd_in", b.getArrayAttr(spIn));
+      kernel->setAttr("spmd_out", spmdDict(pg.outGT, pg.outPlc));
+    }
     fab::CollectOp::create(b, loc, "out" + std::to_string(i),
                              kernel.getResult(0));
     fab::YieldOp::create(b, loc);
