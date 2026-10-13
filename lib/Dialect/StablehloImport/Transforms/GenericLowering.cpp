@@ -6236,7 +6236,9 @@ static bool reshapePlc(const std::vector<int64_t> &in, const Plc &pi,
 /// A reduce body that is one commutative op of its two arguments with
 /// `init` (a splat constant) its identity: partial reductions of the
 /// blocks then combine exactly (each element once, init no more often
-/// than the identity allows). Returns the op, or null.
+/// than the identity allows). maximum, minimum, and, or are idempotent, so
+/// any init will do: every partial includes it, and op(init, init) = init.
+/// Returns the op, or null.
 static mlir::Operation *identityReduce(mlir::Operation *op) {
   if (op->getNumResults() != 1 || op->getNumRegions() != 1 ||
       !op->getRegion(0).hasOneBlock())
@@ -6258,6 +6260,10 @@ static mlir::Operation *identityReduce(mlir::Operation *op) {
         (body->getOperand(1) == blk.getArgument(0) &&
          body->getOperand(0) == blk.getArgument(1))))
     return nullptr;
+  llvm::StringRef bn = body->getName().getStringRef();
+  if (bn == "stablehlo.maximum" || bn == "stablehlo.minimum" ||
+      bn == "stablehlo.and" || bn == "stablehlo.or")
+    return body;
   mlir::Operation *init = op->getOperand(1).getDefiningOp();
   if (!init || init->getName().getStringRef() != "stablehlo.constant")
     return nullptr;
@@ -7468,9 +7474,10 @@ bool PeGen::spmdReduce(mlir::Operation *op, const std::string &ind,
   if (partial && !body) {
     if (!smallT(gi))
       return fail("stablehlo.reduce over a dimension split across an SPMD "
-                  "group needs one commutative op as its body (add, "
-                  "multiply, maximum, minimum, and, or, xor) and that op's "
-                  "identity as init; this one is not supported");
+                  "group needs one commutative op as its body: maximum, "
+                  "minimum, and, or with any init, or add, multiply, xor "
+                  "with that op's identity as init; this one is not "
+                  "supported");
     pin = Plc();
     partial = false;
   }

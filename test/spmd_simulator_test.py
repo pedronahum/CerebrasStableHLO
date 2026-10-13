@@ -140,6 +140,11 @@ def main() -> int:
     check("max, idle ranks", 6, lambda a: jnp.max(a), a10)
     check("sum, idle ranks", 6, lambda a: jnp.sum(a), a10)
     check("max, 4 ranks", 4, lambda a: jnp.max(a * 2.0), a10)
+    # maximum / minimum are idempotent: any init combines.
+    check("max and min with other inits", 4,
+          lambda a: (lax.reduce(a, np.float32(0.5), lax.max, (0,)),
+                     lax.reduce(a * 3.0, np.float32(-0.25), lax.min, (0, 1))),
+          a10)
     check("dot, rows split", 4, lambda a, w: a @ w, a10, f32(6, 5))
     check("dot, contraction split", 4, lambda x, y: x @ y,
           f32(3, 40), f32(40, 2), rtol=1e-4)
