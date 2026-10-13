@@ -15,7 +15,7 @@ small programs exercise every distributed path:
   concatenate that shifts a split dimension, a reshape no block maps onto);
 - reduce over a kept dimension (local) and over a split one (partials
   combined through the group), dot_general split along batch, free and
-  contracted dimensions;
+  contracted dimensions, and with one operand streamed past the other;
 - gather and dynamic_slice from a split operand (each rank pulls its windows
   out of the blocks going round the group), dynamic_update_slice into one
   (each rank writes its part), inside while loops whose state is split;
@@ -149,6 +149,23 @@ def main() -> int:
     check("dot, both split differently", 4,
           lambda x, y: (x * 2.0) @ (y + 1.0), f32(9, 7), f32(7, 8),
           rtol=1e-4)
+
+    check("dot, streamed free operand", 4,
+          lambda a, b: jnp.einsum("ik,jk->ij", a * 2.0, b * 3.0),
+          f32(12, 5), f32(16, 5), rtol=1e-4)
+    # a + a.T ties a's rows and columns to b's rows: all split alike, so b
+    # is split along the contraction while the lhs is not.
+    check("dot, streamed contraction", 4,
+          lambda a, b: (a + a.T) @ (b + 1.0), f32(16, 16), f32(16, 3),
+          rtol=1e-4)
+    # Scores of a sequence against itself (q k^T): both operands split by
+    # the same token blocks, batches matched round by round.
+    check("dot, batched, streamed", 4,
+          lambda x: jnp.einsum("bik,bjk->bij", x * 2.0, x + 1.0),
+          f32(2, 8, 5), rtol=1e-4)
+    check("dot, streamed, idle ranks", 6,
+          lambda a, b: jnp.einsum("ik,jk->ij", a * 2.0, b * 3.0),
+          f32(10, 5), f32(9, 5), rtol=1e-4)
 
     print("--- gather, dynamic slices, loops ---")
     table = f32(20, 4)
