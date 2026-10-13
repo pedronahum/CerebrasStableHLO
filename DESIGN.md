@@ -259,6 +259,70 @@ the long tail of elementwise math — goes to a second lowering
     the simulator a launch costs about a second, and it would only help a
     body that does not fit one PE, which needs the cone split across PEs
     anyway (below).
+- **Windowed ops.** `convolution` and `reduce_window` are loop nests over
+  the result and the window, reading the operand in place:
+  - `convolution` computes each result element as one dot product over the
+    kernel's input features and spatial window. Every attribute of the
+    spec is supported: window strides, padding (negative padding crops),
+    lhs (base) and rhs (window) dilation, `window_reversal` (the kernel
+    window is read backwards), `feature_group_count` and
+    `batch_group_count` (the output feature selects the input-feature or
+    input-batch slice), and any dimension layout. A tap in the padding or
+    in a dilation hole contributes nothing (the spec pads with zero). Taps
+    whose position can leave the operand get a bounds test; the others are
+    plain indices. bytecode_to_text.py expands the `#stablehlo.conv`
+    dimension numbers into flat attributes; a dictionary works too.
+  - `reduce_window` folds each window into the init values with the body
+    compiled to scalar code (N operands, base and window dilation,
+    padding). A tap in the padding or a dilation hole is skipped. That is
+    what XLA does; the spec text pads with the init value instead. The two
+    differ only for an init value that is not the body's identity (on
+    XLA:CPU an add window with init 1.5 counts the 1.5 once, not once per
+    padded tap), and the lowering follows XLA, which every frontend is
+    tested against.
+- **Special functions.** `chlo.lgamma`, `chlo.digamma` and
+  `chlo.polygamma` are prelude helpers that expand them the way XLA (and
+  MetalHLO's ChloExpansion) legalizes them: Lanczos (g = 7, nine terms)
+  with the reflection formula below 0.5 for lgamma and digamma, and the
+  Hurwitz zeta by Euler–Maclaurin (ten terms, then twelve Bernoulli
+  corrections) for polygamma n ≥ 1. Poles, ±inf and NaN follow XLA. Their
+  logs go through the prelude's `sh_logf` / `sh_log1pf`, which stay
+  relatively accurate next to 1 where the PE's `log` is not.
+- **Narrow element types** are computed in the device word of their family
+  and rounded back to the type after every op that makes new values:
+  - bf16, f8E4M3FN and f4E2M1FN live in f32 words holding values the type
+    represents exactly; i8 and ui8 in i32 words, sign- or zero-extended.
+  - Elementwise ops round their result in the same expression. Ops that
+    accumulate (`dot_general`, `reduce`, `reduce_window`, `convolution`,
+    the linear-algebra ops, a `scatter` combiner) and `iota` compute in
+    f32 / i32 and round each result element once at the end: XLA's
+    convention for bf16 dots and reductions, and tlaloc's interpreter's
+    ("f32 accumulation, bf16 result"). Ops that only move or select values
+    (reshape, transposes, slices, gathers, dynamic slices, pad,
+    concatenate, sort, select, min / max, clamp, loops and branches) need
+    no rounding: their inputs are already representable. For +, −, ×, ÷
+    and sqrt, computing in f32 and rounding once gives the correctly
+    rounded narrow result: f32's 24-bit significand is at least 2p + 2 for
+    bf16 (p = 8) and f8E4M3FN (p = 4), so the double rounding is
+    innocuous.
+  - Rounding follows XLA's `convert`: to nearest, ties to even; bf16
+    overflows to ±inf; f8E4M3FN has no infinity, so a value rounding past
+    448 (and ±inf) becomes a NaN that keeps its sign; a float converts to
+    i8 / ui8 truncated and saturated, NaN to 0; integers wrap. i32 to bf16
+    goes through f32, as XLA does (so beyond 2^24 it rounds twice, like
+    XLA).
+  - `bitcast_convert` handles a byte (ui8 / i8) to f8E4M3FN and back, and a
+    byte to two f4E2M1FN values (low nibble first, the result gaining a
+    trailing dimension of 2). f4E2M1FN values can only come from such a
+    bitcast and leave through `convert`; anything that would have to round
+    to f4E2M1FN, and f4E2M1FN arguments or results, are typed errors.
+  - The plugin advertises PJRT BF16 / F8E4M3FN / S8 / U8 buffers and the
+    simulator backend converts them to and from 32-bit words around a run
+    (`jax_meta.json` dtypes `bf16`, `f8e4m3fn`, `i8`, `u8`). Values come
+    back exactly, since the device keeps them representable. Like
+    MetalHLO, and unlike XLA's simplifier, the lowering never folds an
+    f32 → bf16 → f32 convert pair; tlaloc's suite knows this as
+    `TestBackend.foldsConvertPairs = false`.
 
 The pass option `lowering=auto|patterns|generic` (default: the
 `CEREBRASSTABLEHLO_LOWERING` env var, else `auto`) selects the lowering.
