@@ -125,6 +125,7 @@ the long tail of elementwise math — goes to a second lowering
 
 - **One PE per function result.** The PE recomputes the result's whole
   dependence cone from the host inputs; there are no routes between them.
+  (A result that does not fit one PE runs on a group of PEs, §3.5.)
 - **Straight-line CSL.** Each StableHLO op becomes a loop nest over flat
   row-major buffers in the PE's SRAM (rank-0 tensors are one element). The
   code reaches CerebrasHLO as `fabric.kernel @fused` with two string
@@ -408,9 +409,189 @@ generic one; when both reject a program, both diagnostics are reported.
 Unsupported ops and element types stay typed errors (C3).
 
 The generic lowering trades throughput for coverage: a result runs on one
-PE with scalar loops. Splitting a large cone across PEs (routes between
-`@fused` rectangles — the composer already supports them) is the next
-step for programs that outgrow one PE.
+PE with scalar loops. A result whose cone outgrows one PE runs on an SPMD
+group of PEs instead (§3.5).
+
+### 3.5 SPMD groups: one result across many PEs
+
+§3.4 runs a result's whole cone on one PE, so a program whose cone needs
+more than a PE's 48 KB (a KV cache, a chunked recurrence's state, an
+attention score matrix) fails there. Such a result instead runs on an
+**SPMD group**: P PEs ("ranks", consecutive on the composer's snake,
+CerebrasHLO DESIGN.md §12.7) that all execute the same region, each on its
+own block of every big value, exchanging blocks over the fabric. A result
+that fits one PE keeps the §3.4 path byte for byte (checked over the whole
+tlaloc corpus); a group is tried only when the result's upper memory bound
+does not fit (`CEREBRASSTABLEHLO_SPMD_RANKS=<n>` forces n ranks for tests,
+`CEREBRASSTABLEHLO_SPMD_MAX_RANKS=1` turns groups off).
+
+**Placements.** Every value of a group region has a placement (`Plc`):
+held whole by every rank ("replicated"), or a **block distribution**. A
+rank's number is read as mixed-radix digits, the first most significant;
+digit k has `cnt` values and selects block `digit * blk` .. `+ blk` of
+dimension `dim` — or, with `dim` -1, nothing: the ranks along that digit
+hold the same blocks (partial replication, GSPMD's "replicate on the last
+tile dims"). Ranks past the digits' product hold nothing. A rank stores its
+block at full block size (a partial last block leaves padding no loop
+reads); the region's code is §3.4's code over the block's shape, the loop
+extent of each split dimension a name that differs by rank (`TT::sx`), and
+a replicated operand of a split op is read in the op's frame as a view at
+the rank's offset (`PV::vx`). Values of at most 1024 words (or a smaller
+threshold, see *Group size*; `CEREBRASSTABLEHLO_SPMD_REP_WORDS` fixes it)
+are replicated.
+
+**Virtual values.** An iota, and a cheap elementwise op (compare, select,
+add, convert, ...) whose operands are replicated, iota or splat values,
+have no storage: each reader computes the element it reads from its own
+global indices (`PV::vexpr`). The `[.., 2048]` position masks of an
+attention block never exist anywhere and need no placement.
+
+**Choosing placements.** Placements follow the data: an op computes its
+result in its split operands' placement wherever it is local there
+(below), preferring a finer split of the same digits when the result is big
+(a *refinement*: moving to it is a view). A value nothing constrains — a
+host input (the host then delivers each rank its block), a result of
+replicated operands too big to replicate, a loop's carried value — takes
+the region's **axis placement**. Dimensions that ops tie together (an
+elementwise op's operands and result, a dot's batch, free and contracted
+dimensions, a loop's carried values, a reshape's one-to-one dimension
+groups, a gather's batch and whole-window dimensions) form classes; each
+class weighs the bytes of the values that have it; a class a dynamic slice
+or gather indexes counts half, the matrix dimensions of triangular_solve /
+cholesky count less, and a sort dimension or a windowed op's dimensions
+are never split. The heaviest classes, as many as the group has ranks for,
+are the axes: every value splits along the axes it has (a dimension a
+reshape merged from an axis and whole inner dimensions splits by the
+axis's blocks times the inner extent), so values meet in the same blocks.
+Blocks divide the dimension when that keeps at least half the ranks busy
+(a reshape then maps them). A split that would leave a big value on fewer
+than half the ranks' worth of blocks is replaced; a result held whole along
+an axis (a batched op needed its dimension whole) is cut back to its block.
+
+**Local ops.** Elementwise ops; broadcast_in_dim, transpose and reshape (a
+reshape whose dimension groups merge or split a blocked dimension with no
+partial block) as views; slice and pad that leave split dimensions in place
+(start 0, padding only at the high end, room in the blocks); concatenate
+and reverse along whole dimensions; reduce and dot_general over unsplit
+dimensions; gather and dynamic_slice from a value split only along
+dimensions the window takes whole; dynamic_update_slice whose update covers
+the split dimensions; sort, cholesky and triangular_solve split along batch
+dimensions. A left-side, lower, unit-diagonal triangular_solve whose rows
+are split too (whole row blocks) runs as blocked forward substitution: for
+each row block in turn its ranks solve their diagonal block and broadcast
+the solved rows (one grp_bcast each), and the ranks below in the same
+batch block subtract their contribution; no rank holds a whole matrix.
+A split dimension of extent 1 (a slice of a split dimension)
+holds data on its first block's ranks only, so a broadcast or reshape of it
+first replicates it along that digit.
+
+**Moving data.** Everything else moves blocks through the composer's group
+primitives. `grp_bcast(src, s, dst, n)` puts rank s's n words on every
+rank (down the forward chain, each rank relaying it, to the last rank,
+then back up the broadcast color: pipelined in n, with a latency that
+grows linearly with P). A **rotation** runs one round per source block (one rank per
+replication class) and in each round every rank keeps the part of the
+incoming block its result needs:
+
+- *Redistribution* to another placement (or to replicated): the box
+  intersection of the shifted source block with the rank's block of the
+  target; also a slice, pad or concatenate that shifts a split dimension,
+  and a reshape whose blocks map only after redistributing its operand
+  (else every element moves by its flat index). One generic helper per
+  region (`sh_rot`) runs it from a small table of the shapes, so a
+  rotation costs one call in the region's code; one staging buffer (a
+  round's block) serves every rotation.
+- *Partial results*: a reduce over a split dimension and a dot_general that
+  contracts one compute each rank's partial and combine the partials of
+  every class in rank order — the same order on every rank, so replicated
+  results are bit-identical across ranks and loop conditions computed from
+  them cannot diverge. When each class is a run of consecutive ranks the
+  partials are combined along the forward chain (`grp_send_next` /
+  `grp_recv_prev`, one hop at a time) and each class's total is broadcast
+  once; otherwise by rotation. Only a body that is one commutative op
+  combines: max, min, and, or with any init (they are idempotent, so the
+  init in every partial does no harm), add, multiply, xor with their
+  identity as init;
+  any other reduce over a split dimension first gathers its input whole,
+  or is a typed error when that does not fit.
+- *Streamed operands*: a dot_general whose one operand S is split along
+  dimensions the result's placement holds whole (its free dimensions: S
+  would be gathered) or along its contraction while the other operand is
+  not (S's partial products would be combined whole) runs with S left in
+  place: its blocks go round the group one per round and every rank whose
+  batch blocks match the round's adds the products with that block to its
+  block of the result (a free block fills those result columns, a
+  contracted block adds a partial sum, in round order on every rank). It is
+  chosen when it holds less than the gathered operand or the partial
+  results would (f32 only); no rank holds more of S than one block.
+- *Window pulls*: gather and dynamic_slice from a split operand. Each rank
+  computes, per batch position of its block of the result, the window's
+  global start (clamped as the spec says) and copies the part of the window
+  inside the round's block. A dynamic_slice is a box move by its clamped
+  start: `sh_rot` with the start written into its table at run time, and a
+  round whose block the window does not touch is skipped by every rank
+  (each agrees from the replicated start).
+- *Owner writes*: dynamic_update_slice and scatter into a split operand:
+  each rank applies the updates landing in its block (scatter runs its
+  update computation there, in update order); a split update goes round.
+
+**Loops and branches.** A while loop's carried value keeps one placement —
+its init's, or its axis placement when the init is replicated, virtual or
+a splat and too big; a body result in another placement is moved into it
+at the end of the body. Conditions are rank-0, hence replicated, so every
+rank takes the same branches and trip counts and calls the group
+primitives in the same order. An if / case result takes its axis placement
+(replicated when small); each branch moves its value into it.
+
+**Ranks share code.** A rank finds its number at run time: `main()` reads
+its coordinates (`<layout>`'s `get_x_coord` / `get_y_coord`), turns them
+into its snake position and subtracts `grp_base`, rank 0's position (a
+param). Every rank-dependent name (a split dimension's block extent, a
+block offset, an entry of a rotation table) is a module-scope variable set
+from it when the stage starts. The only per-rank params left are the
+rank's place in the chain (`grp_pos`: first, middle, last) and its two
+chain colors, so cslc compiles a handful of distinct PE programs per
+group instead of one per rank.
+
+**Host side.** The kernel carries `spmd_ranks`, and per host input and
+for the result the global shape and placement (`spmd_in` / `spmd_out`).
+The composer places the ranks, wires the group's colors and writes each
+tensor's digits into the manifest; the simulator runner cuts each input
+into the ranks' blocks (zero padding) and assembles the result from them,
+one memcpy per row of the group's PEs.
+
+**Group size.** The importer tries P = 2, 3, 4, 6, 8, 12, 16, 24, ..., 384
+(`CEREBRASSTABLEHLO_SPMD_MAX_RANKS`) and keeps the smallest whose ranks
+each fit (the §3.4 bounds plus the group primitives and `sh_rot`): every
+rank holds the same code, rotations cost rounds × P latency, and simulator
+time grows with the PE count. For each P it first replicates values of up
+to 1024 words, then, if the ranks do not fit, up to 256 and 64 words (more
+values split, more rotations, less memory per rank). Under the link check (the simulator backend,
+§3.4) a group whose lower bound fits but whose upper bound does not is
+kept when no group fits for sure (the one with the lowest upper bound) and
+cslc's link decides. Results that fit stay single PEs. Results that need a
+group and whose cones share a big value (one split across the ranks) or a loop /
+branch form a cluster that one group computes, each result leaving through
+its own array (the kernel's further results, named in `csl_outs`, with
+their placements in `spmd_outs`): a chunked recurrence that returns its
+outputs and its final state then runs the loop once, not once per result.
+A cluster with no group that fits falls back to one group per result.
+Groups reuse the same colors on disjoint stretches of the snake; the
+composer's rectangle grows to hold every rank (it is not limited to
+`--fabric-dims`).
+
+**Correctness rules.** Every op either runs where it is local, or moves
+operands with a rotation that copies or combines whole elements (each
+element of a result produced by exactly one source block), or is a typed
+error ("needs its operand whole on every rank of an SPMD group, and it is
+too big to replicate"; "on N ranks each needs X to Y KB"). Measured: a
+blockwise paged-attention program (two 400x16x2x8 KV caches gathered
+through a 384-entry block table, three key blocks of 2048 with a running
+max and sum) now runs on 128 ranks and matches XLA:CPU exactly on the
+simulator (635 s for compile and run). `test/spmd_simulator_test.py` forces
+small programs onto 4 and 6 ranks (tensors of more than 8 words split) and
+checks every path above against XLA:CPU, uneven blocks and idle ranks
+included.
 
 ### 3.3 Sharding (deferred per C6)
 
