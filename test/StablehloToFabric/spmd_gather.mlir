@@ -2,7 +2,8 @@
 //
 // A gather from a split table in an SPMD group (DESIGN.md §3.5): the 20x4
 // table splits into blocks of 5 rows on 4 ranks, the 7x4 result into blocks
-// of 2 rows (the last one partial: a per-rank comptime extent). In each of
+// of 2 rows (the last one partial: a per-rank extent set when the stage
+// starts). In each of
 // the 4 rounds rank s's block goes round the group (grp_bcast) and every
 // rank copies the rows its indices select from it; the indices are read
 // in the result's frame.

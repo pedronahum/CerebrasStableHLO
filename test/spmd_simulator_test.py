@@ -20,7 +20,10 @@ small programs exercise every distributed path:
   out of the blocks going round the group), dynamic_update_slice into one
   (each rank writes its part), inside while loops whose state is split;
 - uneven blocks (a dimension that does not divide by the rank count) and
-  idle ranks (more ranks than blocks).
+  idle ranks (more ranks than blocks);
+- several results computed by one group (they share a loop), each leaving
+  through its own array, and triangular_solve with the rows of its
+  matrices split (blocked forward substitution).
 
     CerebrasStableHLO/.venv/bin/python test/spmd_simulator_test.py [name...]
 """
@@ -178,6 +181,29 @@ def main() -> int:
     def decay(x, a):
         return lax.fori_loop(0, 3, lambda i, s: s * 0.5 + a, x)
     check("while with split state", 4, decay, a10, a10)
+
+    print("--- several results on one group, triangular_solve by rows ---")
+
+    def two_out(t, x):
+        c = lax.fori_loop(0, 3, lambda i, s: s * 0.5 + x, t)
+        return c * 2.0, jnp.sum(c, axis=1), c + 1.0
+    check("three results sharing a loop", 4, two_out, a10, a10)
+
+    def lower_unit(n, *batch):
+        return (0.3 * rng.standard_normal((*batch, n, n))).astype(np.float32)
+
+    def trsm(a, b):
+        return lax.linalg.triangular_solve(a, b, left_side=True, lower=True,
+                                           unit_diagonal=True)
+    check("triangular_solve, rows split", 4, trsm, lower_unit(16),
+          f32(16, 4), rtol=1e-4)
+    check("triangular_solve, batch and rows split", 6, trsm,
+          lower_unit(8, 3), f32(3, 8, 2), rtol=1e-4)
+    check("triangular_solve, rows split, non-unit diagonal", 4,
+          lambda a, b: lax.linalg.triangular_solve(
+              a, b, left_side=True, lower=True),
+          lower_unit(16) + 3.0 * np.eye(16, dtype=np.float32), f32(16, 4),
+          rtol=1e-4)
 
     print("ALL OK" if failures == 0 else f"{failures} BAD")
     return 0 if failures == 0 else 1
