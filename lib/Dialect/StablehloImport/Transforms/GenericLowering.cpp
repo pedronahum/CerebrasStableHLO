@@ -2166,7 +2166,13 @@ class PeGen {
 public:
   PeGen(ProgramState &ps, int grp = 1) : ps(ps), grp(grp) {}
 
-  bool run(mlir::Block &body, mlir::Value result, std::string &err);
+  /// `extra`: further results computed by the same region (an SPMD group
+  /// shared by several results), each into its own output array.
+  bool run(mlir::Block &body, mlir::Value result, std::string &err,
+           llvm::ArrayRef<mlir::Value> extra = {});
+  /// The extra results' local types, placements and global types (SPMD).
+  std::vector<TT> extraT, extraGT;
+  std::vector<Plc> extraPlc;
 
   std::string decls, code;
   /// Kernel operands: the host-input index (`in<idx>`) behind each
@@ -2563,8 +2569,9 @@ private:
   llvm::DenseSet<mlir::Value> unplaced;
   llvm::DenseMap<mlir::Value, unsigned> hostIdxOf;
   std::map<std::string, std::string> symNames;
-  /// Region code the comptime names need (declared at module scope).
-  std::string symDecls;
+  /// Module-scope declarations of the rank-dependent names, and the code
+  /// that sets them at the start of the stage.
+  std::string symDecls, symInit;
   bool gtype(mlir::Value v, TT &t);
   Plc plcOf(mlir::Value v) {
     auto it = plcs.find(v);
@@ -2610,7 +2617,8 @@ private:
                   const std::vector<int64_t> &sext, const PV &dst,
                   const Plc &dp, const std::vector<int64_t> &dext,
                   const std::vector<int64_t> &shift, int kind,
-                  const std::string &ind);
+                  const std::string &ind,
+                  const std::vector<std::string> &rtShift = {});
   bool needRot = false;
   bool combineChain(const PV &part, const Plc &pp, const PV &acc,
                     const std::function<std::string(const std::string &,
@@ -2665,6 +2673,9 @@ private:
                    llvm::DenseSet<mlir::Value> &dying);
   bool spmdScatter(mlir::Operation *op, const std::string &ind,
                    llvm::DenseSet<mlir::Value> &dying);
+  bool spmdTrsmRows(mlir::Operation *op, const std::string &ind,
+                    llvm::DenseSet<mlir::Value> &dying, bool &handled);
+  void cutBack(mlir::Value r, const std::string &ind);
   void moveFlat(const PV &src, const Plc &sp, const TT &gi, const PV &dst,
                 const Plc &dp, const TT &go, const std::string &ind);
   bool spmdLocalOrReplicate(mlir::Operation *op, const std::string &ind,
@@ -2785,8 +2796,13 @@ bool PeGen::regionScalar(mlir::Region &r, llvm::ArrayRef<std::string> args,
 
 bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
                     llvm::DenseSet<mlir::Value> &dying) {
-  if (grp > 1)
-    return lowerOpSpmd(op, ind, dying);
+  if (grp > 1) {
+    if (!lowerOpSpmd(op, ind, dying))
+      return false;
+    for (mlir::Value r : op->getResults())
+      cutBack(r, ind);
+    return true;
+  }
   return lowerOpLocal(op, ind, dying);
 }
 
@@ -5202,7 +5218,11 @@ std::string PeGen::symDecl(const std::string &key, const std::string &type,
     return it->second;
   std::string name = "xg@@PE@@_" + std::to_string(symNames.size());
   symNames[key] = name;
-  symDecls += "const " + name + ": " + type + " = " + expr + ";\n";
+  // The rank is known at run time only (the composer computes grp_rank from
+  // the PE's coordinates, so ranks share compiled code): every rank-
+  // dependent name is a module-scope variable set when the stage starts.
+  symDecls += "var " + name + ": " + type + " = 0;\n";
+  symInit += "  " + name + " = " + expr + ";\n";
   return name;
 }
 
@@ -5698,7 +5718,9 @@ void PeGen::rotate(const PV &src, const Plc &sp0, const std::vector<int64_t> &se
 /// p[0] rank, p[1] rounds, p[2] words per block, p[3] source digits; then
 /// per digit (place, cnt, blk, dim); then per dimension (source extent,
 /// shift, this rank's destination offset and extent, destination stride,
-/// staging stride). `comb`: 0 copy, else the combine of rotateCall's table.
+/// staging stride, the destination's global extent). A round whose block
+/// lands nowhere in the destination is skipped by every rank. `comb`: 0
+/// copy, else the combine of rotateCall's table.
 static const char *kRotHelper = R"CSL(
 fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16) void {
   const R = p[0];
@@ -5713,6 +5735,20 @@ fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16) voi
         skip = true;
       }
     }
+    for (@range(i16, R + sh_z)) |d| {
+      const b = 4 + 4 * nd + 7 * d;
+      var sl: i16 = 0;
+      var sn: i16 = p[b];
+      for (@range(i16, nd + sh_z)) |k| {
+        if (p[4 + 4 * k + 3] == d) {
+          sl = ((s / p[4 + 4 * k]) % p[4 + 4 * k + 1]) * p[4 + 4 * k + 2];
+          sn = p[b] - sl;
+          if (sn > p[4 + 4 * k + 2]) { sn = p[4 + 4 * k + 2]; }
+        }
+      }
+      const tl = sl + p[b + 1];
+      if (tl + sn <= 0 or tl >= p[b + 6] or sn <= 0) { skip = true; }
+    }
     if (!skip) {
       grp_bcast(src, s, stg, p[2]);
       var ok = true;
@@ -5723,7 +5759,7 @@ fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16) voi
         dst_st[d] = 0;
         stg_st[d] = 0;
         if (d < R) {
-          const b = 4 + 4 * nd + 6 * d;
+          const b = 4 + 4 * nd + 7 * d;
           var sl: i16 = 0;
           var sn: i16 = p[b];
           for (@range(i16, nd + sh_z)) |k| {
@@ -5811,7 +5847,8 @@ bool PeGen::rotateCall(const PV &src, const Plc &sp0,
                        const std::vector<int64_t> &sext, const PV &dst,
                        const Plc &dp0, const std::vector<int64_t> &dext,
                        const std::vector<int64_t> &shift, int kind,
-                       const std::string &ind) {
+                       const std::string &ind,
+                       const std::vector<std::string> &rtShift) {
   Plc sp = sp0, dp = dp0;
   dp.norm();
   size_t rank = sext.size();
@@ -5846,14 +5883,29 @@ bool PeGen::rotateCall(const PV &src, const Plc &sp0,
     pv.push_back(dn);
     pv.push_back(std::to_string(dst_st[d]));
     pv.push_back(std::to_string(src_st[d]));
+    pv.push_back(std::to_string(dext[d]));
   }
   std::string arr = "xg@@PE@@_r" + std::to_string(tmp++);
   std::string lst;
-  for (auto &x : pv)
-    lst += (lst.empty() ? "" : ", ") + std::string("@as(i16, ") + x + ")";
+  for (size_t q = 0; q < pv.size(); ++q) {
+    const std::string &x = pv[q];
+    bool lit = !x.empty() && (std::isdigit((unsigned char)x[0]) || x[0] == '-');
+    lst += (lst.empty() ? "" : ", ") + std::string("@as(i16, ") +
+           (lit ? x : "0") + ")";
+    // A rank-dependent entry is set with the names, when the stage starts.
+    if (!lit)
+      symInit += "  " + arr + "[" + std::to_string(q) + "] = @as(i16, " + x +
+                 ");\n";
+  }
   symDecls += "var " + arr + " = [" + std::to_string(pv.size()) + "]i16 { " +
               lst + " };\n";
   dataBytes += 2 * pv.size();
+  // Runtime shifts (a dynamic slice's start) go into the table first.
+  for (size_t d = 0; d < rank && d < rtShift.size(); ++d)
+    if (!rtShift[d].empty())
+      code += ind + arr + "[" +
+              std::to_string(4 + 4 * sp.dg.size() + 7 * d + 1) + "] = " +
+              rtShift[d] + ";\n";
   code += ind + "sh_rot@@PE@@(@ptrcast([*]u32, " + ptrOf(src) +
           "), @ptrcast([*]u32, " + ptrOf(stg) + "), @ptrcast([*]u32, " +
           ptrOf(dst) + "), &" + arr + ", " + std::to_string(kind) + ");\n";
@@ -6311,6 +6363,12 @@ bool PeGen::lowerOpSpmd(mlir::Operation *op, const std::string &ind,
     return spmdLocalOrReplicate(
         op, ind, dying,
         std::vector<std::vector<bool>>(op->getNumOperands(), bd));
+  }
+  if (nm == "stablehlo.triangular_solve") {
+    bool handled = false;
+    bool ok = spmdTrsmRows(op, ind, dying, handled);
+    if (handled)
+      return ok;
   }
   if (nm == "stablehlo.cholesky" || nm == "stablehlo.triangular_solve") {
     std::vector<std::vector<bool>> bds;
@@ -7329,6 +7387,21 @@ bool PeGen::spmdWindowPull(mlir::Operation *op, const std::string &ind,
               ");\n";
     }
   bool rounds = !px.dg.empty();
+  if (!isGather && rounds) {
+    // A dynamic slice is a box move by the (clamped) start: the region's
+    // sh_rot helper, its shifts written at run time.
+    PV s0 = contiguous(xp, ind, temps);
+    std::vector<std::string> rts(orank);
+    for (int64_t d = 0; d < orank; ++d)
+      if (dstart[d] != "0")
+        rts[d] = "-" + dstart[d];
+    if (rotateCall(s0, px, gx.shape, out, po, go.shape,
+                   std::vector<int64_t>(orank, 0), 0, ind, rts)) {
+      unbind(binds, temps, dying);
+      vals[res] = out;
+      return true;
+    }
+  }
   std::string in2 = ind;
   PV src, stg;
   std::vector<std::string> sl(orank, "0"), sn(orank);
@@ -8158,6 +8231,21 @@ bool PeGen::spmdScatter(mlir::Operation *op, const std::string &ind,
 /// indexes at run time (gather / dynamic slices) count half. The heaviest
 /// classes, as many as the group has ranks for, are the axes every value
 /// is split along (fresh()).
+/// A triangular_solve spmdTrsmRows runs with its rows split: left side,
+/// lower, op(a) = a, a and b of the same rank.
+static bool trsmByRows(mlir::Operation *op) {
+  if (op->getNumOperands() != 2)
+    return false;
+  auto ta = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(0).getType());
+  auto tb = mlir::dyn_cast<mlir::RankedTensorType>(op->getOperand(1).getType());
+  std::optional<bool> left = boolAttr(op, "left_side", false),
+                      lower = boolAttr(op, "lower", false);
+  std::string tr = enumWord(attrText(getAttr(op, "transpose_a")),
+                            {"NO_TRANSPOSE", "TRANSPOSE", "ADJOINT"});
+  return ta && tb && ta.getRank() == tb.getRank() && ta.getRank() >= 2 &&
+         left && lower && *left && *lower && tr == "NO_TRANSPOSE";
+}
+
 void PeGen::axisAnalysis(llvm::ArrayRef<mlir::Operation *> ops) {
   std::vector<int64_t> ext;
   std::vector<bool> whole;
@@ -8378,6 +8466,10 @@ void PeGen::axisAnalysis(llvm::ArrayRef<mlir::Operation *> ops) {
       markLast(r0, rk - 1);
       markLast(r0, rk - 2);
       same(op->getOperand(op->getNumOperands() - 1), r0);
+      // Blocked forward substitution (spmdTrsmRows) splits a's rows with
+      // b's: the two row dimensions are one class.
+      if (nm == "stablehlo.triangular_solve" && trsmByRows(op))
+        unite(op->getOperand(0), rk - 2, r0, rk - 2);
     } else if (nm == "stablehlo.gather") {
       mlir::DictionaryAttr dn = dimNumbers(op, "dimension_numbers");
       std::vector<int64_t> off, col, sim, obd, sizes;
@@ -8492,10 +8584,202 @@ void PeGen::axisAnalysis(llvm::ArrayRef<mlir::Operation *> ops) {
   }
 }
 
-bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
-  // The cone: every op the result depends on, in program order.
+/// A result held whole along a split axis, or split more coarsely than the
+/// region's axes allow, is cut back to its axis block when that at least
+/// halves it: a local copy that frees the rest.
+void PeGen::cutBack(mlir::Value r, const std::string &ind) {
+  TT g;
+  if (!typeOf(r, g, true) || smallT(g))
+    return;
+  PV v = vals.lookup(r);
+  if (!isPlain(v) || v.buf < 0 || !plcs.count(r))
+    return;
+  Plc cur = plcOf(r), f = fresh(g);
+  if (!refines(cur, f) || 2 * localWords(f, g) > localWords(cur, g))
+    return;
+  std::vector<PV> rt;
+  PV view = frameOfPV(v, g, cur, f, ind, rt);
+  setPlc(r, f);
+  TT lt;
+  typeOf(r, lt);
+  PV m = newBuf(lt);
+  copyAll(m, view, ind);
+  for (const PV &x : rt)
+    release(x);
+  release(v);
+  vals[r] = m;
+}
+
+/// triangular_solve (left side, lower, op(a) = a) with the rows of a and b split
+/// across the group: blocked forward substitution. For each row block s in
+/// turn, the ranks holding it solve their diagonal block; then every rank
+/// holding block s broadcasts its solved rows (one rotation round each) and
+/// the ranks of the same batch block below subtract their contribution. No
+/// rank ever holds a whole matrix. Other shapes of the op (or a matrix not
+/// split by rows) set `handled` false.
+bool PeGen::spmdTrsmRows(mlir::Operation *op, const std::string &ind,
+                         llvm::DenseSet<mlir::Value> &dying, bool &handled) {
+  handled = false;
+  if (op->getNumOperands() != 2)
+    return true;
+  mlir::Value A = op->getOperand(0), B = op->getOperand(1),
+              res = op->getResult(0);
+  TT ga, gb;
+  if (!typeOf(A, ga, true) || !typeOf(B, gb, true))
+    return false;
+  int64_t rank = gb.shape.size();
+  std::optional<bool> unit = boolAttr(op, "unit_diagonal", false);
+  if (!trsmByRows(op) || !unit || gb.et != ET::F32)
+    return true;
+  // The rows' digit: b's placement (or a's) on dimension rank - 2. A host
+  // input b nothing has placed yet takes its axis placement.
+  if (unplaced.contains(B) && (unplaced.contains(A) || !plcs.count(A)))
+    ensurePlaced(B);
+  Plc pb = unplaced.contains(B) || !plcs.count(B) ? Plc() : plcOf(B);
+  Plc pa = unplaced.contains(A) || !plcs.count(A) ? Plc() : plcOf(A);
+  Plc base = pb.find(rank - 2) >= 0 ? pb : pa;
+  int kr = base.find(rank - 2);
+  if (kr < 0)
+    return true;
+  // Rows split, columns of both whole; the batch digits stay.
+  Plc tb = base;
+  for (Plc::Dg &g : tb.dg)
+    if (g.dim == rank - 1)
+      g.dim = -1;
+  if (tb.dg[kr].cnt * tb.dg[kr].blk != gb.shape[rank - 2])
+    return true; // a partial row block: the gather path
+  handled = true;
+  int64_t m = gb.shape[rank - 2], k = gb.shape[rank - 1];
+  int64_t blk = tb.dg[kr].blk, R = tb.dg[kr].cnt;
+  std::vector<Bind> binds;
+  std::vector<PV> temps;
+  bindOperand(op, 0, tb, ind, dying, binds, temps);
+  bindOperand(op, 1, tb, ind, dying, binds, temps);
+  setPlc(res, tb);
+  TT tl;
+  typeOf(res, tl);
+  PV a = vals.lookup(A);
+  PV x = resultFrom(vals.lookup(B), B, op, tl, ind, dying);
+  const char *ix = ixT();
+  auto xst = stridesOf(tl.shape);
+  std::vector<int64_t> bsh(tl.shape.begin(), tl.shape.end() - 2);
+  std::vector<std::string> bsx;
+  for (size_t d = 0; d < bsh.size(); ++d)
+    bsx.push_back(d < tl.sx.size() ? tl.sx[d] : "");
+  std::string myRow = digitSym(tb, kr);
+  std::string rows = extSym(tb, kr, m);
+  if (rows.empty())
+    rows = std::to_string(blk);
+  std::string s = fresh("xr"), in2 = ind + "  ", in3 = in2 + "  ";
+  code += ind + "for (@range(i16, " + std::to_string(R) + " + sh_z)) |" + s +
+          "| {\n";
+  // 1. The diagonal block of row block s.
+  code += in2 + "if (" + myRow + " == @as(i32, " + s + ")) {\n";
+  nest(bsh, in3,
+       [&](const std::vector<std::string> &bv, const std::string &in4) {
+         std::string c = fresh("xi"), i = fresh("xi"), j = fresh("xi");
+         std::string in5 = in4 + "  ", in6 = in5 + "  ", in7 = in6 + "  ";
+         code += in4 + forRange(k) + " |" + c + "| {\n";
+         code += in5 + "for (@range(" + std::string(ix) + ", " + rows +
+                 " + " + zT() + ")) |" + i + "| {\n";
+         auto X = [&](const std::string &r) {
+           std::vector<std::string> v = bv;
+           v.push_back(r);
+           v.push_back(c);
+           return linear(v, xst);
+         };
+         auto Aat = [&](const std::string &r, const std::string &col) {
+           std::vector<std::string> v = bv;
+           v.push_back(r);
+           v.push_back(col);
+           return atv(a, v);
+         };
+         std::string acc = fresh("xs");
+         code += in6 + "var " + acc + ": f32 = " + x.p + "[" + X(i) + "];\n";
+         code += in6 + forRangeDyn(i) + " |" + j + "| {\n";
+         code += in7 + acc + " = " + acc + " - " +
+                 Aat(i, "(" + s + " * " + std::to_string(blk) + " + " + j +
+                            ")") +
+                 " * " + x.p + "[" + X(j) + "];\n";
+         code += in6 + "}\n";
+         code += in6 + sto(x.p, X(i)) + " = " +
+                 (*unit ? acc
+                        : acc + " / " +
+                              Aat(i, "(" + s + " * " + std::to_string(blk) +
+                                         " + " + i + ")")) +
+                 ";\n";
+         code += in5 + "}\n";
+         code += in4 + "}\n";
+       },
+       &bsx);
+  code += in2 + "}\n";
+  // 2. Every rank of row block s broadcasts its solved rows; the ranks of
+  // the same batch block below update theirs.
+  PV stg = staging(tl);
+  std::string q = fresh("xr");
+  code += in2 + "for (@range(i16, " + std::to_string(tb.ranks()) +
+          " + sh_z)) |" + q + "| {\n";
+  std::string srcCond = "(" + q + " / " + std::to_string(tb.place(kr)) +
+                        ") % " + std::to_string(R) + " == " + s;
+  for (size_t kk = 0; kk < tb.dg.size(); ++kk)
+    if (tb.dg[kk].dim == -1)
+      srcCond += " and (" + q + " / " + std::to_string(tb.place(kk)) + ") % " +
+                 std::to_string(tb.dg[kk].cnt) + " == 0";
+  code += in3 + "if (" + srcCond + ") {\n";
+  std::string in4 = in3 + "  ", in5 = in4 + "  ";
+  code += in4 + "grp_bcast(@ptrcast([*]u32, " + ptrOf(x) + "), " + q +
+          ", @ptrcast([*]u32, " + stg.p + "), " +
+          std::to_string(tl.n) + ");\n";
+  std::string mine = myRow + " > @as(i32, " + s + ")";
+  for (size_t kk = 0; kk < tb.dg.size(); ++kk)
+    if (tb.dg[kk].dim >= 0 && (int)kk != kr)
+      mine += " and " + digitSym(tb, kk) + " == (@as(i32, " + q + ") / " +
+              std::to_string(tb.place(kk)) + ") % " +
+              std::to_string(tb.dg[kk].cnt);
+  code += in4 + "if (" + mine + ") {\n";
+  // Solved rows of block s: all blk (no partial block here).
+  nest(bsh, in5,
+       [&](const std::vector<std::string> &bv, const std::string &in6) {
+         std::string c = fresh("xi"), i = fresh("xi"), j = fresh("xi");
+         std::string in7 = in6 + "  ", in8 = in7 + "  ", in9 = in8 + "  ";
+         code += in6 + forRange(k) + " |" + c + "| {\n";
+         code += in7 + "for (@range(" + std::string(ix) + ", " + rows +
+                 " + " + zT() + ")) |" + i + "| {\n";
+         auto X = [&](const std::string &r) {
+           std::vector<std::string> v = bv;
+           v.push_back(r);
+           v.push_back(c);
+           return linear(v, xst);
+         };
+         std::string acc = fresh("xs");
+         code += in8 + "var " + acc + ": f32 = " + x.p + "[" + X(i) + "];\n";
+         code += in8 + forRange(blk) + " |" + j + "| {\n";
+         std::vector<std::string> av = bv;
+         av.push_back(i);
+         av.push_back("(" + s + " * " + std::to_string(blk) + " + " + j + ")");
+         code += in9 + acc + " = " + acc + " - " + atv(a, av) + " * " +
+                 stg.p + "[" + X(j) + "];\n";
+         code += in8 + "}\n";
+         code += in8 + sto(x.p, X(i)) + " = " + acc + ";\n";
+         code += in7 + "}\n";
+         code += in6 + "}\n";
+       },
+       &bsx);
+  code += in4 + "}\n";
+  code += in3 + "}\n";
+  code += in2 + "}\n";
+  code += ind + "}\n";
+  unbind(binds, temps, dying);
+  vals[res] = x;
+  return true;
+}
+
+bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err,
+                llvm::ArrayRef<mlir::Value> extra) {
+  // The cone: every op the results depend on, in program order.
   llvm::DenseSet<mlir::Operation *> cone;
   std::vector<mlir::Value> work{result};
+  work.insert(work.end(), extra.begin(), extra.end());
   while (!work.empty()) {
     mlir::Value v = work.back();
     work.pop_back();
@@ -8556,6 +8840,8 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
     axisAnalysis(ops);
   // Host inputs the cone reads.
   llvm::DenseSet<mlir::Value> read{result};
+  for (mlir::Value e : extra)
+    read.insert(e);
   for (mlir::Operation *op : ops)
     forEachUse(op, [&](mlir::Value v) { read.insert(v); });
   for (mlir::BlockArgument ba : body.getArguments()) {
@@ -8582,6 +8868,8 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
   }
 
   llvm::DenseSet<mlir::Value> keep{result};
+  for (mlir::Value e : extra)
+    keep.insert(e);
   finalResult = result;
   if (!lowerSeq(ops, ind, keep, nullptr)) {
     err = err_;
@@ -8589,28 +8877,55 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
   }
 
   if (grp > 1) {
-    // The result: a virtual or splat value is materialized in its
+    // The results: a virtual or splat value is materialized in its
     // placement; every host input gets its placement for the composer.
-    ensurePlaced(result);
-    PV rv0 = vals[result];
-    if (isVirtual(rv0) || rv0.splat) {
+    std::vector<mlir::Value> all{result};
+    all.insert(all.end(), extra.begin(), extra.end());
+    for (mlir::Value res : all) {
+      ensurePlaced(res);
+      PV rv0 = vals[res];
+      if (!isVirtual(rv0) && !rv0.splat)
+        continue;
       TT g;
-      if (!typeOf(result, g, true)) {
+      if (!typeOf(res, g, true)) {
         err = err_;
         return false;
       }
       Plc o = smallT(g) ? Plc() : fresh(g);
       std::vector<PV> temps;
       PV f = frameOfPV(rv0, g, Plc(), o, ind, temps);
-      setPlc(result, o);
+      setPlc(res, o);
       TT lt;
-      typeOf(result, lt);
+      typeOf(res, lt);
       PV m = newBuf(lt);
       copyAll(m, f, ind);
       for (const PV &x : temps)
         release(x);
       release(rv0);
-      vals[result] = m;
+      vals[res] = m;
+    }
+    // Extra results: each into its own output array (f32 words, like the
+    // stage output; the composer exports it under the result's name).
+    for (size_t k = 0; k < extra.size(); ++k) {
+      mlir::Value e = extra[k];
+      TT lt, g;
+      typeOf(e, lt);
+      typeOf(e, g, true);
+      extraT.push_back(lt);
+      extraGT.push_back(g);
+      extraPlc.push_back(plcOf(e));
+      std::string arr = "xout@@PE@@_" + std::to_string(k + 1);
+      int64_t words = lt.n * elemWords(lt.et);
+      decls += "var " + arr + " = @zeros([if (pe_id == @@PE@@) " +
+               std::to_string(words) + " else 1]f32);\n";
+      dataBytes += words * 4;
+      std::string ptr = "xo" + std::to_string(k + 1);
+      code += ind + "const " + ptr + ": [*]" + cslTy(lt.et) +
+              " = @ptrcast([*]" + cslTy(lt.et) + ", &" + arr + ");\n";
+      PV dst;
+      dst.t = lt;
+      dst.p = ptr;
+      copyAll(dst, vals[e], ind);
     }
     for (mlir::Value v : llvm::SmallVector<mlir::Value>(unplaced.begin(),
                                                         unplaced.end()))
@@ -8686,7 +9001,7 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
     copyAll(xo, rv, ind);
   }
 
-  code = hdr + code;
+  code = hdr + symInit + code;
   decls = symDecls + decls;
   if (needRot)
     decls += kRotHelper;
@@ -8850,113 +9165,246 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
   const char *mode = std::getenv("CEREBRASSTABLEHLO_PE_MEMORY_CHECK");
   bool linkMode = mode && std::string(mode) == "link";
   auto kb = [](int64_t b) { return std::to_string((b + 1023) / 1024); };
-  std::vector<std::unique_ptr<PeGen>> pes;
-  pes.reserve(ret.getNumOperands());
-  for (unsigned i = 0; i < ret.getNumOperands(); ++i) {
-    auto bounds = [&](const PeGen &pg, int64_t &lo, int64_t &hi,
-                      int64_t &helpers) {
-      helpers = helperBytes(pg.code);
-      lo = pg.dataBytes + kPeMinOverhead;
-      hi = pg.dataBytes + kPeBaseBytes + pg.codeLines() * kPeBytesPerLine +
-           helpers + (pg.grp > 1 ? kPeGroupBytes : 0) + pg.extraCodeBytes();
-      // CEREBRASSTABLEHLO_GENERIC_DUMP=<file>: append every PE's region
-      // and its size estimate (written before the budget checks, so a
-      // region that does not fit can still be inspected).
-      if (const char *dump = std::getenv("CEREBRASSTABLEHLO_GENERIC_DUMP")) {
-        std::error_code ec;
-        llvm::raw_fd_ostream os(dump, ec, llvm::sys::fs::OF_Append);
-        if (!ec)
-          os << "// ===== result " << i
-             << (pg.grp > 1 ? " on " + std::to_string(pg.grp) + " ranks"
-                            : std::string())
-             << ": " << pg.dataBytes << " data bytes, " << pg.codeLines()
-             << " code lines, " << helpers << " helper bytes, " << lo << ".."
-             << hi << " PE bytes (links up to " << kPeLinkEnd << ")\n"
-             << pg.decls << pg.code;
+  // Each region: the result indices it computes (one for a single PE).
+  struct Region {
+    std::unique_ptr<PeGen> pg;
+    std::vector<unsigned> res;
+  };
+  std::vector<Region> regions;
+  unsigned nres = ret.getNumOperands();
+  auto bounds = [&](const PeGen &pg, const std::vector<unsigned> &idx,
+                    int64_t &lo, int64_t &hi, int64_t &helpers) {
+    helpers = helperBytes(pg.code);
+    lo = pg.dataBytes + kPeMinOverhead;
+    hi = pg.dataBytes + kPeBaseBytes + pg.codeLines() * kPeBytesPerLine +
+         helpers + (pg.grp > 1 ? kPeGroupBytes : 0) + pg.extraCodeBytes();
+    // CEREBRASSTABLEHLO_GENERIC_DUMP=<file>: append every PE's region and
+    // its size estimate (written before the budget checks, so a region that
+    // does not fit can still be inspected).
+    if (const char *dump = std::getenv("CEREBRASSTABLEHLO_GENERIC_DUMP")) {
+      std::error_code ec;
+      llvm::raw_fd_ostream os(dump, ec, llvm::sys::fs::OF_Append);
+      if (!ec) {
+        os << "// ===== result";
+        for (unsigned i : idx)
+          os << " " << i;
+        os << (pg.grp > 1 ? " on " + std::to_string(pg.grp) + " ranks"
+                          : std::string())
+           << ": " << pg.dataBytes << " data bytes, " << pg.codeLines()
+           << " code lines, " << helpers << " helper bytes, " << lo << ".."
+           << hi << " PE bytes (links up to " << kPeLinkEnd << ")\n"
+           << pg.decls << pg.code;
       }
-    };
+    }
+  };
+  std::vector<int> cands;
+  if (forced >= 2)
+    cands.push_back(forced);
+  else
+    for (int p : {2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256,
+                  384, 512})
+      if (p <= maxRanks)
+        cands.push_back(p);
+  // The smallest group computing results `idx` whose ranks each fit; null
+  // (and why in `spErr`) when none does.
+  auto searchGroup = [&](const std::vector<unsigned> &idx,
+                         std::string &spErr) -> std::unique_ptr<PeGen> {
+    std::unique_ptr<PeGen> best;
+    // Under the link check (the simulator backend), should no group fit for
+    // sure: the one whose upper bound is lowest among those whose lower
+    // bound fits, cslc's link deciding.
+    std::unique_ptr<PeGen> linkBest;
+    int64_t linkHi = INT64_MAX, linkLo = 0;
+    std::vector<mlir::Value> extra;
+    for (size_t k = 1; k < idx.size(); ++k)
+      extra.push_back(ret.getOperand(idx[k]));
+    for (int P : cands) {
+      auto q = std::make_unique<PeGen>(ps, P);
+      std::string qe;
+      if (!q->run(body, ret.getOperand(idx[0]), qe, extra)) {
+        spErr = qe;
+        continue;
+      }
+      int64_t qlo, qhi, qh;
+      bounds(*q, idx, qlo, qhi, qh);
+      if (qhi <= kPeLinkEnd ||
+          (forced >= 2 && (linkMode ? qlo : qhi) <= kPeLinkEnd)) {
+        if (qhi > kPeLinkEnd)
+          llvm::errs() << "note: --stablehlo-to-fabric: result " << idx[0]
+                       << " needs " << qlo << " to " << qhi
+                       << " bytes on each of " << P
+                       << " ranks; cslc's link decides\n";
+        return q;
+      }
+      spErr = "on " + std::to_string(P) + " ranks each needs " + kb(qlo) +
+              " to " + kb(qhi) + " KB";
+      if (linkMode && forced < 2 && qlo <= kPeLinkEnd && qhi < linkHi) {
+        linkHi = qhi;
+        linkLo = qlo;
+        linkBest = std::move(q);
+      }
+    }
+    if (linkBest) {
+      llvm::errs() << "note: --stablehlo-to-fabric: result " << idx[0]
+                   << " needs " << linkLo << " to " << linkHi
+                   << " bytes on each of " << linkBest->grp
+                   << " ranks; cslc's link decides\n";
+      return linkBest;
+    }
+    return best;
+  };
+
+  // One PE per result where it fits (§3.4); the others need a group.
+  std::vector<std::unique_ptr<PeGen>> singles(nres);
+  std::vector<int64_t> los(nres, 0), his(nres, 0);
+  std::vector<unsigned> need;
+  for (unsigned i = 0; i < nres; ++i) {
+    if (forced >= 2) {
+      need.push_back(i);
+      continue;
+    }
     std::string e;
-    int64_t lo = 0, hi = 0, helpers = 0;
-    auto single = std::make_unique<PeGen>(ps);
-    bool singleOk = forced >= 2 ? false : single->run(body, ret.getOperand(i), e);
-    if (forced < 2 && !singleOk) {
+    singles[i] = std::make_unique<PeGen>(ps);
+    if (!singles[i]->run(body, ret.getOperand(i), e)) {
       err = e;
       return mlir::failure();
     }
-    if (singleOk)
-      bounds(*single, lo, hi, helpers);
-    if (forced >= 2 || hi > kPeLinkEnd) {
-      std::vector<int> cands;
-      if (forced >= 2)
-        cands.push_back(forced);
-      else
-        for (int p : {2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192,
-                      256, 384, 512})
-          if (p <= maxRanks)
-            cands.push_back(p);
-      std::string spErr;
-      std::unique_ptr<PeGen> best;
-      for (int P : cands) {
-        auto q = std::make_unique<PeGen>(ps, P);
-        std::string qe;
-        if (!q->run(body, ret.getOperand(i), qe)) {
-          spErr = qe;
+    int64_t h;
+    bounds(*singles[i], {i}, los[i], his[i], h);
+    if (his[i] > kPeLinkEnd && !cands.empty())
+      need.push_back(i);
+  }
+  // Results that need a group share one when it fits: their cones mostly
+  // overlap (the same loop, the same gathered cache), and one group runs
+  // the shared part once.
+  // Results are clustered when their cones share a big value (more than
+  // the replication threshold, so it would be stored split) or a loop /
+  // branch; results with disjoint cones keep their own, smaller, groups.
+  if (need.size() >= 2) {
+    std::vector<llvm::DenseSet<mlir::Operation *>> cones(need.size());
+    for (size_t k = 0; k < need.size(); ++k) {
+      std::vector<mlir::Value> work{ret.getOperand(need[k])};
+      while (!work.empty()) {
+        mlir::Value v = work.back();
+        work.pop_back();
+        mlir::Operation *def = v.getDefiningOp();
+        if (!def || !cones[k].insert(def).second)
           continue;
-        }
-        int64_t qlo, qhi, qh;
-        bounds(*q, qlo, qhi, qh);
-        if (qhi <= kPeLinkEnd || (forced >= 2 && (linkMode ? qlo : qhi) <=
-                                                     kPeLinkEnd)) {
-          if (qhi > kPeLinkEnd)
-            llvm::errs() << "note: --stablehlo-to-fabric: result " << i
-                         << " needs " << qlo << " to " << qhi
-                         << " bytes on each of " << P
-                         << " ranks; cslc's link decides\n";
-          best = std::move(q);
-          break;
-        }
-        spErr = "on " + std::to_string(P) + " ranks each needs " + kb(qlo) +
-                " to " + kb(qhi) + " KB";
+        forEachUse(def, [&](mlir::Value o) { work.push_back(o); });
       }
-      if (best) {
-        pes.push_back(std::move(best));
-        continue;
-      }
-      if (forced >= 2) {
-        err = "result " + std::to_string(i) + " on an SPMD group of " +
-              std::to_string(forced) + " ranks: " + spErr;
-        return mlir::failure();
-      }
-      std::string why =
-          cands.empty() ? std::string()
-                        : " Split across an SPMD group of up to " +
-                              std::to_string(cands.back()) + " ranks: " +
-                              spErr;
-      std::string sizes = kb(single->dataBytes) + " KB of buffers and " +
-                          kb(hi - single->dataBytes) +
+    }
+    auto shared = [&](mlir::Operation *op) {
+      if (op->getNumRegions() > 0)
+        return true;
+      for (mlir::Value r : op->getResults())
+        if (auto rt = mlir::dyn_cast<mlir::RankedTensorType>(r.getType()))
+          if (rt.hasStaticShape() && rt.getNumElements() > repMaxWords())
+            return true;
+      return false;
+    };
+    std::vector<size_t> root(need.size());
+    for (size_t k = 0; k < need.size(); ++k)
+      root[k] = k;
+    std::function<size_t(size_t)> find = [&](size_t k) {
+      return root[k] == k ? k : root[k] = find(root[k]);
+    };
+    for (size_t a = 0; a < need.size(); ++a)
+      for (size_t c = a + 1; c < need.size(); ++c)
+        for (mlir::Operation *op : cones[a])
+          if (cones[c].contains(op) && shared(op)) {
+            root[find(c)] = find(a);
+            break;
+          }
+    std::vector<unsigned> rest;
+    std::map<size_t, std::vector<unsigned>> clusters;
+    for (size_t k = 0; k < need.size(); ++k)
+      clusters[find(k)].push_back(need[k]);
+    for (auto &kv : clusters) {
+      std::string spErr;
+      std::unique_ptr<PeGen> g;
+      if (kv.second.size() >= 2)
+        g = searchGroup(kv.second, spErr);
+      if (g)
+        regions.push_back({std::move(g), kv.second});
+      else
+        rest.insert(rest.end(), kv.second.begin(), kv.second.end());
+    }
+    std::sort(rest.begin(), rest.end());
+    need = rest;
+  }
+  for (unsigned i : need) {
+    std::string spErr;
+    if (auto g = searchGroup({i}, spErr)) {
+      regions.push_back({std::move(g), {i}});
+      continue;
+    }
+    if (forced >= 2) {
+      err = "result " + std::to_string(i) + " on an SPMD group of " +
+            std::to_string(forced) + " ranks: " + spErr;
+      return mlir::failure();
+    }
+    std::string why = " Split across an SPMD group of up to " +
+                      std::to_string(cands.back()) + " ranks: " + spErr;
+    int64_t lo = los[i], hi = his[i];
+    PeGen &single = *singles[i];
+    std::string sizes = kb(single.dataBytes) + " KB of buffers and " +
+                        kb(hi - single.dataBytes) +
+                        " KB of code and runtime at most";
+    const char *how = "; the PE has 48 KB, 47 KB of it before the task "
+                      "table)";
+    if (lo > kPeLinkEnd) {
+      err = "result " + std::to_string(i) + " needs at least " + kb(lo) +
+            " KB on one PE (" + kb(single.dataBytes) + " KB of buffers" +
+            how + "." + why;
+      return mlir::failure();
+    }
+    if (!linkMode) {
+      err = "result " + std::to_string(i) + " may not fit on one PE (" +
+            kb(lo) + " to " + kb(hi) + " KB: " + sizes + how +
+            ". CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link lets cslc's link "
+            "decide." + why;
+      return mlir::failure();
+    }
+    llvm::errs() << "note: --stablehlo-to-fabric: result " << i << " needs "
+                 << lo << " to " << hi << " bytes on one PE (it links up to "
+                 << kPeLinkEnd << "); cslc's link decides\n";
+    regions.push_back({std::move(singles[i]), {i}});
+  }
+  for (unsigned i = 0; i < nres; ++i)
+    if (singles[i] && his[i] <= kPeLinkEnd)
+      regions.push_back({std::move(singles[i]), {i}});
+  // Regions without SPMD groups keep the single-PE error messages above
+  // for results over the bounds (cands empty: groups off).
+  for (unsigned i = 0; i < nres; ++i)
+    if (singles[i] && his[i] > kPeLinkEnd && cands.empty()) {
+      int64_t lo = los[i], hi = his[i];
+      PeGen &single = *singles[i];
+      std::string sizes = kb(single.dataBytes) + " KB of buffers and " +
+                          kb(hi - single.dataBytes) +
                           " KB of code and runtime at most";
       const char *how = "; the PE has 48 KB, 47 KB of it before the task "
                         "table)";
       if (lo > kPeLinkEnd) {
         err = "result " + std::to_string(i) + " needs at least " + kb(lo) +
-              " KB on one PE (" + kb(single->dataBytes) + " KB of buffers" +
-              how + (why.empty() ? "" : "." + why);
+              " KB on one PE (" + kb(single.dataBytes) + " KB of buffers" +
+              how;
         return mlir::failure();
       }
       if (!linkMode) {
         err = "result " + std::to_string(i) + " may not fit on one PE (" +
               kb(lo) + " to " + kb(hi) + " KB: " + sizes + how +
               ". CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link lets cslc's link "
-              "decide" + (why.empty() ? "" : "." + why);
+              "decide";
         return mlir::failure();
       }
       llvm::errs() << "note: --stablehlo-to-fabric: result " << i
                    << " needs " << lo << " to " << hi
                    << " bytes on one PE (it links up to " << kPeLinkEnd
                    << "); cslc's link decides\n";
+      regions.push_back({std::move(singles[i]), {i}});
     }
-    pes.push_back(std::move(single));
-  }
+  std::sort(regions.begin(), regions.end(),
+            [](const Region &a, const Region &b) { return a.res[0] < b.res[0]; });
 
   gWideIdx = false;
 
@@ -8977,12 +9425,13 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
     llvm::SmallVector<mlir::Attribute> ins, outs;
     for (size_t k = 0; k < argMeta.size(); ++k)
       ins.push_back(ioDict(argDtype[k], argMeta[k].second));
-    for (unsigned i = 0; i < pes.size(); ++i)
+    for (unsigned i = 0; i < nres; ++i)
       outs.push_back(ioDict(
           hostDtype(mlir::cast<mlir::RankedTensorType>(
                         ret.getOperand(i).getType())
                         .getElementType()),
-          pes[i]->grp > 1 ? pes[i]->outGT.shape : pes[i]->outT.shape));
+          mlir::cast<mlir::RankedTensorType>(ret.getOperand(i).getType())
+              .getShape()));
     program->setAttr("jax_inputs", b.getArrayAttr(ins));
     program->setAttr("jax_outputs", b.getArrayAttr(outs));
   }
@@ -9019,8 +9468,8 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
   };
 
   b.setInsertionPointToStart(&program.getBody().emplaceBlock());
-  for (unsigned i = 0; i < pes.size(); ++i) {
-    PeGen &pg = *pes[i];
+  for (Region &reg : regions) {
+    PeGen &pg = *reg.pg;
     auto rect = fab::RectOp::create(b, loc, mlir::TypeRange{},
                                       b.getDenseI64ArrayAttr({1, 1}),
                                       mlir::DenseI64ArrayAttr{});
@@ -9067,13 +9516,20 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
       operands.push_back(
           fab::DistOp::create(b, loc, dt, "in" + std::to_string(idx)));
     }
-    mlir::Type relt = pg.outT.et == ET::F32 ? (mlir::Type)b.getF32Type()
-                                            : (mlir::Type)b.getI32Type();
     // An i64 result leaves as two 32-bit words per element.
-    auto resDt = fab::DTensorType::get(
-        ctx, relt, {pg.outT.n * elemWords(pg.outT.et)}, {});
+    auto resType = [&](const TT &t) -> mlir::Type {
+      mlir::Type relt = t.et == ET::F32 ? (mlir::Type)b.getF32Type()
+                                        : (mlir::Type)b.getI32Type();
+      return fab::DTensorType::get(ctx, relt, {t.n * elemWords(t.et)}, {});
+    };
+    // Result 0 leaves through the stage output (Cout); further results of
+    // an SPMD group shared by several results through their own arrays,
+    // named in `csl_outs` for the composer to export.
+    llvm::SmallVector<mlir::Type> resTys{resType(pg.outT)};
+    for (const TT &t : pg.extraT)
+      resTys.push_back(resType(t));
     auto kernel = fab::KernelOp::create(b,
-        loc, mlir::TypeRange{resDt}, mlir::SymbolRefAttr::get(ctx, "fused"),
+        loc, mlir::TypeRange(resTys), mlir::SymbolRefAttr::get(ctx, "fused"),
         operands);
     kernel->setAttr("csl_decls", b.getStringAttr(pg.decls));
     kernel->setAttr("csl_body", b.getStringAttr(pg.code));
@@ -9081,9 +9537,22 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
       kernel->setAttr("spmd_ranks", b.getI64IntegerAttr(pg.grp));
       kernel->setAttr("spmd_in", b.getArrayAttr(spIn));
       kernel->setAttr("spmd_out", spmdDict(pg.outGT, pg.outPlc));
+      if (!pg.extraT.empty()) {
+        llvm::SmallVector<mlir::Attribute> outs, syms;
+        for (size_t k = 0; k < pg.extraT.size(); ++k) {
+          Plc p = pg.extraPlc[k];
+          p.norm();
+          outs.push_back(spmdDict(pg.extraGT[k], p));
+          syms.push_back(
+              b.getStringAttr("xout@@PE@@_" + std::to_string(k + 1)));
+        }
+        kernel->setAttr("spmd_outs", b.getArrayAttr(outs));
+        kernel->setAttr("csl_outs", b.getArrayAttr(syms));
+      }
     }
-    fab::CollectOp::create(b, loc, "out" + std::to_string(i),
-                             kernel.getResult(0));
+    for (size_t k = 0; k < reg.res.size(); ++k)
+      fab::CollectOp::create(b, loc, "out" + std::to_string(reg.res[k]),
+                             kernel.getResult(k));
     fab::YieldOp::create(b, loc);
   }
   return mlir::success();
