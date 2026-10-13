@@ -13,7 +13,8 @@ i8 / ui8 in i32 and wrapped. Checked here:
 - i8 / ui8 wraparound in add / multiply / subtract / negate / divide /
   shifts, saturating float -> i8 / ui8 converts, i32 -> i8 wrap, i32 ->
   bf16 beyond 2^24 (through f32, as XLA rounds it: twice).
-- bitcast_convert: ui8 -> f8E4M3FN, f8E4M3FN -> ui8, ui8 -> 2 x f4E2M1FN.
+- bitcast_convert: ui8 -> f8E4M3FN, f8E4M3FN -> ui8, ui8 -> 2 x f4E2M1FN;
+  f32 -> f4E2M1FN -> f32.
 - bf16 / f8E4M3FN / i8 / ui8 arguments and results across the host
   boundary.
 
@@ -201,23 +202,18 @@ func.func public @main(%a: tensor<6xi32>) -> tensor<12xf32> {
                                  np.int32))
     check("bitcast ui8 -> 2 x f4E2M1FN (low nibble first)", got[0], want[0])
 
-    # Rounding to f4E2M1FN is a typed error.
-    bad = """
-func.func public @main(%a: tensor<4xf32>) -> tensor<4xf32> {
-  %b = stablehlo.convert %a : (tensor<4xf32>) -> tensor<4xf4E2M1FN>
-  %c = stablehlo.convert %b : (tensor<4xf4E2M1FN>) -> tensor<4xf32>
-  return %c : tensor<4xf32>
+    # Rounding to f4E2M1FN (round to nearest even, saturating at 6, NaN to
+    # -0): it used to be a typed error, element_types_simulator_test.py
+    # covers it in full.
+    rt = """
+func.func public @main(%a: tensor<6xf32>) -> tensor<6xf32> {
+  %b = stablehlo.convert %a : (tensor<6xf32>) -> tensor<6xf4E2M1FN>
+  %c = stablehlo.convert %b : (tensor<6xf4E2M1FN>) -> tensor<6xf32>
+  return %c : tensor<6xf32>
 }"""
-    try:
-        wafer.client.compile_and_load(bad, [wafer])
-        print("  BAD convert to f4E2M1FN compiled")
-        failures += 1
-    except Exception as e:  # noqa: BLE001 - the plugin's typed error
-        ok = "f4E2M1FN" in str(e) and "not supported" in str(e)
-        print(f"  {'OK ' if ok else 'BAD'} convert to f4E2M1FN is a typed error")
-        if not ok:
-            print(f"      {str(e)[:300]}")
-            failures += 1
+    got, want = raw(rt, np.array([0.25, 0.75, 2.5, 5.0, 7.0, np.nan],
+                                 np.float32))
+    check("f32 -> f4E2M1FN -> f32", got[0], want[0])
 
     print(f"\n{'ALL OK' if failures == 0 else f'{failures} FAILED'}")
     return 0 if failures == 0 else 1
