@@ -432,12 +432,24 @@ std::string compile(const std::string &mlirSource,
   // effective usable width is W-4.
   std::string fabricDims =
       getEnvOr("CEREBRASSTABLEHLO_FABRIC_DIMS", "32,12");
-  int rc = runSubprocess(
-      {translateBin, mlirPath, "-o", cslDir, "--fabric-dims", fabricDims},
-      log);
+  // cslc runs next, so a region whose PE memory the importer cannot
+  // bound tightly enough is left to cslc's link to accept or refuse
+  // (DESIGN.md §3.4 "Memory"; CEREBRASSTABLEHLO_PE_MEMORY_CHECK=estimate
+  // makes the importer refuse it instead).
+  std::string peCheck = "CEREBRASSTABLEHLO_PE_MEMORY_CHECK=" +
+                        getEnvOr("CEREBRASSTABLEHLO_PE_MEMORY_CHECK", "link");
+  int rc = runSubprocess({"env", peCheck, translateBin, mlirPath, "-o", cslDir,
+                          "--fabric-dims", fabricDims},
+                         log);
   if (rc != 0)
     return "simulator: cerebrasstablehlo-translate failed (exit " +
            std::to_string(rc) + "):\n" + log;
+  // The importer's notes on regions left to the link.
+  std::string memNotes;
+  for (size_t p = log.find("note: --stablehlo-to-fabric:");
+       p != std::string::npos;
+       p = log.find("note: --stablehlo-to-fabric:", p + 1))
+    memNotes += log.substr(p, log.find('\n', p) - p) + "\n";
 
   // Step 3: read manifest.json to extract fabric_dims / fabric_offsets to
   // pass into cslc, and to extract input/output specs for execute.
@@ -498,9 +510,16 @@ std::string compile(const std::string &mlirSource,
            "--out out --arch wse3 --fabric-dims '" + fabDims +
            "' --fabric-offsets '" + fabOffs + "' --channels 1"},
       log);
-  if (rc != 0)
+  if (rc != 0) {
+    // A PE that does not fit is a typed error, not a link failure to dig
+    // out of the log.
+    size_t oom = log.find("ran out of PE memory");
+    if (oom != std::string::npos)
+      return "simulator: the program does not fit in PE memory (cslc: " +
+             log.substr(oom, log.find('\n', oom) - oom) + ")\n" + memNotes;
     return "simulator: cslc_driver failed (exit " + std::to_string(rc) +
            "):\n" + log;
+  }
 
   out.artifactDir = cslDir + "/out";
   out.manifestPath = manifestPath;

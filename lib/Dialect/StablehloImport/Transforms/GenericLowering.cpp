@@ -62,18 +62,95 @@ namespace stablehloimport {
 
 namespace {
 
-/// Data budget of one PE for the buffers a region allocates (inputs, scratch,
-/// result). The WSE PE has 48 KB of SRAM shared with code and the memcpy
-/// runtime; a region whose working set exceeds this is a typed error rather
-/// than a link failure deep inside cslc.
-constexpr int64_t kPeDataBudgetBytes = 40 * 1024;
-/// The whole PE: 48 KB holds the region's code and data, the prelude, the
-/// memcpy runtime and the task table. Code is estimated per CSL line
-/// (PeGen::codeLines; measured ~30 bytes/line on WSE-3 plus ~1.3 KB of
-/// helpers), runtime state at ~1.7 KB.
-constexpr int64_t kPeSramBytes = 48 * 1024;
-constexpr int64_t kCodeBytesPerLine = 30;
-constexpr int64_t kPeFixedBytes = 3 * 1024;
+/// PE memory (DESIGN.md §3.4, "Memory"; KNOWN_ISSUES §6). cslc lays a PE
+/// out as code, constants and .bss (the region's buffers, the host inputs
+/// it reads, the stage output, the memcpy runtime's state) from address 0,
+/// then the 1 KB task table at the next 1 KB boundary, which must end by
+/// 48 KB: a PE links exactly when its .bss ends at or below 47 KB
+/// (measured: a probe PE links with .bss ending at 48128 and fails with
+/// "ran out of PE memory" four bytes later).
+constexpr int64_t kPeLinkEnd = 47 * 1024;
+/// Everything on a PE besides the region's buffers is bounded from both
+/// sides, from the PEs of the tlaloc corpus compiled with cslc
+/// (tools/pe_size/calibrate.py; constants fitted there):
+///   - at least kPeMinOverhead bytes (the memcpy runtime, the composer's
+///     state and the smallest stage measured, minus a margin);
+///   - at most kPeBaseBytes + kPeBytesPerLine per statement line of the
+///     stage (PeGen::codeLines) + the measured size of each prelude
+///     helper, math function and compiler-rt routine it calls
+///     (PeHelperSizes.inc, tools/pe_size/helper_probes.py).
+/// A region whose lower bound does not fit is a typed error. One whose
+/// upper bound fits is accepted. In between, the importer cannot know:
+/// by default that is a typed error too, and with
+/// CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link (what the plugin's simulator
+/// backend sets, since it runs cslc next) the region is accepted with a
+/// note and cslc's link decides; the plugin reports a link that runs out
+/// of PE memory as a typed error.
+constexpr int64_t kPeMinOverhead = 3072;
+constexpr int64_t kPeBaseBytes = 5120;
+constexpr int64_t kPeBytesPerLine = 24;
+
+struct HelperSize {
+  const char *name;
+  int64_t first, more;
+};
+const HelperSize kHelperSizes[] = {
+#include "PeHelperSizes.inc"
+};
+
+/// Occurrences of `name(` in `code` not preceded by an identifier
+/// character or a dot.
+int64_t callSites(llvm::StringRef code, llvm::StringRef name) {
+  int64_t n = 0;
+  std::string pat = name.str() + "(";
+  for (size_t p = code.find(pat); p != llvm::StringRef::npos;
+       p = code.find(pat, p + 1)) {
+    char c = p ? code[p - 1] : ' ';
+    if (!std::isalnum((unsigned char)c) && c != '_' && c != '.')
+      ++n;
+  }
+  return n;
+}
+
+/// Measured bytes of the helpers, math functions and compiler-rt routines
+/// a stage's code calls. A helper's own callees are inside its measured
+/// size; one the stage also calls directly is counted again (an
+/// overestimate, never an underestimate). Operators are recognized from
+/// the text: ` / ` (an f32 or index divide), ` % ` (an index remainder),
+/// and any i64 value (i64 multiply and the i64 <-> f32 converts; i64
+/// divide, remainder and shifts are prelude helpers).
+int64_t helperBytes(llvm::StringRef code) {
+  auto get = [](llvm::StringRef nm) -> const HelperSize * {
+    for (const HelperSize &h : kHelperSizes)
+      if (nm == h.name)
+        return &h;
+    return nullptr;
+  };
+  int64_t total = 0;
+  for (const HelperSize &h : kHelperSizes) {
+    llvm::StringRef nm(h.name);
+    if (nm.starts_with("op:"))
+      continue;
+    if (int64_t n = callSites(code, nm))
+      total += h.first + (n - 1) * h.more;
+  }
+  auto op = [&](const char *nm) {
+    if (const HelperSize *h = get(nm))
+      total += h->first;
+  };
+  if (code.contains(" / ")) {
+    op("op:f32/");
+    op("op:i32/");
+  }
+  if (code.contains(" % "))
+    op("op:i32%");
+  if (code.contains("i64")) {
+    op("op:i64*");
+    op("op:i64->f32");
+    op("op:f32->i64");
+  }
+  return total;
+}
 
 /// The device word an element lives in: f32, i32, i64 (two 32-bit words on
 /// the host side), or i1 held as an i32 0 / 1.
@@ -4857,34 +4934,45 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
     // CEREBRASSTABLEHLO_GENERIC_DUMP=<file>: append every PE's region and
     // its size estimate (written before the budget checks, so a region that
     // does not fit can still be inspected).
+    const PeGen &pg = pes.back();
+    int64_t helpers = helperBytes(pg.code);
+    int64_t lo = pg.dataBytes + kPeMinOverhead;
+    int64_t hi = pg.dataBytes + kPeBaseBytes +
+                 pg.codeLines() * kPeBytesPerLine + helpers;
     if (const char *dump = std::getenv("CEREBRASSTABLEHLO_GENERIC_DUMP")) {
       std::error_code ec;
       llvm::raw_fd_ostream os(dump, ec, llvm::sys::fs::OF_Append);
       if (!ec)
-        os << "// ===== result " << i << ": " << pes.back().dataBytes
-           << " data bytes, " << pes.back().codeLines() << " code lines\n"
-           << pes.back().decls << pes.back().code;
+        os << "// ===== result " << i << ": " << pg.dataBytes
+           << " data bytes, " << pg.codeLines() << " code lines, "
+           << helpers << " helper bytes, " << lo << ".." << hi
+           << " PE bytes (links up to " << kPeLinkEnd << ")\n"
+           << pg.decls << pg.code;
     }
-    if (pes.back().dataBytes > kPeDataBudgetBytes) {
-      err = "result " + std::to_string(i) + " needs about " +
-            std::to_string(pes.back().dataBytes / 1024) +
-            " KB of buffers on one PE (budget " +
-            std::to_string(kPeDataBudgetBytes / 1024) +
-            " KB); the generic lowering keeps each result's computation on "
-            "a single PE";
+    auto kb = [](int64_t b) { return std::to_string((b + 1023) / 1024); };
+    std::string sizes = kb(pg.dataBytes) + " KB of buffers and " +
+                        kb(hi - pg.dataBytes) + " KB of code and runtime at most";
+    const char *how = "; the PE has 48 KB, 47 KB of it before the task "
+                      "table); the generic lowering keeps each result's "
+                      "computation on a single PE";
+    if (lo > kPeLinkEnd) {
+      err = "result " + std::to_string(i) + " needs at least " + kb(lo) +
+            " KB on one PE (" + kb(pg.dataBytes) + " KB of buffers" + how;
       return mlir::failure();
     }
-    int64_t codeBytes = pes.back().codeLines() * kCodeBytesPerLine;
-    if (pes.back().dataBytes + codeBytes + kPeFixedBytes > kPeSramBytes) {
-      err = "result " + std::to_string(i) + " needs about " +
-            std::to_string((pes.back().dataBytes + codeBytes + kPeFixedBytes) /
-                           1024) +
-            " KB on one PE (" + std::to_string(pes.back().dataBytes / 1024) +
-            " KB of buffers, ~" + std::to_string(codeBytes / 1024) +
-            " KB of code; the PE has " + std::to_string(kPeSramBytes / 1024) +
-            " KB); the generic lowering keeps each result's computation on "
-            "a single PE";
-      return mlir::failure();
+    if (hi > kPeLinkEnd) {
+      const char *mode = std::getenv("CEREBRASSTABLEHLO_PE_MEMORY_CHECK");
+      if (!mode || std::string(mode) != "link") {
+        err = "result " + std::to_string(i) + " may not fit on one PE (" +
+              kb(lo) + " to " + kb(hi) + " KB: " + sizes + how +
+              ". CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link lets cslc's link "
+              "decide";
+        return mlir::failure();
+      }
+      llvm::errs() << "note: --stablehlo-to-fabric: result " << i
+                   << " needs " << lo << " to " << hi
+                   << " bytes on one PE (it links up to " << kPeLinkEnd
+                   << "); cslc's link decides\n";
     }
   }
 
