@@ -69,21 +69,9 @@ bool parseFabricDims(llvm::StringRef s, int64_t &w, int64_t &h) {
   return w > 0 && h > 0;
 }
 
-// Extract (shape, element type) from a ranked tensor; returns false on
-// dynamic / unranked / unsupported types. S0 supports f32 only — anything
-// else loud-fails. Broader dtype support comes with the elementwise
-// allow-list in S1.
-bool extractRankedF32(mlir::Type t, std::vector<int64_t> &dims) {
-  auto rt = mlir::dyn_cast<mlir::RankedTensorType>(t);
-  if (!rt || !rt.hasStaticShape()) return false;
-  if (!rt.getElementType().isF32()) return false;
-  dims.assign(rt.getShape().begin(), rt.getShape().end());
-  return true;
-}
-
-// Same as above, but also accepts i32 (for `nn.Embed`'s integer
-// indices). Returns the element type the caller can branch on:
-// "f32" or "i32" (empty string on rejection).
+// Extract (shape, element type) from a static ranked tensor of f32, or of
+// i32 (for `nn.Embed`'s integer indices). Returns the element type the
+// caller can branch on: "f32" or "i32" (empty string on rejection).
 std::string extractRanked(mlir::Type t, std::vector<int64_t> &dims) {
   auto rt = mlir::dyn_cast<mlir::RankedTensorType>(t);
   if (!rt || !rt.hasStaticShape()) return "";
@@ -659,7 +647,7 @@ struct StablehloToFabricPass
     //   %15 = multiply(%14, %12)
     //   %16 = multiply(x, %15)      ← root
     auto tryMatchGeluTanh =
-        [&body](mlir::Operation *root) -> std::optional<PatternMatch> {
+        [](mlir::Operation *root) -> std::optional<PatternMatch> {
       auto isOp = [](mlir::Operation *op, llvm::StringRef name) {
         return op && op->getName().getStringRef() == name;
       };
@@ -1261,14 +1249,6 @@ struct StablehloToFabricPass
         [&](mlir::Operation *root) -> std::optional<PatternMatch> {
       auto isOp = [](mlir::Operation *op, llvm::StringRef name) {
         return op && op->getName().getStringRef() == name;
-      };
-      auto unwrap2bdToArg = [&](mlir::Value v) -> mlir::BlockArgument {
-        mlir::Operation *bd1 = v.getDefiningOp();
-        if (!isOp(bd1, "stablehlo.broadcast_in_dim"))
-          return mlir::BlockArgument();
-        mlir::Operation *bd0 = bd1->getOperand(0).getDefiningOp();
-        if (!isOp(bd0, "stablehlo.reshape")) return mlir::BlockArgument();
-        return mlir::dyn_cast<mlir::BlockArgument>(bd0->getOperand(0));
       };
       auto unwrap1bdToConst = [&](mlir::Value v) -> mlir::Operation * {
         mlir::Operation *bd = v.getDefiningOp();
@@ -3395,7 +3375,7 @@ struct StablehloToFabricPass
     mlir::OpBuilder b(ctx);
     b.setInsertionPointToStart(module.getBody());
 
-    auto program = b.create<cerebrashlo::fabric::ProgramOp>(
+    auto program = cerebrashlo::fabric::ProgramOp::create(b,
         loc, b.getDenseI64ArrayAttr({fabW, fabH}));
     b.setInsertionPointToStart(&program.getBody().emplaceBlock());
 
@@ -3434,7 +3414,7 @@ struct StablehloToFabricPass
 
     if (isIdentity) {
       // S0: single rect with one dist + one collect per arg, no kernel.
-      auto rect = b.create<cerebrashlo::fabric::RectOp>(
+      auto rect = cerebrashlo::fabric::RectOp::create(b,
           loc, /*results=*/mlir::TypeRange{},
           /*shape=*/b.getDenseI64ArrayAttr({1, 1}),
           /*origin=*/mlir::DenseI64ArrayAttr{});
@@ -3446,12 +3426,12 @@ struct StablehloToFabricPass
         auto dt = cerebrashlo::fabric::DTensorType::get(
             ctx, elt, argDims[i], /*layout=*/{});
         std::string inName = "in" + std::to_string(i);
-        auto dist = b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
+        auto dist = cerebrashlo::fabric::DistOp::create(b, loc, dt, inName);
         std::string outName = "out" + std::to_string(i);
-        b.create<cerebrashlo::fabric::CollectOp>(loc, outName,
+        cerebrashlo::fabric::CollectOp::create(b, loc, outName,
                                                  dist.getResult());
       }
-      b.create<cerebrashlo::fabric::YieldOp>(loc);
+      cerebrashlo::fabric::YieldOp::create(b, loc);
     } else {
       // S1: one rect per op. The composer (RouteInsertion pass) handles
       // cross-rect dataflow; each rect yields its kernel result if any
@@ -3487,10 +3467,11 @@ struct StablehloToFabricPass
         auto resDt = cerebrashlo::fabric::DTensorType::get(
             ctx, b.getF32Type(), p.resultDims, /*layout=*/{});
         // Yield iff some later rect consumes the result.
-        mlir::TypeRange rectResults = yieldResult
-                                          ? mlir::TypeRange{resDt}
-                                          : mlir::TypeRange{};
-        auto rect = b.create<cerebrashlo::fabric::RectOp>(
+        // Owned storage: a TypeRange over a braced list would dangle.
+        llvm::SmallVector<mlir::Type, 1> rectResults;
+        if (yieldResult)
+          rectResults.push_back(resDt);
+        auto rect = cerebrashlo::fabric::RectOp::create(b,
             loc, rectResults, b.getDenseI64ArrayAttr({1, 1}),
             mlir::DenseI64ArrayAttr{});
         // Save insertion point so we can return here for the next rect.
@@ -3536,7 +3517,7 @@ struct StablehloToFabricPass
                 ctx, elt, argDims[argIdx], /*layout=*/{});
             std::string inName = "in" + std::to_string(argIdx);
             auto dist =
-                b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
+                cerebrashlo::fabric::DistOp::create(b, loc, dt, inName);
             distByArgIdx[argIdx] = dist.getResult();
             operands.push_back(dist.getResult());
             continue;
@@ -3559,7 +3540,7 @@ struct StablehloToFabricPass
                 ctx, b.getF32Type(), argDims[synIdx], /*layout=*/{});
             std::string inName = "in" + std::to_string(synIdx);
             auto dist =
-                b.create<cerebrashlo::fabric::DistOp>(loc, dt, inName);
+                cerebrashlo::fabric::DistOp::create(b, loc, dt, inName);
             distByArgIdx[synIdx] = dist.getResult();
             operands.push_back(dist.getResult());
             continue;
@@ -3567,7 +3548,7 @@ struct StablehloToFabricPass
           operands.push_back(opToRectResult.lookup(def));
         }
         auto callee = mlir::SymbolRefAttr::get(ctx, p.kernelName);
-        auto kernel = b.create<cerebrashlo::fabric::KernelOp>(
+        auto kernel = cerebrashlo::fabric::KernelOp::create(b,
             loc, /*results=*/mlir::TypeRange{resDt}, callee, operands);
         if (!p.opKind.empty())
           kernel->setAttr("op_kind", b.getStringAttr(p.opKind));
@@ -3601,15 +3582,15 @@ struct StablehloToFabricPass
         // Emit a fabric.collect for each return-index this op feeds.
         for (unsigned ri : returnIdx) {
           std::string outName = "out" + std::to_string(ri);
-          b.create<cerebrashlo::fabric::CollectOp>(loc, outName,
+          cerebrashlo::fabric::CollectOp::create(b, loc, outName,
                                                    kernel.getResult(0));
         }
         // Yield iff a later rect needs this result.
         if (yieldResult)
-          b.create<cerebrashlo::fabric::YieldOp>(
+          cerebrashlo::fabric::YieldOp::create(b,
               loc, mlir::ValueRange{kernel.getResult(0)});
         else
-          b.create<cerebrashlo::fabric::YieldOp>(loc);
+          cerebrashlo::fabric::YieldOp::create(b, loc);
         if (yieldResult)
           opToRectResult[p.op] = rect.getResult(0);
       }

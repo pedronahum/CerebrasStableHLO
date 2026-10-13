@@ -3820,7 +3820,7 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
   b.setInsertionPointToStart(module.getBody());
   mlir::Location loc = entry.getLoc();
   auto program =
-      b.create<fab::ProgramOp>(loc, b.getDenseI64ArrayAttr({fabW, fabH}));
+      fab::ProgramOp::create(b, loc, b.getDenseI64ArrayAttr({fabW, fabH}));
   program->setAttr("num_jax_inputs", b.getI64IntegerAttr(ps.numArgs));
   program->setAttr("csl_prelude", b.getStringAttr(kPrelude));
   auto ioDict = [&](llvm::StringRef dtype, llvm::ArrayRef<int64_t> shape) {
@@ -3877,7 +3877,7 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
   b.setInsertionPointToStart(&program.getBody().emplaceBlock());
   for (unsigned i = 0; i < pes.size(); ++i) {
     PeGen &pg = pes[i];
-    auto rect = b.create<fab::RectOp>(loc, mlir::TypeRange{},
+    auto rect = fab::RectOp::create(b, loc, mlir::TypeRange{},
                                       b.getDenseI64ArrayAttr({1, 1}),
                                       mlir::DenseI64ArrayAttr{});
     mlir::OpBuilder::InsertionGuard guard(b);
@@ -3888,19 +3888,19 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
                                               : (mlir::Type)b.getI32Type();
       auto dt = fab::DTensorType::get(ctx, elt, {hostN(idx)}, {});
       operands.push_back(
-          b.create<fab::DistOp>(loc, dt, "in" + std::to_string(idx)));
+          fab::DistOp::create(b, loc, dt, "in" + std::to_string(idx)));
     }
     mlir::Type relt = pg.outT.et == ET::F32 ? (mlir::Type)b.getF32Type()
                                             : (mlir::Type)b.getI32Type();
     auto resDt = fab::DTensorType::get(ctx, relt, {pg.outT.n}, {});
-    auto kernel = b.create<fab::KernelOp>(
+    auto kernel = fab::KernelOp::create(b,
         loc, mlir::TypeRange{resDt}, mlir::SymbolRefAttr::get(ctx, "fused"),
         operands);
     kernel->setAttr("csl_decls", b.getStringAttr(pg.decls));
     kernel->setAttr("csl_body", b.getStringAttr(pg.code));
-    b.create<fab::CollectOp>(loc, "out" + std::to_string(i),
+    fab::CollectOp::create(b, loc, "out" + std::to_string(i),
                              kernel.getResult(0));
-    b.create<fab::YieldOp>(loc);
+    fab::YieldOp::create(b, loc);
   }
   return mlir::success();
 }
