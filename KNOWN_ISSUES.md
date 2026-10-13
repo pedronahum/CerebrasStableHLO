@@ -7,9 +7,9 @@ plugin, on the host interpreter and on the WSE simulator
 evidence is, why it happens and what a fix looks like. COVERAGE.md says what
 is supported; DESIGN.md §3.4 says how the generic lowering works.
 
-Snapshot: 2026-10-13, after the windowed-ops and narrow-types work. §2–§4
-are resolved (kept below for the record); §1 (scale) is what remains.
-Re-measure before relying on the numbers.
+Snapshot: 2026-10-13, after the element-types / chlo / hygiene stage. §2–§4,
+§7, §9 and §10 are resolved (kept below for the record); §1 (scale) is what
+remains, with §5, §6, §8 and §11. Re-measure before relying on the numbers.
 
 ## How to measure
 
@@ -24,6 +24,7 @@ under `$TLALOC_LANE_WORK` (default `~/.cache/tlaloc-cerebras-lane`).
 | `sim_classes.sh <dir> <Class>...` | tlaloc test classes on the simulator, one Gradle call each, then `results.py`. |
 | `results.py <dir>` | Per-class pass/fail/skip of JUnit XMLs, and each failure's first typed error. |
 | `regress.sh <dir>` | This repo's Python suites, host then simulator. |
+| `test/pe_quirks_simulator_test.py` | The PE arithmetic quirks and the cslc behaviours the generic prelude works around (§7), on one-PE CSL probes in `test/pe_probes/`. |
 
 Also: `test/stablehlo_text_compare.py <file> [seed]` runs any pretty-printed
 StableHLO on XLA:CPU and on the plugin; `CEREBRASSTABLEHLO_GENERIC_DUMP=<file>`
@@ -40,6 +41,7 @@ Measured so far (simulator, one Gradle call per class):
 | control flow (if/case, views) | 97 | unchanged; Linalg 0/11 |
 | f64 in f32, cholesky, triangular_solve, sort | 217 | + Linalg 8/11 (3 skip), Vmap 10/10, Rng 5/5, F64Grad 2/3 (1 skip) |
 | convolution, reduce_window, chlo gamma functions, bf16 / f8E4M3FN / i8 / ui8 | 256 | whole suite: 134 pass, 68 skip, 11 fail (Metal: 147 / 66 / 0) |
+| f16 / f8E5M2 / f4E2M1FN / i16 / i64 / unsigned, any index type, chlo ops, sin / cos reduction | 256 (the same 256: no tlaloc program uses the new types or ops) | 19 classes re-run (Rng, Lgamma/Digamma, Polygamma, TanAtan, NarrowFloat, Bf16, Fp8KvCache, MixedPrecision, Embedding, KvCacheWrite, Pooling, Conv, Flip, SessionI32Buffer, ShapePlumbing, F64Grad, F64Ops, PagedAttention, CerebrasSmoke): 37 pass, 1 skip, 0 fail, as before |
 
 Every failure is a typed importer error that names the op or limit; none
 measured so far is a wrong result. The 11 remaining failures are all §1:
@@ -118,7 +120,10 @@ encode/decode buffers at the plugin boundary (MetalHLO's
 **Done (dcf5fd5):** bf16, f8E4M3FN, i8 and ui8 (and f4E2M1FN inside a
 program) as above, rounded after every op that makes new values, matching
 XLA:CPU bit for bit on converts. f8E5M2, f16 and i16 are still typed
-errors (no tlaloc program uses them). tlaloc's Bf16 gradient probe needed
+errors (no tlaloc program uses them) — **done in 248ccb5** with i16,
+ui16, ui32, i64, ui64 and f4E2M1FN as a rounding target and at the host
+boundary (bit-exact against XLA:CPU: test/element_types_simulator_test.py,
+230 checks). tlaloc's Bf16 gradient probe needed
 `TestBackend.foldsConvertPairs = false` (tlaloc 563e0a45): like MetalHLO,
 the lowering never elides an f32 → bf16 → f32 pair.
 
@@ -152,16 +157,36 @@ programs that would fit. An underestimate still ends in a loud `cslc` link
 error ("ran out of PE memory"), so it is safe but wasteful. **Fix:** fit the
 estimate on more PEs, or read the real size back from `cslc` and retry.
 
-## 7. `sh_z` workarounds in the generic prelude
+## 7. `sh_z` workarounds and PE quirks — resolved
 
 The generic CSL prelude declares `export var sh_z: i16 = 0`. Loop bounds are
 written `N + sh_z` and store indices in loops `(idx) | sh_z`, so the compiler
 can't turn copies into `memmove` (the PE runtime has `memcpy` but no
-`memmove`: undefined-symbol link error) or unroll loops past PE memory. Don't
-remove either without re-running real tlaloc programs. The probe sources were
-in `build/probe1..7`, which is gitignored and may be gone. Recreate a probe
-before changing scalar arithmetic semantics, and test them on the simulator
-first.
+`memmove`: undefined-symbol link error) or unroll loops past PE memory. The
+probes behind this, and behind the prelude's scalar helpers, used to live in
+the gitignored `build/probe1..7`.
+
+- **Done (a199fb0):** `test/pe_quirks_simulator_test.py` compiles and runs
+  one-PE probes from `test/pe_probes/` in the cs_sdk VM (about 5 minutes):
+  - Without `sh_z` a window copied out of an array and back at runtime
+    offsets fails to link (`undefined symbol: memmove`); with it the result
+    is right.
+  - 24 small loop nests take 13688 bytes of PE code without `sh_z` in the
+    trip counts and 8196 with it.
+  - Canaries (the test fails if the PE stops showing them, i.e. a
+    workaround may have become unnecessary): float `!=` is false for a NaN;
+    signed `>>` by a runtime amount rounds toward zero (−7 >> 2 = −1);
+    f32 → i32 of NaN is INT_MAX; f32 → u32 and f32 → i64 saturate at
+    2^31 − 1 from 2^31 (found here; fixed in 248ccb5); `sin(1e5)` is
+    garbage (found here, see §11).
+  - The prelude's helpers on edge cases.
+- **Measured, not reproduced:** signed `/` and `%` on runtime operands
+  truncate correctly (7 % −2 = 1; the prelude's comment said −1), and
+  `math.log_f32` is within 1.7e-7 relative at 1 ± 2^−k and across
+  [0.6, 1.9]. The helpers (`sh_divi`, `sh_remi`, `sh_logf`) stay: they also
+  carry the spec's x / 0, INT_MIN / −1 and edge cases, and removing them
+  would change results without a measured gain. Run the test before
+  changing scalar semantics.
 
 ## 8. Conservative copies after loops
 
@@ -170,26 +195,56 @@ conservatively, so some in-place updates after a `while` fall back to a copy.
 This is correct but costs PE memory, which feeds §1. **Fix:** a precise
 liveness analysis over loop regions.
 
-## 9. Index types
+## 9. Index types — resolved
 
-gather, scatter, dynamic_slice and dynamic_update_slice take only `i32`
-indices; other index types fail at the type check. tlaloc emits `i32` today,
-and JAX with x64 would emit `i64`. **Fix:** convert indices to `i32` at
-import, clamped.
+gather, scatter, dynamic_slice and dynamic_update_slice took only `i32`
+indices. **Done (248ccb5):** any integer index type (i8 … i64, ui8 …
+ui64). The clamp reads ui32 / ui64 words as unsigned and i64 words whole,
+so an i64 index past 2^31 (or a ui32 one past 2^31) clamps to the top of
+the range as the spec says instead of wrapping; scatter drops such a
+window. Checked against XLA:CPU with `jax_enable_x64` for every index type
+on in-range, negative, past-the-end and extreme values
+(element_types_simulator_test.py).
 
 ## 10. Housekeeping
 
-- **Compiler warnings:** the generic lowering prints about 12
-  `-Wdeprecated-declarations` warnings for `builder.create<Op>(...)`. MLIR
-  now prefers `Op::create(builder, ...)`; `StablehloToFabric.cpp` uses the
-  same old style.
-- **CerebrasHLO lit:** `check-cerebras-hlo` is 75/76.
-  `Dialect/Fabric/row_replicated_graph.mlir` expects manifest shape `[64,24]`
-  and gets `[256,24]`. It was failing before this work started (not confirmed
-  by building the earlier commit), and may be related to the
-  `kGridCap` 8 → 16 change (cbff853).
+- **Compiler warnings — resolved (e2505d3):** the importer uses
+  `Op::create(builder, ...)` throughout; the build prints no
+  `-Wdeprecated-declarations` (nor the other warnings it had in
+  StablehloToFabric.cpp, among them a TypeRange over a temporary braced
+  list, `-Wdangling`).
+- **CerebrasHLO lit — resolved (CerebrasHLO 1d311aa, on
+  `full-model-milestone`):** `Dialect/Fabric/row_replicated_graph.mlir`
+  failed because the row-replicated composer multiplied the leading dim of
+  an already-global dtensor shape by the tile count (since 546e2b9, N-D
+  inputs/outputs), announcing [256,24] for a [64,24] tensor; the host
+  splits a "rows" tensor into T slabs of shape[0] / T. kGridCap (cbff853)
+  was unrelated. Fixed in the emitter; the test's expectation was right.
+  `check-cerebras-hlo` is 76/76, and `examples/p5_tiled_residual` runs on
+  the simulator (parity 1.9e-06).
 - **cs_sdk VM:** a filesystem-wide `find` inside the VM once wedged its
   `/Users` mount and `limactl shell`. It needed a VM stop/start (the first
   start attempt failed). Don't run broad finds in the VM.
 - **CerebrasHLO untracked files:** `.cache/` and
   `examples/p2_midchain_minimal/` are untracked and left as they were.
+- **cslc hangs:** a `cslc-driver` in the VM occasionally sits in
+  `futex_wait` with no CPU (three times in this stage, about one an hour
+  under continuous compiles). Killing that process
+  fails the one compile; rerun the test.
+
+## 11. Transcendental accuracy on the PE
+
+- **sin / cos — fixed (248ccb5):** the PE's `math.sin_f32` / `cos_f32`
+  return garbage (±1e32, ±inf) from |x| ~ 1e5 on; correct to ~1 ulp up to
+  1e4. `sine`, `cosine` and `tan` reduce |x| ≥ 1024 themselves. Below
+  1024 nothing changed.
+- **exp — open:** `math.exp_f32` drifts to ~54 ulps for large |x| (at
+  −64.5); about 2 ulps near 1. `exponential`, `logistic`, `tanh` and
+  `expm1` still use it (results within the suites' tolerances); the
+  prelude has an exp accurate to about an ulp (`sh_expf`), used by `sinh` /
+  `cosh` only. Switching `exponential` to it changes every program that
+  uses exp, so it needs a full tlaloc re-run first.
+- **chlo accuracy:** against XLA:CPU the chlo helpers are within 3 ulps,
+  except erfc (12 ulps) and sinh (8 ulps); see chlo_simulator_test.py.
+- **Still typed errors:** `chlo.bessel_i1e` (and other chlo ops JAX does
+  not emit as such), complex types.

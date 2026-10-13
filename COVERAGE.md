@@ -108,26 +108,26 @@ option `--stablehlo-to-fabric="lowering=..."`.
 
 | area | supported | notes |
 |---|---|---|
-| element types | `f32`, `f64` (computed in f32), `i32`, `i1`, `bf16`, `f8E4M3FN`, `i8`, `ui8`; `f4E2M1FN` inside a program | i1 lives on the device as 0/1 words; the plugin packs/unpacks host booleans. f64 is held and computed as f32 on the wafer (DESIGN.md §3.4): arguments narrowed to the nearest f32, results widened; an f64 constant f32 cannot hold (it would become ±inf or 0) and `bitcast_convert` of f64 are typed errors; `CEREBRASSTABLEHLO_F64=error` makes any f64 a typed error. bf16 / f8E4M3FN live in f32 words and i8 / ui8 in i32 words, rounded back to the type after every op that makes new values (elementwise inline; dots, reductions and convolutions accumulate wide and round once, as XLA does); rounding follows XLA's `convert` (ties to even, f8E4M3FN overflow → NaN, float → i8 / ui8 saturating). f4E2M1FN only comes from `bitcast_convert` of bytes and leaves through `convert`; rounding to it, and f4E2M1FN arguments / results, are typed errors. Anything else (f16, i16, i64, ui32, complex, …) is a typed error naming the type. |
+| element types | `f32`, `f64` (computed in f32), `bf16`, `f16`, `f8E4M3FN`, `f8E5M2`, `f4E2M1FN`, `i64`, `i32`, `i16`, `i8`, `ui64`, `ui32`, `ui16`, `ui8`, `i1` | i1 lives on the device as 0/1 words; the plugin packs/unpacks host booleans. f64 is held and computed as f32 on the wafer (DESIGN.md §3.4): arguments narrowed to the nearest f32, results widened; an f64 constant f32 cannot hold (it would become ±inf or 0) and `bitcast_convert` of f64 are typed errors; `CEREBRASSTABLEHLO_F64=error` makes any f64 a typed error. The narrow floats live in f32 words and i8 / ui8 / i16 / ui16 in i32 words, rounded back to the type after every op that makes new values (elementwise inline; dots, reductions and convolutions accumulate wide and round once, as XLA does); ui32 / ui64 hold the bit pattern of an i32 / i64 word and use unsigned divide / remainder / min / max / compare / convert; i64 is a 64-bit CSL word (two host words). Rounding follows XLA's `convert` (ties to even; bf16 / f16 / f8E5M2 overflow → ±inf, f8E4M3FN → NaN, f4E2M1FN saturates at 6 and NaN → −0; float → integer truncates and saturates, NaN → 0). Complex and other types are typed errors naming the type. |
 | shapes | any static rank, rank-0 included | zero-element tensors loud-fail |
 | constants | splat and dense, any shape | splats inline as scalars; dense constants become captured host inputs |
 | arithmetic | `add` `subtract` `multiply` `divide` `remainder` `maximum` `minimum` `power` `atan2` `negate` `abs` `sign` | integer ops wrap; integer `divide`/`remainder` by 0 give -1 / the dividend; `INT_MIN / -1` wraps; f32 min/max propagate NaN; f32 `remainder` is exact (fmod) |
-| bitwise | `and` `or` `xor` `not` `shift_left` `shift_right_logical` `shift_right_arithmetic` | i32 and i1; shifts ≥ 32 follow the spec |
-| math | `exponential` `log` `sqrt` `rsqrt` `sine` `cosine` `tan` `tanh` `logistic` `exponential_minus_one` `log_plus_one` `floor` `ceil` `is_finite` | f32; CSL `<math>` plus helpers in the program prelude |
-| special functions | `chlo.lgamma` `chlo.digamma` `chlo.polygamma` | prelude helpers expanded as XLA legalizes them (Lanczos with reflection; Hurwitz zeta by Euler–Maclaurin); poles, ±inf and NaN as XLA |
+| bitwise | `and` `or` `xor` `not` `shift_left` `shift_right_logical` `shift_right_arithmetic` `popcnt` `count_leading_zeros` | every integer type and i1; shifts by the width or more follow the spec; arithmetic shifts of unsigned types shift the bit pattern (XLA) |
+| math | `exponential` `log` `sqrt` `rsqrt` `sine` `cosine` `tan` `tanh` `logistic` `exponential_minus_one` `log_plus_one` `floor` `ceil` `round_nearest_even` `round_nearest_afz` `cbrt` `is_finite` | f32; CSL `<math>` plus helpers in the program prelude |
+| special functions | `chlo.lgamma` `chlo.digamma` `chlo.polygamma` `chlo.zeta` `chlo.erf` `chlo.erfc` `chlo.erf_inv` `chlo.asin` `chlo.acos` `chlo.atan` `chlo.sinh` `chlo.cosh` `chlo.asinh` `chlo.acosh` `chlo.atanh` `chlo.tan` `chlo.square` `chlo.conj` `chlo.next_after` `chlo.is_inf` `chlo.is_pos_inf` `chlo.is_neg_inf` `chlo.top_k` | prelude helpers expanded as XLA legalizes them (Lanczos with reflection; Hurwitz zeta by Euler–Maclaurin; erf / erfc rational fits, Giles' erf_inv, inverse trig / hyperbolic through atan2 / log1p / expm1); within a few f32 ulps of XLA:CPU; poles, ±inf and NaN as XLA. top_k orders floats in totalOrder, ties by index, as XLA. `chlo.bessel_i1e` is still a typed error |
 | logic | `compare` (FLOAT / SIGNED / UNSIGNED / TOTALORDER, all six directions) `select` `clamp` | TOTALORDER (f32) compares integer keys in IEEE totalOrder |
-| conversion | `convert` between every supported type; `bitcast_convert` f32 ↔ i32, i8 ↔ ui8, ui8 / i8 ↔ f8E4M3FN, ui8 / i8 → 2 × f4E2M1FN | float → i32 / i8 / ui8 truncates and saturates, NaN → 0; f32 ↔ f64 is the identity on the device; f32 → bf16 / f8E4M3FN bit-exact with XLA |
+| conversion | `convert` between every supported type; `bitcast_convert` f32 ↔ i32 / ui32, i64 ↔ ui64, ui16 / i16 ↔ f16 / bf16, ui8 / i8 ↔ f8E4M3FN / f8E5M2, i8 ↔ ui8, ui8 / i8 → 2 × f4E2M1FN | bit-exact with XLA:CPU (test/element_types_simulator_test.py, narrow_types_simulator_test.py); f32 ↔ f64 is the identity on the device |
 | shape | `iota` `broadcast_in_dim` `reshape` `transpose` `slice` `pad` (edge, negative, interior) `concatenate` `reverse` | `broadcast_in_dim` / `transpose` / `slice` are strided views read in place (no buffer) |
 | reduction | `reduce` over any set of axes, any number of operands | the body is compiled to scalar code (sum / max / min / argmax-style compare+select bodies all work); it may read scalars defined outside it |
 | sorting | `sort` along any dimension, any number of operands | stable insertion sort; the comparator runs as scalar code (JAX's TOTALORDER float comparator, FLOAT / SIGNED comparators, descending orders) |
 | linear algebra | `cholesky` (lower / upper) `triangular_solve` (left_side, lower, transpose_a NO_TRANSPOSE / TRANSPOSE / ADJOINT, unit_diagonal) | any batch dims; only the named triangle is read; cholesky zeroes the other triangle and returns an all-NaN matrix for a non-positive or NaN pivot (as XLA); LU / QR / eigh arrive as `while` loops over the ops in this table |
-| contraction | `dot_general` with any batching and contracting dimensions | f32 or i32, accumulated in the result type (bf16 / f8 in f32, rounded once) |
+| contraction | `dot_general` with any batching and contracting dimensions | float or integer, accumulated in the result's word (narrow floats in f32, rounded once; narrow integers wrapped once) |
 | windowed | `convolution` `reduce_window` | convolution: strides, padding (negative crops), lhs / rhs dilation, `window_reversal`, `feature_group_count`, `batch_group_count`, any layout, f32 or i32. reduce_window: N operands, base / window dilation, padding; a tap in the padding or a dilation hole is skipped (XLA's behaviour; the spec text would apply the body to the init value there, which differs only for a non-identity init) |
-| indexing | `gather` `scatter` `dynamic_slice` `dynamic_update_slice` | i32 indices. gather / dynamic_slice / dynamic_update_slice clamp the start into the operand; scatter drops an update window that does not fit (as XLA does); any scatter update computation (set, add, max, multi-operand); operand / index batching dims supported |
+| indexing | `gather` `scatter` `dynamic_slice` `dynamic_update_slice` | indices of any integer type (i8 … i64, ui8 … ui64; ui32 / ui64 read unsigned, i64 whole). gather / dynamic_slice / dynamic_update_slice clamp the start into the operand; scatter drops an update window that does not fit (as XLA does); any scatter update computation (set, add, max, multi-operand); operand / index batching dims supported |
 | control flow | `while` `if` `case` | rolled loops on the PE, static or data-dependent trip count; any condition and body the rest of this table covers, nested loops and branches, outer values read from regions; pass-through (loop-invariant) slots read their init in place; a case index outside [0, N) runs the last branch |
 
-Not yet: ops outside this table (e.g. `erf`, `popcnt`, `fft`, `rng`
-ops, `custom_call`) are typed errors naming the op. A result whose buffers
+Not yet: ops outside this table (e.g. `fft`, `rng` ops, `custom_call`,
+`chlo.bessel_i1e`) are typed errors naming the op. A result whose buffers
 exceed 40 KB, whose buffers plus estimated code exceed the 48 KB PE, or
 that touches a tensor of more than 2^15 - 1 elements is a typed error
 too (no cross-PE splitting yet).
@@ -223,14 +223,14 @@ the subset we support. Run `python test/flax_probe.py` to refresh.
 | `stablehlo.gather` / `stablehlo.scatter` | embedding lookup, indexed updates | pattern lowering: Flax Embed only; generic lowering: any |
 | `stablehlo.slice` / `stablehlo.concatenate` | sequence splitting, attention-head extraction | generic lowering (any rank) |
 | `stablehlo.iota` | range, mask construction | generic lowering |
-| `stablehlo.erf` | exact GELU | loud-fail |
+| `chlo.erf` | exact GELU | generic lowering |
 | multi-output return | `f(x) → (y1, y2)` | importer builds the fabric IR (one `fabric.collect` per return); CerebrasHLO's graph composer only emits one host output today. Loud-fail with workaround. |
 
 ## Dtype / shape limitations
 
 - **Pattern lowering: f32 only** (i32 only as Embed indices). The
-  generic lowering adds i32, i1, i8, ui8, bf16 and f8E4M3FN compute, and
-  f64 computed in f32. No f16 yet.
+  generic lowering adds every integer type up to 64 bits, i1, bf16, f16,
+  f8E4M3FN, f8E5M2 and f4E2M1FN compute, and f64 computed in f32.
 - **Static shapes only.** Dynamic shape ops (`stablehlo.dynamic_*`)
   loud-fail.
 - **No batching dims** on `dot_general`. Standard 2-D matmul only.
@@ -255,9 +255,11 @@ A new op for the generic lowering is one case in `PeGen::lowerOp` (or, for
 an elementwise op, `scalarExpr`) in
 `lib/Dialect/StablehloImport/Transforms/GenericLowering.cpp`; add it to
 `test/generic_lowering_simulator_test.py`. Check the PE's scalar
-semantics on the simulator first — float `!=` with NaN, `abs(-0.0)`,
-signed `%` and `>>` on negative operands and `log` next to 1 all differ
-from IEEE / two's complement (the prelude works around each).
+semantics on the simulator first — float `!=` with NaN, `abs(-0.0)`, signed `>>` by
+a runtime amount, f32 → i32 of NaN, f32 → u32 and f32 → i64 from 2^31
+all differ from IEEE / two's complement (the prelude works around each;
+`test/pe_quirks_simulator_test.py` checks the quirks are still there and
+the helpers right).
 
 A new pattern matcher lives entirely in
 `lib/Dialect/StablehloImport/Transforms/StablehloToFabric.cpp` — see

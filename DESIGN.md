@@ -133,8 +133,13 @@ the long tail of elementwise math — goes to a second lowering
   with the exact StableHLO edge-case semantics (NaN-propagating min/max,
   tanh, atan2, expm1, log1p, fmod, the saturating f32→i32 convert, integer
   division by zero, out-of-range shifts) are emitted once from the
-  program's `csl_prelude`.
-- **Device dtypes.** f32 and i32 as 32-bit words; i1 as 0/1 words. The
+  program's `csl_prelude`. `sine` / `cosine` / `tan` reduce arguments of
+  magnitude 1024 and up themselves (Payne–Hanek with a 96-bit window of
+  2/π): the PE's `sin` / `cos` return garbage (±1e32, ±inf) from about 1e5
+  on.
+- **Device dtypes.** f32 and i32 as 32-bit words, i64 as 64-bit CSL words
+  (two 32-bit words per element on the host side and in the composer's
+  buffers, read through an `[*]i64` pointer); i1 as 0/1 words. The
   host-visible dtype and shape of every argument and result ride on the
   program (`jax_inputs` / `jax_outputs` → `jax_meta.json`); the plugin packs
   and unpacks booleans and reports the real shapes.
@@ -177,13 +182,20 @@ the long tail of elementwise math — goes to a second lowering
   `memmove`, which the PE runtime lacks (link error). Every trip count is
   offset by, and every store index in a loop or-ed with, `sh_z` — an
   exported zero cslc cannot see through — so loops stay rolled and no
-  copy loop becomes a memcpy.
+  copy loop becomes a memcpy. `test/pe_quirks_simulator_test.py` keeps
+  both justified: without `sh_z` a window copied out of an array and back
+  at runtime offsets fails to link (`undefined symbol: memmove`), and 24
+  small loop nests take 67% more PE code (13.7 KB against 8.2 KB).
 - **Indexing.** `gather` and `dynamic_slice` clamp their start indices so
   the window stays inside the operand (the spec); `scatter` skips an
   update window that does not fit (XLA's choice — the spec leaves it to
   the implementation) and runs its update computation as scalar code,
   so set / add / max / multi-operand scatters share one path; operand and
-  index batching dimensions are supported. Indices are i32.
+  index batching dimensions are supported. Indices may be any integer
+  type (i8 … i64, ui8 … ui64): the clamp reads ui32 / ui64 words as
+  unsigned and i64 words whole, so an i64 index past 2^31 or a ui32 index
+  past 2^31 clamps to the top of the range, as the spec says, instead of
+  wrapping.
 - **Strided views.** `broadcast_in_dim`, `transpose` and `slice` allocate
   nothing: the result is a view `p[off + Σ i_d·stride_d]` of the
   operand's array (stride 0 on broadcast dimensions), and views of views
@@ -285,40 +297,78 @@ the long tail of elementwise math — goes to a second lowering
   MetalHLO's ChloExpansion) legalizes them: Lanczos (g = 7, nine terms)
   with the reflection formula below 0.5 for lgamma and digamma, and the
   Hurwitz zeta by Euler–Maclaurin (ten terms, then twelve Bernoulli
-  corrections) for polygamma n ≥ 1. Poles, ±inf and NaN follow XLA. Their
-  logs go through the prelude's `sh_logf` / `sh_log1pf`, which stay
-  relatively accurate next to 1 where the PE's `log` is not.
-- **Narrow element types** are computed in the device word of their family
-  and rounded back to the type after every op that makes new values:
-  - bf16, f8E4M3FN and f4E2M1FN live in f32 words holding values the type
-    represents exactly; i8 and ui8 in i32 words, sign- or zero-extended.
+  corrections) for polygamma n ≥ 1 (and `chlo.zeta` directly). Poles, ±inf
+  and NaN follow XLA. Their logs go through the prelude's `sh_logf` /
+  `sh_log1pf`, which use a series next to 1.
+  - The other chlo ops JAX emits are helpers too, each XLA's f32
+    expansion: `erf` (the rational approximation on [-4, 4]), `erfc`
+    (1 − erf below 1, then Cephes' two rational fits times exp(−x²)),
+    `erf_inv` (Giles' two polynomials), `asin` / `acos` / `atan` through
+    `atan2`, `sinh` / `cosh` (through an exp helper accurate to about an
+    ulp; the PE's `exp` drifts to ~50 ulps for large |x|), `asinh` /
+    `acosh` / `atanh` through `log1p`, `tan`, `square`, `conj` (real
+    types), `next_after`, and
+    `is_inf` / `is_pos_inf` / `is_neg_inf` by bit pattern. They match
+    XLA:CPU within 3 f32 ulps, erfc within 12 and sinh within 8 (the PE's
+    `exp` / `log` / `sin` differ from the CPU's in the last bits).
+  - `chlo.top_k` selects, per row, the largest element below the previous
+    pick in (key, −index) order: floats in IEEE totalOrder, unsigned
+    integers unsigned, ties by increasing index — XLA's order — with no
+    scratch buffer.
+  - `bessel_i1e` and the other chlo ops stay typed errors.
+- **Narrow, unsigned and 64-bit element types** are computed in the
+  device word of their family and rounded back to the type after every op
+  that makes new values:
+  - bf16, f16, f8E4M3FN, f8E5M2 and f4E2M1FN live in f32 words holding
+    values the type represents exactly; i8 / ui8 / i16 / ui16 in i32 words,
+    sign- or zero-extended.
+  - ui32 lives in an i32 word and ui64 in an i64 word as the bit pattern:
+    add, subtract, multiply, the bit operations and shifts are the signed
+    type's, and the ops that differ read the word as unsigned (divide and
+    remainder, min / max / clamp, compare without a `compare_type` or with
+    `UNSIGNED`, convert, sort / top_k keys, index clamping). i64 is a CSL
+    i64; i64 division, remainder and shifts go through helpers with the
+    spec's edge cases (x / 0 = −1, x % 0 = x, INT64_MIN / −1 wraps, shifts
+    of 64 or more).
   - Elementwise ops round their result in the same expression. Ops that
     accumulate (`dot_general`, `reduce`, `reduce_window`, `convolution`,
     the linear-algebra ops, a `scatter` combiner) and `iota` compute in
-    f32 / i32 and round each result element once at the end: XLA's
+    f32 / i32 / i64 and round each result element once at the end: XLA's
     convention for bf16 dots and reductions, and tlaloc's interpreter's
-    ("f32 accumulation, bf16 result"). Ops that only move or select values
+    ("f32 accumulation, bf16 result"); for the integers the result is the
+    same as wrapping every step. Ops that only move or select values
     (reshape, transposes, slices, gathers, dynamic slices, pad,
-    concatenate, sort, select, min / max, clamp, loops and branches) need
-    no rounding: their inputs are already representable. For +, −, ×, ÷
-    and sqrt, computing in f32 and rounding once gives the correctly
+    concatenate, sort, top_k, select, min / max, clamp, loops and branches)
+    need no rounding: their inputs are already representable. For +, −, ×,
+    ÷ and sqrt, computing in f32 and rounding once gives the correctly
     rounded narrow result: f32's 24-bit significand is at least 2p + 2 for
-    bf16 (p = 8) and f8E4M3FN (p = 4), so the double rounding is
-    innocuous.
-  - Rounding follows XLA's `convert`: to nearest, ties to even; bf16
-    overflows to ±inf; f8E4M3FN has no infinity, so a value rounding past
-    448 (and ±inf) becomes a NaN that keeps its sign; a float converts to
-    i8 / ui8 truncated and saturated, NaN to 0; integers wrap. i32 to bf16
-    goes through f32, as XLA does (so beyond 2^24 it rounds twice, like
-    XLA).
-  - `bitcast_convert` handles a byte (ui8 / i8) to f8E4M3FN and back, and a
-    byte to two f4E2M1FN values (low nibble first, the result gaining a
-    trailing dimension of 2). f4E2M1FN values can only come from such a
-    bitcast and leave through `convert`; anything that would have to round
-    to f4E2M1FN, and f4E2M1FN arguments or results, are typed errors.
-  - The plugin advertises PJRT BF16 / F8E4M3FN / S8 / U8 buffers and the
-    simulator backend converts them to and from 32-bit words around a run
-    (`jax_meta.json` dtypes `bf16`, `f8e4m3fn`, `i8`, `u8`). Values come
+    f16 (p = 11), bf16 (p = 8) and the f8 / f4 types, so the double
+    rounding is innocuous.
+  - Rounding follows XLA's `convert`: to nearest, ties to even; bf16, f16
+    and f8E5M2 overflow to ±inf; f8E4M3FN has no infinity, so a value
+    rounding past 448 (and ±inf) becomes a NaN that keeps its sign;
+    f4E2M1FN has neither, so it saturates at ±6 and a NaN becomes −0. A
+    float converts to an integer truncated and saturated, NaN to 0;
+    integers wrap. An integer converts to a narrow float through f32, as
+    XLA does (so an i32 / i64 beyond 2^24 rounds twice into bf16, like
+    XLA; for f16 and the f8 / f4 types such values overflow either way).
+  - The PE converts f32 to i64 (and to u32 / u64) wrongly from 2^31 to
+    2^32 — it saturates at 2^31 − 1 — and f32 to u32 saturates at 2^31 − 1
+    above that too (seen at 3e9 and 2^32); the prelude builds those
+    magnitudes from the float's bits
+    instead (`sh_fbig`), and `test/pe_quirks_simulator_test.py` checks the
+    quirk is still there.
+  - `bitcast_convert` handles 32-bit (f32 ↔ i32 / ui32), 64-bit
+    (i64 ↔ ui64) and 16- and 8-bit pairs through the bit pattern
+    (ui16 / i16 ↔ f16 / bf16, ui8 / i8 ↔ f8E4M3FN / f8E5M2), and a byte to
+    two f4E2M1FN values (low nibble first, the result gaining a trailing
+    dimension of 2).
+  - The plugin advertises PJRT BF16 / F16 / F8E4M3FN / F8E5M2 / F4E2M1FN
+    (one element per byte, as JAX hands sub-byte arrays over) / S8 / U8 /
+    S16 / U16 / U32 / S64 / U64 buffers. The simulator backend converts
+    the narrow ones to and from 32-bit words around a run (`jax_meta.json`
+    dtypes `bf16`, `f16`, `f8e4m3fn`, `f8e5m2`, `f4e2m1fn`, `i8`, `u8`,
+    `i16`, `u16`); `u32`, `i64` and `u64` travel byte for byte. Values come
     back exactly, since the device keeps them representable. Like
     MetalHLO, and unlike XLA's simplifier, the lowering never folds an
     f32 → bf16 → f32 convert pair; tlaloc's suite knows this as
