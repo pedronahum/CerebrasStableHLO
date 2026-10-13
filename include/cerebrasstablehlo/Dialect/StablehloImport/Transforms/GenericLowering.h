@@ -30,6 +30,15 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
                                  mlir::func::FuncOp entry, int64_t fabW,
                                  int64_t fabH, std::string &err);
 
+/// Replace every `stablehlo.composite` with the chlo op it names when the
+/// generic lowering implements that op, else with the body of its
+/// decomposition function; inline every `func.call` likewise; erase the
+/// private functions nothing refers to any more. Run it before MLIR's
+/// inliner, which drops private functions whose only references are a
+/// composite's attribute and does not inline bodies holding chlo ops.
+/// `--stablehlo-to-fabric` runs it first too.
+mlir::LogicalResult inlineComposites(mlir::ModuleOp module);
+
 } // namespace stablehloimport
 } // namespace cerebrasstablehlo
 

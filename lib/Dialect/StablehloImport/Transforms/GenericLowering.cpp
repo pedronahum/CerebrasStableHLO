@@ -34,6 +34,8 @@
 #include "cerebrashlo/Dialect/Fabric/IR/FabricTypes.h"
 
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/IRMapping.h"
+#include "mlir/IR/SymbolTable.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypes.h"
 
@@ -73,7 +75,9 @@ constexpr int64_t kPeSramBytes = 48 * 1024;
 constexpr int64_t kCodeBytesPerLine = 30;
 constexpr int64_t kPeFixedBytes = 3 * 1024;
 
-enum class ET { F32, I32, I1 };
+/// The device word an element lives in: f32, i32, i64 (two 32-bit words on
+/// the host side), or i1 held as an i32 0 / 1.
+enum class ET { F32, I32, I64, I1 };
 
 /// f64 is computed as f32 (DESIGN.md §3.4, "f64 on the wafer"): the PE has no
 /// double-precision arithmetic. An f64 tensor lives on the device as f32
@@ -85,90 +89,182 @@ bool f64AsF32() {
   return !(e && std::string(e) == "error");
 }
 
-/// Narrow element types (DESIGN.md §3.4, "Narrow types"): computed in the
-/// device word of their family and rounded back after every op that makes
-/// new values. bf16, f8E4M3FN and f4E2M1FN live in f32 words holding values
-/// the type can represent exactly; i8 / ui8 in i32 words holding the value
-/// sign- / zero-extended.
-enum class NK { None, BF16, F8E4M3FN, F4E2M1FN, I8, U8 };
+/// Element types that are not their device word (DESIGN.md §3.4, "Narrow
+/// types"): computed in the word of their family and rounded back after
+/// every op that makes new values.
+///   - bf16, f16, f8E4M3FN, f8E5M2 and f4E2M1FN live in f32 words holding
+///     values the type represents exactly;
+///   - i8 / ui8 / i16 / ui16 in i32 words holding the value sign- /
+///     zero-extended;
+///   - ui32 in an i32 word and ui64 in an i64 word holding the bit pattern:
+///     add, subtract, multiply and the bit operations are the same as for
+///     the signed type, and the ops that are not (divide, remainder,
+///     min / max, compare, convert) read the word as unsigned.
+enum class NK {
+  None,
+  BF16,
+  F16,
+  F8E4M3FN,
+  F8E5M2,
+  F4E2M1FN,
+  I8,
+  U8,
+  I16,
+  U16,
+  U32,
+  U64
+};
 
 NK nkOf(mlir::Type t) {
   if (t.isBF16())
     return NK::BF16;
+  if (t.isF16())
+    return NK::F16;
   if (mlir::isa<mlir::Float8E4M3FNType>(t))
     return NK::F8E4M3FN;
+  if (mlir::isa<mlir::Float8E5M2Type>(t))
+    return NK::F8E5M2;
   if (mlir::isa<mlir::Float4E2M1FNType>(t))
     return NK::F4E2M1FN;
-  if (auto it = mlir::dyn_cast<mlir::IntegerType>(t))
-    if (it.getWidth() == 8)
-      return it.isUnsigned() ? NK::U8 : NK::I8;
+  if (auto it = mlir::dyn_cast<mlir::IntegerType>(t)) {
+    bool u = it.isUnsigned();
+    switch (it.getWidth()) {
+    case 8:
+      return u ? NK::U8 : NK::I8;
+    case 16:
+      return u ? NK::U16 : NK::I16;
+    case 32:
+      return u ? NK::U32 : NK::None;
+    case 64:
+      return u ? NK::U64 : NK::None;
+    default:
+      break;
+    }
+  }
   return NK::None;
+}
+
+/// A float type held in f32 words other than f32 itself.
+bool isNarrowFloat(NK k) {
+  return k == NK::BF16 || k == NK::F16 || k == NK::F8E4M3FN ||
+         k == NK::F8E5M2 || k == NK::F4E2M1FN;
+}
+/// An integer narrower than its i32 word (sign- or zero-extended in it).
+bool isNarrowInt(NK k) {
+  return k == NK::I8 || k == NK::U8 || k == NK::I16 || k == NK::U16;
+}
+/// An unsigned integer that fills its word (the word holds the bit pattern).
+bool isWordUnsigned(NK k) { return k == NK::U32 || k == NK::U64; }
+/// Any unsigned integer type.
+bool isUnsignedInt(NK k) {
+  return k == NK::U8 || k == NK::U16 || k == NK::U32 || k == NK::U64;
 }
 
 std::optional<ET> etOf(mlir::Type t) {
   if (t.isF32() || (t.isF64() && f64AsF32()))
     return ET::F32;
-  if (t.isInteger(32))
-    return ET::I32;
   if (t.isInteger(1))
     return ET::I1;
-  switch (nkOf(t)) {
-  case NK::BF16:
-  case NK::F8E4M3FN:
-  case NK::F4E2M1FN:
-    return ET::F32;
-  case NK::I8:
-  case NK::U8:
-    return ET::I32;
-  case NK::None:
-    break;
+  if (auto it = mlir::dyn_cast<mlir::IntegerType>(t)) {
+    switch (it.getWidth()) {
+    case 8:
+    case 16:
+    case 32:
+      return ET::I32;
+    case 64:
+      return ET::I64;
+    default:
+      return std::nullopt;
+    }
   }
+  if (isNarrowFloat(nkOf(t)))
+    return ET::F32;
   return std::nullopt;
 }
 
-const char *cslTy(ET e) { return e == ET::F32 ? "f32" : "i32"; }
+const char *cslTy(ET e) {
+  return e == ET::F32 ? "f32" : e == ET::I64 ? "i64" : "i32";
+}
+/// The element types the generic lowering supports, for diagnostics.
+const char *kSupportedTypes =
+    "f32, f64 (computed in f32), bf16, f16, f8E4M3FN, f8E5M2, f4E2M1FN, "
+    "i64, i32, i16, i8, ui64, ui32, ui16, ui8 and i1";
+/// Bytes of one element on the device (and 32-bit words times four).
+int64_t elemBytes(ET e) { return e == ET::I64 ? 8 : 4; }
+/// 32-bit host words per element.
+int64_t elemWords(ET e) { return e == ET::I64 ? 2 : 1; }
+
 /// The host-visible dtype of a supported element type (jax_meta.json).
 std::string hostDtype(mlir::Type t) {
   if (t.isF64())
     return "f64";
   if (t.isF32())
     return "f32";
+  if (t.isInteger(1))
+    return "pred";
+  if (t.isSignlessInteger(64) || t.isSignedInteger(64))
+    return "i64";
   switch (nkOf(t)) {
   case NK::BF16:
     return "bf16";
+  case NK::F16:
+    return "f16";
   case NK::F8E4M3FN:
     return "f8e4m3fn";
+  case NK::F8E5M2:
+    return "f8e5m2";
   case NK::F4E2M1FN:
     return "f4e2m1fn";
   case NK::I8:
     return "i8";
   case NK::U8:
     return "u8";
+  case NK::I16:
+    return "i16";
+  case NK::U16:
+    return "u16";
+  case NK::U32:
+    return "u32";
+  case NK::U64:
+    return "u64";
   case NK::None:
     break;
   }
-  return t.isInteger(1) ? "pred" : "i32";
+  return "i32";
 }
 
-/// The scalar expression rounding `x` (a device word) to the narrow type:
-/// round-to-nearest-even for the floats (f8E4M3FN, which has no infinity,
-/// gives NaN past 448, as XLA's convert does), two's-complement wrap for the
-/// integers. Empty when the type has no rounding the device implements.
+/// The scalar expression rounding `x` (a device word) to the element type:
+/// round-to-nearest-even for the narrow floats (bf16, f16 and f8E5M2
+/// overflow to infinity; f8E4M3FN and f4E2M1FN have none: f8E4M3FN gives
+/// NaN past 448 and f4E2M1FN saturates at 6, as XLA's convert does),
+/// two's-complement wrap for the narrow integers. A type that is its word
+/// (or fills it, ui32 / ui64) needs nothing: `x` itself.
 std::string snapExpr(NK k, const std::string &x) {
   switch (k) {
   case NK::BF16:
     return "sh_rbf16(" + x + ")";
+  case NK::F16:
+    return "sh_rf16(" + x + ")";
   case NK::F8E4M3FN:
     return "sh_rf8e4m3(" + x + ")";
+  case NK::F8E5M2:
+    return "sh_rf8e5m2(" + x + ")";
+  case NK::F4E2M1FN:
+    return "sh_rf4e2m1(" + x + ")";
   case NK::I8:
     return "sh_wrapi8(" + x + ")";
   case NK::U8:
     return "(" + x + " & 0xff)";
-  case NK::F4E2M1FN:
+  case NK::I16:
+    return "sh_wrapi16(" + x + ")";
+  case NK::U16:
+    return "(" + x + " & 0xffff)";
+  case NK::U32:
+  case NK::U64:
   case NK::None:
     break;
   }
-  return "";
+  return x;
 }
 
 std::string typeStr(mlir::Type t) {
@@ -259,7 +355,11 @@ std::string sto(const std::string &arr, const std::string &idx) {
   return arr + "[(" + idx + ") | sh_z]";
 }
 
-std::string zeroOf(ET e) { return e == ET::F32 ? f32Lit(0.0f) : i32Lit(0); }
+std::string zeroOf(ET e) {
+  return e == ET::F32 ? f32Lit(0.0f)
+         : e == ET::I64 ? std::string("@as(i64, 0)")
+                        : i32Lit(0);
+}
 
 mlir::Attribute getAttr(mlir::Operation *op, llvm::StringRef name) {
   if (mlir::Attribute a = op->getAttr(name))
@@ -616,6 +716,465 @@ fn sh_f2isat(x: f32, lo: f32, hi: f32) i32 {
   if (x >= hi) { return @as(i32, hi); }
   return @as(i32, x);
 }
+fn sh_wrapi16(x: i32) i32 {
+  const lo = x & 0xffff;
+  if (lo >= 32768) { return lo - 65536; }
+  return lo;
+}
+fn sh_inf() f32 { return @bitcast(f32, @as(u32, 0x7f800000)); }
+// Round to nearest even onto a subnormal grid of step `st` (1 / `inv`, a
+// power of two, so both products are exact).
+fn sh_rneq(a: f32, inv: f32, st: f32) f32 {
+  const q = a * inv;
+  var lo = math.floor_f32(q);
+  const fr = q - lo;
+  if (fr > 0.5 or (fr == 0.5 and sh_nef(math.floor_f32(lo * 0.5) * 2.0, lo))) { lo = lo + 1.0; }
+  return lo * st;
+}
+fn sh_wsign(r: f32, b: u32) f32 { return @bitcast(f32, @bitcast(u32, r) | (b & 0x80000000)); }
+// f16: round to nearest even (subnormals are multiples of 2^-24); past
+// 65504 it rounds to infinity. NaN stays NaN.
+fn sh_rf16(x: f32) f32 {
+  if (sh_isnan(x)) { return x; }
+  const b = @bitcast(u32, x);
+  const ab = b & 0x7fffffff;
+  const a = @bitcast(f32, ab);
+  var r: f32 = 0.0;
+  if (a < 6.103515625e-05) { r = sh_rneq(a, 16777216.0, 5.9604644775390625e-08); }
+  else {
+    r = @bitcast(f32, (ab + 0xfff + ((ab >> 13) & 1)) & 0xffffe000);
+    if (r > 65504.0) { r = sh_inf(); }
+  }
+  return sh_wsign(r, b);
+}
+// f8E5M2: round to nearest even (subnormals are multiples of 2^-16); past
+// 57344 it rounds to infinity. A NaN stays NaN: one whose payload has
+// nothing in the two bits f8E5M2 keeps is made quiet.
+fn sh_rf8e5m2(x: f32) f32 {
+  if (sh_isnan(x)) {
+    const nb = @bitcast(u32, x);
+    if ((nb & 0x00600000) == 0) { return @bitcast(f32, nb | 0x00400000); }
+    return x;
+  }
+  const b = @bitcast(u32, x);
+  const ab = b & 0x7fffffff;
+  const a = @bitcast(f32, ab);
+  var r: f32 = 0.0;
+  if (a < 6.103515625e-05) { r = sh_rneq(a, 65536.0, 1.52587890625e-05); }
+  else {
+    r = @bitcast(f32, (ab + 0xfffff + ((ab >> 21) & 1)) & 0xffe00000);
+    if (r > 57344.0) { r = sh_inf(); }
+  }
+  return sh_wsign(r, b);
+}
+// f4E2M1FN (values 0, 0.5, 1, 1.5, 2, 3, 4, 6): round to nearest even and
+// saturate at 6 (the type has no infinity); a NaN becomes -0, as XLA's
+// convert gives it.
+fn sh_rf4e2m1(x: f32) f32 {
+  if (sh_isnan(x)) { return @bitcast(f32, @as(u32, 0x80000000)); }
+  const b = @bitcast(u32, x);
+  const ab = b & 0x7fffffff;
+  const a = @bitcast(f32, ab);
+  var r: f32 = 0.0;
+  if (a < 1.0) { r = sh_rneq(a, 2.0, 0.5); }
+  else {
+    r = @bitcast(f32, (ab + 0x1fffff + ((ab >> 22) & 1)) & 0xffc00000);
+    if (r > 6.0) { r = 6.0; }
+  }
+  return sh_wsign(r, b);
+}
+// The f32 value of an f16 bit pattern (the low 16 bits of `x`).
+fn sh_dec_f16(x: i32) f32 {
+  const u = @bitcast(u32, x) & 0xffff;
+  const e = (u >> 10) & 31;
+  const m = u & 1023;
+  var v: f32 = 0.0;
+  if (e == 0) { v = @as(f32, @bitcast(i32, m)) * 5.9604644775390625e-08; }
+  else if (e == 31) {
+    // A NaN keeps its payload (bitcasts round-trip): f16 m -> f32 m << 13.
+    if (m == 0) { v = sh_inf(); } else { return @bitcast(f32, 0x7f800000 | (m << 13) | ((u & 0x8000) << 16)); }
+  } else { v = @bitcast(f32, ((e + 112) << 23) | (m << 13)); }
+  if ((u & 0x8000) != 0) { return -v; }
+  return v;
+}
+// The f16 bit pattern (0..65535) of a value f16 represents exactly.
+fn sh_enc_f16(x: f32) i32 {
+  const b = @bitcast(u32, x);
+  const sg = (b >> 16) & 0x8000;
+  const a = b & 0x7fffffff;
+  if (a > 0x7f800000) {
+    var m = (a >> 13) & 1023;
+    if (m == 0) { m = 512; }
+    return @bitcast(i32, sg | 0x7c00 | m);
+  }
+  if (a == 0x7f800000) { return @bitcast(i32, sg | 0x7c00); }
+  var code: u32 = 0;
+  if (a >= 0x38800000) { code = (((a >> 23) - 112) << 10) | ((a >> 13) & 1023); }
+  else { code = @bitcast(u32, @as(i32, @bitcast(f32, a) * 16777216.0)); }
+  return @bitcast(i32, sg | code);
+}
+// The bf16 bit pattern of a value bf16 represents exactly (a NaN's payload
+// included).
+fn sh_enc_bf16(x: f32) i32 { return @bitcast(i32, @bitcast(u32, x) >> 16); }
+// The low 32 bits of a 64-bit word.
+fn sh_lo32(x: i64) i32 { return @bitcast(i32, @as(u32, @bitcast(u64, x) & 0xffffffff)); }
+// The PE converts f32 to i64 / u64 / u32 wrongly from 2^31 up to 2^32
+// (it saturates at 2^31 - 1; pe_quirks_simulator_test.py), so magnitudes
+// from 2^31 on are built from the float's bits: they are integers, the
+// significand shifted left by exponent - 23.
+fn sh_fbig(a: f32) u64 {
+  const b = @bitcast(u32, a) & 0x7fffffff;
+  return @as(u64, (b & 0x7fffff) | 0x800000) << @as(u64, (b >> 23) - 150);
+}
+// Float to i64: truncated, saturated, NaN to 0.
+fn sh_f2l(x: f32) i64 {
+  if (sh_isnan(x)) { return 0; }
+  if (x >= 9223372036854775808.0) { return 9223372036854775807; }
+  if (x <= -9223372036854775808.0) { return -9223372036854775807 - 1; }
+  if (sh_absf(x) < 2147483648.0) { return @as(i64, @as(i32, x)); }
+  const v = @bitcast(i64, sh_fbig(x));
+  if (x < 0.0) { return 0 - v; }
+  return v;
+}
+// Float to ui64 (the bit pattern in an i64 word), as sh_f2l but saturated
+// to [0, 2^64 - 1].
+fn sh_f2ul(x: f32) i64 {
+  if (sh_isnan(x) or x <= 0.0) { return 0; }
+  if (x >= 18446744073709551616.0) { return -1; }
+  if (x < 2147483648.0) { return @as(i64, @as(i32, x)); }
+  return @bitcast(i64, sh_fbig(x));
+}
+// Float to ui32 (the bit pattern in an i32 word), saturated to
+// [0, 2^32 - 1], NaN to 0.
+fn sh_f2u32(x: f32) i32 {
+  if (sh_isnan(x) or x <= 0.0) { return 0; }
+  if (x >= 4294967296.0) { return -1; }
+  if (x < 2147483648.0) { return @as(i32, x); }
+  return sh_lo32(@bitcast(i64, sh_fbig(x)));
+}
+fn sh_u32tol(x: i32) i64 { return @as(i64, @bitcast(u32, x)); }
+fn sh_u32tof(x: i32) f32 { return @as(f32, sh_u32tol(x)); }
+fn sh_u64tof(x: i64) f32 { return @as(f32, @bitcast(u64, x)); }
+// ui32 division and remainder on the bit pattern; x / 0 is all ones and
+// x % 0 is x (XLA).
+fn sh_divu(a: i32, b: i32) i32 {
+  if (b == 0) { return -1; }
+  return @bitcast(i32, @bitcast(u32, a) / @bitcast(u32, b));
+}
+fn sh_remu(a: i32, b: i32) i32 {
+  if (b == 0) { return a; }
+  return @bitcast(i32, @bitcast(u32, a) % @bitcast(u32, b));
+}
+fn sh_ltu(a: i32, b: i32) bool { return @bitcast(u32, a) < @bitcast(u32, b); }
+// i64: x / 0 is -1, x % 0 is x, INT64_MIN / -1 wraps to INT64_MIN (XLA).
+fn sh_divl(a: i64, b: i64) i64 {
+  if (b == 0) { return -1; }
+  if (b == -1) { return 0 - a; }
+  return a / b;
+}
+fn sh_reml(a: i64, b: i64) i64 {
+  if (b == 0) { return a; }
+  if (b == -1) { return 0; }
+  return a % b;
+}
+fn sh_divul(a: i64, b: i64) i64 {
+  if (b == 0) { return -1; }
+  return @bitcast(i64, @bitcast(u64, a) / @bitcast(u64, b));
+}
+fn sh_remul(a: i64, b: i64) i64 {
+  if (b == 0) { return a; }
+  return @bitcast(i64, @bitcast(u64, a) % @bitcast(u64, b));
+}
+fn sh_ltul(a: i64, b: i64) bool { return @bitcast(u64, a) < @bitcast(u64, b); }
+fn sh_shll(a: i64, b: i64) i64 {
+  if (b < 0 or b >= 64) { return 0; }
+  return @bitcast(i64, @bitcast(u64, a) << @as(u64, b));
+}
+fn sh_shrll(a: i64, b: i64) i64 {
+  if (b < 0 or b >= 64) { return 0; }
+  return @bitcast(i64, @bitcast(u64, a) >> @as(u64, b));
+}
+fn sh_shral(a: i64, b: i64) i64 {
+  if (b < 0 or b >= 64) {
+    if (a < 0) { return -1; }
+    return 0;
+  }
+  if (a < 0) { return ~@bitcast(i64, @bitcast(u64, ~a) >> @as(u64, b)); }
+  return @bitcast(i64, @bitcast(u64, a) >> @as(u64, b));
+}
+fn sh_absl(a: i64) i64 {
+  if (a < 0) { return 0 - a; }
+  return a;
+}
+fn sh_signl(a: i64) i64 {
+  if (a > 0) { return 1; }
+  if (a < 0) { return -1; }
+  return 0;
+}
+// A start index clamped into [0, hi] from any integer index type: i64 and
+// ui64 (the bit pattern) words, and ui32 words (the bit pattern).
+fn sh_clampl(x: i64, hi: i32) i32 {
+  if (x < 0) { return 0; }
+  if (x > @as(i64, hi)) { return hi; }
+  return @as(i32, x);
+}
+fn sh_clampul(x: i64, hi: i32) i32 {
+  if (@bitcast(u64, x) > @as(u64, hi)) { return hi; }
+  return @as(i32, x);
+}
+fn sh_clampu(x: i32, hi: i32) i32 {
+  if (@bitcast(u32, x) > @bitcast(u32, hi)) { return hi; }
+  return x;
+}
+fn sh_popcnt(x: i64) i64 {
+  var u = @bitcast(u64, x);
+  var c: i64 = 0;
+  while (u != 0) {
+    c = c + @as(i64, u & 1);
+    u = u >> 1;
+  }
+  return c;
+}
+fn sh_clz(x: i64, w: i64) i64 {
+  var u = @bitcast(u64, x);
+  var c: i64 = w;
+  while (u != 0) {
+    c = c - 1;
+    u = u >> 1;
+  }
+  return c;
+}
+// round_nearest_afz / round_nearest_even on f32 (|x| >= 2^23 is integral).
+fn sh_roundafz(x: f32) f32 {
+  const a = sh_absf(x);
+  if (!(a < 8388608.0)) { return x; }
+  // a - floor(a) is exact; a + 0.5 would round (0.49999997 + 0.5 is 1).
+  var r = math.floor_f32(a);
+  if (a - r >= 0.5) { r = r + 1.0; }
+  return sh_wsign(r, @bitcast(u32, x));
+}
+fn sh_roundeven(x: f32) f32 {
+  const a = sh_absf(x);
+  if (!(a < 8388608.0)) { return x; }
+  return sh_wsign(sh_rneq(a, 1.0, 1.0), @bitcast(u32, x));
+}
+fn sh_cbrtf(x: f32) f32 {
+  const a = sh_absf(x);
+  if (a == 0.0 or !sh_isfin(x)) { return x; }
+  var y = math.exp_f32(sh_logf(a) * 0.3333333333333333);
+  y = y - (y * y * y - a) / (3.0 * y * y);
+  return sh_wsign(y, @bitcast(u32, x));
+}
+// sin / cos with a correct argument reduction. The PE's math.sin_f32 /
+// cos_f32 are accurate up to |x| ~ 1e4 but return garbage (+-1e32, +-inf)
+// from about 1e5 on (pe_quirks_simulator_test.py), so from |x| >= 1024 the
+// argument is reduced here: Payne-Hanek with a 96-bit window of 2/pi
+// (0xa2f9836e4e441529fc2757d1f534ddc0db6295993c439041 ...) picked by the
+// exponent, an exact fixed-point product, then the PE's functions on the
+// remainder in [-pi/4, pi/4] (the reduction of ARM's optimized-routines).
+const sh_ipio4 = [24]u32 {
+  0xa2, 0xa2f9, 0xa2f983, 0xa2f9836e, 0xf9836e4e, 0x836e4e44, 0x6e4e4415,
+  0x4e441529, 0x441529fc, 0x1529fc27, 0x29fc2757, 0xfc2757d1, 0x2757d1f5,
+  0x57d1f534, 0xd1f534dd, 0xf534ddc0, 0x34ddc0db, 0xddc0db62, 0xc0db6295,
+  0xdb629599, 0x6295993c, 0x95993c43, 0x993c4390, 0x3c439041 };
+// |x| >= 2 (as bits): returns the remainder in [-pi/4, pi/4] and sets
+// sh_quad to the quadrant (0..3) of |x|.
+var sh_quad: u32 = 0;
+fn sh_rpio2(xb: u32) f32 {
+  const k: u32 = (xb >> 26) & 15;
+  const shift: u64 = @as(u64, (xb >> 23) & 7);
+  const m: u64 = @as(u64, (xb & 0xffffff) | 0x800000) << shift;
+  const r0: u64 = (m * @as(u64, sh_ipio4[k])) & 0xffffffff;
+  const r1: u64 = m * @as(u64, sh_ipio4[k + 4]);
+  const r2: u64 = m * @as(u64, sh_ipio4[k + 8]);
+  var r: u64 = (r2 >> 32) | (r0 << 32);
+  r = r + r1;
+  const n: u64 = (r + 2305843009213693952) >> 62;
+  r = r - (n << 62);
+  sh_quad = @as(u32, n & 3);
+  return @as(f32, @bitcast(i64, r)) * 3.4061215800865545e-19;
+}
+fn sh_sinf(x: f32) f32 {
+  if (!sh_isfin(x)) { return sh_nan(); }
+  const xb = @bitcast(u32, x);
+  if ((xb & 0x7fffffff) < 0x44800000) { return math.sin_f32(x); }
+  const r = sh_rpio2(xb & 0x7fffffff);
+  var v: f32 = 0.0;
+  if (sh_quad == 0) { v = math.sin_f32(r); }
+  else if (sh_quad == 1) { v = math.cos_f32(r); }
+  else if (sh_quad == 2) { v = -math.sin_f32(r); }
+  else { v = -math.cos_f32(r); }
+  if (x < 0.0) { return -v; }
+  return v;
+}
+fn sh_cosf(x: f32) f32 {
+  if (!sh_isfin(x)) { return sh_nan(); }
+  const xb = @bitcast(u32, x);
+  if ((xb & 0x7fffffff) < 0x44800000) { return math.cos_f32(x); }
+  const r = sh_rpio2(xb & 0x7fffffff);
+  if (sh_quad == 0) { return math.cos_f32(r); }
+  if (sh_quad == 1) { return -math.sin_f32(r); }
+  if (sh_quad == 2) { return -math.cos_f32(r); }
+  return math.sin_f32(r);
+}
+// exp with a two-part ln 2 reduction and a degree-7 Taylor polynomial on
+// |r| <= ln2 / 2 (about 1 ulp). The PE's math.exp_f32 drifts to ~50 ulps
+// for large |x| (pe_quirks_simulator_test.py); sinh / cosh use this one.
+fn sh_expf(x: f32) f32 {
+  if (sh_isnan(x)) { return x; }
+  if (x > 88.72284) { return sh_inf(); }
+  if (x < -103.97208) { return 0.0; }
+  const n = math.floor_f32(x * 1.4426950408889634 + 0.5);
+  const r = (x - n * 0.693145751953125) - n * 1.4286067653302e-06;
+  const p = 1.0 + r * (1.0 + r * (0.5 + r * (0.16666666666666666 + r *
+      (0.041666666666666664 + r * (0.008333333333333333 + r *
+      (0.001388888888888889 + r * 0.0001984126984126984))))));
+  var k = @as(i32, n);
+  var v = p;
+  if (k > 127) { v = v * 1.7014118346046923e+38; k = k - 127; }
+  if (k < -100) { v = v * 7.888609052210118e-31; k = k + 100; }
+  return v * @bitcast(f32, @bitcast(u32, (k + 127) << 23));
+}
+// chlo special functions, expanded as XLA's chlo-to-stablehlo legalization
+// does for f32: erf (rational approximation on [-4, 4]), erfc (1 - erf
+// below 1, then Cephes' erfc), erf_inv (Giles), the inverse trigonometric
+// and hyperbolic functions through atan2, log1p and expm1.
+fn sh_erff(xx: f32) f32 {
+  if (sh_isnan(xx)) { return xx; }
+  var x = xx;
+  if (x > 4.0) { x = 4.0; }
+  if (x < -4.0) { x = -4.0; }
+  const z = x * x;
+  var p: f32 = -2.72614225801306e-10;
+  p = p * z + 2.77068142495902e-08;
+  p = p * z - 2.10102402082508e-06;
+  p = p * z - 5.69250639462346e-05;
+  p = p * z - 7.34990630326855e-04;
+  p = p * z - 2.95459980854025e-03;
+  p = p * z - 1.60960333262415e-02;
+  var q: f32 = -1.45660718464996e-05;
+  q = q * z - 2.13374055278905e-04;
+  q = q * z - 1.68282697438203e-03;
+  q = q * z - 7.37332916720468e-03;
+  q = q * z - 1.42647390514189e-02;
+  return x * p / q;
+}
+fn sh_erfcf(x: f32) f32 {
+  if (sh_isnan(x)) { return x; }
+  const ax = sh_absf(x);
+  if (ax < 1.0) { return 1.0 - sh_erff(x); }
+  const z = -x * x;
+  const q = 1.0 / ax;
+  const y = q * q;
+  var p: f32 = 0.0;
+  if (ax < 2.0) {
+    p = 2.326819970068386e-2;
+    p = p * y - 1.387039388740657e-1;
+    p = p * y + 3.687424674597105e-1;
+    p = p * y - 5.824733027278666e-1;
+    p = p * y + 6.210004621745983e-1;
+    p = p * y - 4.944515323274145e-1;
+    p = p * y + 3.404879937665872e-1;
+    p = p * y - 2.741127028184656e-1;
+    p = p * y + 5.638259427386472e-1;
+  } else {
+    p = -1.047766399936249e+1;
+    p = p * y + 1.297719955372516e+1;
+    p = p * y - 7.495518717768503e+0;
+    p = p * y + 2.921019019210786e+0;
+    p = p * y - 1.015265279202700e+0;
+    p = p * y + 4.218463358204948e-1;
+    p = p * y - 2.820767439740514e-1;
+    p = p * y + 5.641895067754075e-1;
+  }
+  var r = math.exp_f32(z) * q * p;
+  if (z < -88.72283905206835) { r = 0.0; }
+  if (x < 0.0) { return 2.0 - r; }
+  return r;
+}
+fn sh_erfinvf(x: f32) f32 {
+  if (sh_isnan(x)) { return x; }
+  const ax = sh_absf(x);
+  if (ax > 1.0) { return sh_nan(); }
+  if (ax == 1.0) { return x * sh_inf(); }
+  var w = -sh_log1pf(-x * x);
+  var p: f32 = 0.0;
+  if (w < 5.0) {
+    w = w - 2.5;
+    p = 2.81022636e-08;
+    p = 3.43273939e-07 + p * w;
+    p = -3.5233877e-06 + p * w;
+    p = -4.39150654e-06 + p * w;
+    p = 0.00021858087 + p * w;
+    p = -0.00125372503 + p * w;
+    p = -0.00417768164 + p * w;
+    p = 0.246640727 + p * w;
+    p = 1.50140941 + p * w;
+  } else {
+    w = math.sqrt_f32(w) - 3.0;
+    p = -0.000200214257;
+    p = 0.000100950558 + p * w;
+    p = 0.00134934322 + p * w;
+    p = -0.00367342844 + p * w;
+    p = 0.00573950773 + p * w;
+    p = -0.0076224613 + p * w;
+    p = 0.00943887047 + p * w;
+    p = 1.00167406 + p * w;
+    p = 2.83297682 + p * w;
+  }
+  return p * x;
+}
+fn sh_asinf(x: f32) f32 {
+  return 2.0 * sh_atan2f(x, 1.0 + math.sqrt_f32((1.0 - x) * (1.0 + x)));
+}
+fn sh_acosf(x: f32) f32 {
+  if (x == -1.0) { return 3.14159265358979; }
+  return 2.0 * sh_atan2f(math.sqrt_f32((1.0 - x) * (1.0 + x)), 1.0 + x);
+}
+fn sh_sinhf(x: f32) f32 {
+  if (sh_absf(x) < 1.0) {
+    const e = sh_expm1f(x);
+    return 0.5 * (e + e / (e + 1.0));
+  }
+  return sh_expf(x - 0.6931471805599453) - sh_expf(-x - 0.6931471805599453);
+}
+fn sh_coshf(x: f32) f32 {
+  return sh_expf(x - 0.6931471805599453) + sh_expf(-x - 0.6931471805599453);
+}
+fn sh_asinhf(x: f32) f32 {
+  if (sh_isnan(x) or sh_isinf(x)) { return x; }
+  const a = sh_absf(x);
+  var r: f32 = 0.0;
+  if (a >= 1.8446744073709552e+19) { r = sh_logf(a) + 0.6931471805599453; }
+  else if (a <= 1.0) {
+    const z = a * a;
+    r = sh_log1pf(a + z / (1.0 + math.sqrt_f32(1.0 + z)));
+  } else { r = sh_logf(a + math.sqrt_f32(a * a + 1.0)); }
+  return sh_wsign(r, @bitcast(u32, x));
+}
+fn sh_acoshf(x: f32) f32 {
+  if (sh_isnan(x)) { return x; }
+  if (x < 1.0) { return sh_nan(); }
+  if (x >= 1.8446744073709552e+19) { return sh_logf(x) + 0.6931471805599453; }
+  const y = x - 1.0;
+  return sh_log1pf(y + math.sqrt_f32(y * (x + 1.0)));
+}
+fn sh_atanhf(x: f32) f32 {
+  if (sh_isnan(x)) { return x; }
+  const a = sh_absf(x);
+  if (a > 1.0) { return sh_nan(); }
+  if (a == 1.0) { return x * sh_inf(); }
+  return 0.5 * (sh_log1pf(x) - sh_log1pf(-x));
+}
+// chlo.next_after: the next f32 after x in the direction of y.
+fn sh_nextafterf(x: f32, y: f32) f32 {
+  if (sh_isnan(x) or sh_isnan(y)) { return sh_nan(); }
+  if (x == y) { return y; }
+  const b = @bitcast(u32, x);
+  if ((b & 0x7fffffff) == 0) { return sh_wsign(@bitcast(f32, @as(u32, 1)), @bitcast(u32, y)); }
+  if ((x < y) == (x > 0.0)) { return @bitcast(f32, b + 1); }
+  return @bitcast(f32, b - 1);
+}
 // Special functions (chlo.lgamma / digamma / polygamma), expanded the way
 // XLA legalizes them: Lanczos (g = 7, n = 9) with the reflection formula
 // below 0.5, and the Hurwitz zeta by Euler-Maclaurin for polygamma.
@@ -740,8 +1299,56 @@ std::string opShort(mlir::Operation *op) {
   return n.str();
 }
 
+/// An integer literal in the device word `e` (i32 words hold the low 32 bits,
+/// so a ui32 constant becomes its bit pattern).
+std::string intLit(ET e, int64_t v) {
+  if (e != ET::I64)
+    return i32Lit(v);
+  if (v == INT64_MIN)
+    return "@as(i64, -9223372036854775807 - 1)";
+  return "@as(i64, " + std::to_string(v) + ")";
+}
+
+/// The value of an integer constant element, as its device word holds it:
+/// sign-extended for signed types, zero-extended for ui8 / ui16, the bit
+/// pattern for ui32 / ui64.
+int64_t intWordValue(NK k, const llvm::APInt &ap) {
+  if (k == NK::U8 || k == NK::U16 || k == NK::U32)
+    return (int64_t)ap.getZExtValue();
+  if (ap.getBitWidth() == 1)
+    return (int64_t)ap.getZExtValue();
+  return ap.getSExtValue();
+}
+
+/// The width in bits of an integer element type held in a device word.
+int intWidth(ET e, NK k) {
+  switch (k) {
+  case NK::I8:
+  case NK::U8:
+    return 8;
+  case NK::I16:
+  case NK::U16:
+    return 16;
+  default:
+    break;
+  }
+  return e == ET::I64 ? 64 : 32;
+}
+
+/// The bit pattern of an integer word, zero-extended to i64 (for popcnt /
+/// count_leading_zeros, which count only the type's own bits).
+std::string bitsAsI64(ET e, NK k, const std::string &x) {
+  if (e == ET::I64)
+    return x;
+  int w = intWidth(e, k);
+  std::string m = w == 8 ? "(" + x + " & 0xff)"
+                  : w == 16 ? "(" + x + " & 0xffff)" : x;
+  return "sh_u32tol(" + m + ")";
+}
+
 /// One scalar expression for an elementwise op. `a` are the operand
-/// expressions, `aet` their element types, `ret` the result's.
+/// expressions, `aet` their device words, `ret` the result's. The element
+/// types (for the narrow and unsigned types) come from the op itself.
 bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
                 llvm::ArrayRef<ET> aet, ET ret, std::string &out,
                 std::string &err) {
@@ -752,11 +1359,16 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
     return false;
   };
   ET t = aet.empty() ? ret : aet[0];
-  bool f = t == ET::F32, i = t == ET::I32, b = t == ET::I1;
+  bool f = t == ET::F32, i32w = t == ET::I32, i64w = t == ET::I64,
+       b = t == ET::I1;
+  bool i = i32w || i64w;
   NK snk = op->getNumOperands()
                ? nkOf(mlir::getElementTypeOrSelf(op->getOperand(0).getType()))
                : NK::None;
   NK rnk = nkOf(mlir::getElementTypeOrSelf(op->getResult(0).getType()));
+  // ui32 / ui64: the word holds the bit pattern, read as unsigned.
+  bool uw = isWordUnsigned(snk);
+  const char *sfx = i64w ? "l" : "i"; // sh_<op>i (i32) / sh_<op>l (i64)
   auto bin = [&](const char *sym) {
     out = "(" + a[0] + " " + sym + " " + a[1] + ")";
     return true;
@@ -767,6 +1379,9 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
       out += (k ? ", " : "") + a[k];
     out += ")";
     return true;
+  };
+  auto ucast = [&](const std::string &x) {
+    return std::string("@bitcast(") + (i64w ? "u64" : "u32") + ", " + x + ")";
   };
   size_t na = a.size();
   auto arity = [&](size_t want) {
@@ -781,9 +1396,17 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
       n == "remainder" || n == "maximum" || n == "minimum" || n == "power" ||
       n == "atan2" || n == "and" || n == "or" || n == "xor" ||
       n == "shift_left" || n == "shift_right_logical" ||
-      n == "shift_right_arithmetic") {
+      n == "shift_right_arithmetic" || n == "chlo.next_after" ||
+      n == "chlo.zeta") {
     if (!arity(2))
       return false;
+    if (n == "chlo.next_after" || n == "chlo.zeta") {
+      if (!f)
+        return unsupported("needs float operands");
+      return call(n == "chlo.zeta" ? "sh_zetaf" : "sh_nextafterf");
+    }
+    // Integer add / subtract / multiply wrap in the word; a narrow type is
+    // wrapped back to its width afterwards (snapExpr).
     if (n == "add")
       return f || i ? bin("+") : bin("|");
     if (n == "multiply")
@@ -793,36 +1416,27 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
         return unsupported("on i1 is not supported");
       return bin("-");
     }
-    if (n == "divide") {
+    if (n == "divide" || n == "remainder") {
+      bool div = n == "divide";
       if (f)
-        return bin("/");
-      if (i)
-        return call("sh_divi");
-      return unsupported("on i1 is not supported");
-    }
-    if (n == "remainder") {
-      if (f)
-        return call("sh_fmodf");
-      if (i)
-        return call("sh_remi");
-      return unsupported("on i1 is not supported");
-    }
-    if (n == "maximum") {
-      if (f)
-        return call("sh_maxf");
+        return div ? bin("/") : call("sh_fmodf");
       if (b)
-        return bin("|");
-      out = "(if (" + a[0] + " > " + a[1] + ") " + a[0] + " else " + a[1] +
-            ")";
-      return true;
+        return unsupported("on i1 is not supported");
+      if (uw)
+        return call(std::string(div ? "sh_div" : "sh_rem") + "u" +
+                    (i64w ? "l" : ""));
+      return call(std::string(div ? "sh_div" : "sh_rem") + sfx);
     }
-    if (n == "minimum") {
+    if (n == "maximum" || n == "minimum") {
+      bool mx = n == "maximum";
       if (f)
-        return call("sh_minf");
+        return call(mx ? "sh_maxf" : "sh_minf");
       if (b)
-        return bin("&");
-      out = "(if (" + a[0] + " < " + a[1] + ") " + a[0] + " else " + a[1] +
-            ")";
+        return bin(mx ? "|" : "&");
+      std::string lt = uw ? ucast(a[0]) + " < " + ucast(a[1])
+                          : a[0] + " < " + a[1];
+      out = "(if (" + lt + ") " + (mx ? a[1] : a[0]) + " else " +
+            (mx ? a[0] : a[1]) + ")";
       return true;
     }
     if (n == "power") {
@@ -841,18 +1455,27 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
       return bin(n == "and" ? "&" : n == "or" ? "|" : "^");
     }
     if (!i)
-      return unsupported("is only supported on i32");
+      return unsupported("is only supported on integers");
     if (n == "shift_left")
-      return call("sh_shli");
+      return call(std::string("sh_shl") + sfx);
+    // Narrow types live sign- / zero-extended in i32: a logical shift
+    // works on the type's bit pattern, an arithmetic one on its signed
+    // reading (XLA shifts the bits whatever the signedness).
+    int w = intWidth(t, snk);
+    std::string mask = w == 8 ? "0xff" : "0xffff";
     if (n == "shift_right_logical") {
-      // i8 lives sign-extended: shift its 8-bit pattern.
-      if (snk == NK::I8) {
-        out = "sh_shrli((" + a[0] + " & 0xff), " + a[1] + ")";
+      if (w < 32) {
+        out = "sh_shrli((" + a[0] + " & " + mask + "), " + a[1] + ")";
         return true;
       }
-      return call("sh_shrli");
+      return call(std::string("sh_shrl") + sfx);
     }
-    return call("sh_shrai");
+    if (w < 32) {
+      out = "sh_shrai(" + std::string(w == 8 ? "sh_wrapi8(" : "sh_wrapi16(") +
+            a[0] + "), " + a[1] + ")";
+      return true;
+    }
+    return call(std::string("sh_shra") + sfx);
   }
 
   if (n == "negate" || n == "abs" || n == "sign" || n == "not" ||
@@ -860,21 +1483,49 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
       n == "sine" || n == "cosine" || n == "tan" || n == "tanh" ||
       n == "logistic" || n == "exponential_minus_one" ||
       n == "log_plus_one" || n == "floor" || n == "ceil" ||
-      n == "is_finite") {
+      n == "is_finite" || n == "cbrt" || n == "round_nearest_even" ||
+      n == "round_nearest_afz" || n == "popcnt" ||
+      n == "count_leading_zeros" || n == "chlo.erf" || n == "chlo.erfc" ||
+      n == "chlo.erf_inv" || n == "chlo.asin" || n == "chlo.acos" ||
+      n == "chlo.atan" || n == "chlo.sinh" || n == "chlo.cosh" ||
+      n == "chlo.asinh" || n == "chlo.acosh" || n == "chlo.atanh" ||
+      n == "chlo.tan" || n == "chlo.square" || n == "chlo.conj" ||
+      n == "chlo.is_inf" || n == "chlo.is_pos_inf" ||
+      n == "chlo.is_neg_inf") {
     if (!arity(1))
       return false;
     const std::string &x = a[0];
+    if (n == "chlo.square") {
+      if (b)
+        return unsupported("on i1 is not supported");
+      out = "(" + x + " * " + x + ")";
+      return true;
+    }
+    if (n == "chlo.conj") {
+      out = x; // real element types only (complex is rejected by typeOf)
+      return true;
+    }
     if (n == "not") {
       if (f)
         return unsupported("needs integer or boolean operands");
       out = b ? "(" + x + " ^ @as(i32, 1))" : "(~" + x + ")";
       return true;
     }
+    if (n == "popcnt" || n == "count_leading_zeros") {
+      if (!i)
+        return unsupported("needs integer operands");
+      std::string v = n == "popcnt"
+                          ? "sh_popcnt(" + bitsAsI64(t, snk, x) + ")"
+                          : "sh_clz(" + bitsAsI64(t, snk, x) + ", " +
+                                std::to_string(intWidth(t, snk)) + ")";
+      out = i64w ? v : "@as(i32, " + v + ")";
+      return true;
+    }
     if (n == "negate") {
       if (f)
         out = "(-" + x + ")";
       else if (i)
-        out = "(@as(i32, 0) - " + x + ")";
+        out = "(" + intLit(t, 0) + " - " + x + ")";
       else
         return unsupported("on i1 is not supported");
       return true;
@@ -882,49 +1533,76 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
     if (n == "abs") {
       if (f)
         return call("sh_absf");
-      if (i)
-        return call("sh_absi");
-      return unsupported("on i1 is not supported");
+      if (b)
+        return unsupported("on i1 is not supported");
+      if (isUnsignedInt(snk)) {
+        out = x;
+        return true;
+      }
+      return call(std::string("sh_abs") + sfx);
     }
     if (n == "sign") {
       if (f)
         return call("sh_signf");
-      if (i)
-        return call("sh_signi");
-      return unsupported("on i1 is not supported");
+      if (b)
+        return unsupported("on i1 is not supported");
+      if (isUnsignedInt(snk)) {
+        out = "(if (" + x + " != " + intLit(t, 0) + ") " + intLit(t, 1) +
+              " else " + intLit(t, 0) + ")";
+        return true;
+      }
+      return call(std::string("sh_sign") + sfx);
     }
     if (!f)
       return unsupported("needs a float operand");
-    if (n == "exponential")
-      return call("math.exp_f32");
-    if (n == "log")
-      return call("sh_logf");
-    if (n == "sqrt")
-      return call("math.sqrt_f32");
+    if (n == "chlo.is_inf" || n == "chlo.is_pos_inf" ||
+        n == "chlo.is_neg_inf") {
+      std::string bits = "@bitcast(u32, " + x + ")";
+      out = n == "chlo.is_inf"       ? "sh_b(sh_isinf(" + x + "))"
+            : n == "chlo.is_pos_inf" ? "sh_b(" + bits + " == 0x7f800000)"
+                                     : "sh_b(" + bits + " == 0xff800000)";
+      return true;
+    }
+    static const std::pair<const char *, const char *> kFloatFns[] = {
+        {"exponential", "math.exp_f32"},
+        {"log", "sh_logf"},
+        {"sqrt", "math.sqrt_f32"},
+        {"sine", "sh_sinf"},
+        {"cosine", "sh_cosf"},
+        {"tanh", "sh_tanhf"},
+        {"logistic", "sh_logisticf"},
+        {"exponential_minus_one", "sh_expm1f"},
+        {"log_plus_one", "sh_log1pf"},
+        {"floor", "math.floor_f32"},
+        {"ceil", "math.ceil_f32"},
+        {"cbrt", "sh_cbrtf"},
+        {"round_nearest_even", "sh_roundeven"},
+        {"round_nearest_afz", "sh_roundafz"},
+        {"chlo.erf", "sh_erff"},
+        {"chlo.erfc", "sh_erfcf"},
+        {"chlo.erf_inv", "sh_erfinvf"},
+        {"chlo.asin", "sh_asinf"},
+        {"chlo.acos", "sh_acosf"},
+        {"chlo.sinh", "sh_sinhf"},
+        {"chlo.cosh", "sh_coshf"},
+        {"chlo.asinh", "sh_asinhf"},
+        {"chlo.acosh", "sh_acoshf"},
+        {"chlo.atanh", "sh_atanhf"}};
+    for (const auto &kv : kFloatFns)
+      if (n == kv.first)
+        return call(kv.second);
     if (n == "rsqrt") {
       out = "(" + f32Lit(1.0f) + " / math.sqrt_f32(" + x + "))";
       return true;
     }
-    if (n == "sine")
-      return call("math.sin_f32");
-    if (n == "cosine")
-      return call("math.cos_f32");
-    if (n == "tan") {
-      out = "(math.sin_f32(" + x + ") / math.cos_f32(" + x + "))";
+    if (n == "tan" || n == "chlo.tan") {
+      out = "(sh_sinf(" + x + ") / sh_cosf(" + x + "))";
       return true;
     }
-    if (n == "tanh")
-      return call("sh_tanhf");
-    if (n == "logistic")
-      return call("sh_logisticf");
-    if (n == "exponential_minus_one")
-      return call("sh_expm1f");
-    if (n == "log_plus_one")
-      return call("sh_log1pf");
-    if (n == "floor")
-      return call("math.floor_f32");
-    if (n == "ceil")
-      return call("math.ceil_f32");
+    if (n == "chlo.atan") {
+      out = "sh_atan2f(" + x + ", " + f32Lit(1.0f) + ")";
+      return true;
+    }
     out = "sh_b(sh_isfin(" + x + "))";
     return true;
   }
@@ -949,9 +1627,17 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
                       : dir == "LE" ? "<="
                                     : "<";
     std::string x = a[0], y = a[1];
-    if (ct == "UNSIGNED" && i) {
-      x = "@bitcast(u32, " + x + ")";
-      y = "@bitcast(u32, " + y + ")";
+    // An unsigned compare (named, or implied by an unsigned element type).
+    // ui8 / ui16 are zero-extended, so only ui32 / ui64 words need it, and
+    // SIGNED on them would read the words as signed.
+    if (i && ((ct == "UNSIGNED" && !isNarrowInt(snk)) ||
+              (ct.empty() && uw))) {
+      x = ucast(x);
+      y = ucast(y);
+    } else if (ct == "UNSIGNED" && isNarrowInt(snk)) {
+      const char *m = intWidth(t, snk) == 8 ? " & 0xff)" : " & 0xffff)";
+      x = "(" + x + m;
+      y = "(" + y + m;
     }
     if (ct == "TOTALORDER") {
       // Integer keys in IEEE totalOrder (-NaN < -inf < ... < -0 < +0 < ...
@@ -977,13 +1663,22 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
     if (!arity(3))
       return false;
     ET vt = aet[1];
-    if (vt == ET::F32)
+    NK vnk = nkOf(mlir::getElementTypeOrSelf(op->getOperand(1).getType()));
+    if (vt == ET::F32) {
       out = "sh_minf(sh_maxf(" + a[1] + ", " + a[0] + "), " + a[2] + ")";
-    else if (vt == ET::I32)
-      out = "(if (" + a[1] + " < " + a[0] + ") " + a[0] + " else (if (" +
-            a[1] + " > " + a[2] + ") " + a[2] + " else " + a[1] + "))";
-    else
+    } else if (vt == ET::I32 || vt == ET::I64) {
+      auto lt = [&](const std::string &p, const std::string &q) {
+        if (!isWordUnsigned(vnk))
+          return p + " < " + q;
+        const char *u = vt == ET::I64 ? "u64" : "u32";
+        return std::string("@bitcast(") + u + ", " + p + ") < @bitcast(" + u +
+               ", " + q + ")";
+      };
+      out = "(if (" + lt(a[1], a[0]) + ") " + a[0] + " else (if (" +
+            lt(a[2], a[1]) + ") " + a[2] + " else " + a[1] + "))";
+    } else {
       return unsupported("on i1 is not supported");
+    }
     return true;
   }
 
@@ -991,26 +1686,70 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
     if (!arity(1))
       return false;
     const std::string &x = a[0];
-    if (t == ET::F32 && (rnk == NK::I8 || rnk == NK::U8)) {
-      // Saturating, as XLA converts a float to an integer.
-      out = rnk == NK::I8 ? "sh_f2isat(" + x + ", -128.0, 127.0)"
-                          : "sh_f2isat(" + x + ", 0.0, 255.0)";
+    // The result word is rounded / wrapped to the result type by the caller
+    // (snapExpr), so each case only produces the value in the result word.
+    if (ret == ET::I1) {
+      if (t == ET::F32)
+        out = "sh_b(sh_nef(" + x + ", " + f32Lit(0.0f) + "))";
+      else if (t == ET::I1)
+        out = x;
+      else
+        out = "sh_b(" + x + " != " + intLit(t, 0) + ")";
       return true;
     }
-    if (t == ret) {
-      out = x;
+    if (ret == ET::F32) {
+      // A float or integer value, rounded to f32 (a narrow float result is
+      // rounded again by snapExpr: integers go through f32, as XLA's
+      // convert does).
+      if (t == ET::F32 || t == ET::I1)
+        out = t == ET::F32 ? x : "@as(f32, " + x + ")";
+      else if (snk == NK::U32)
+        out = "sh_u32tof(" + x + ")";
+      else if (snk == NK::U64)
+        out = "sh_u64tof(" + x + ")";
+      else
+        out = "@as(f32, " + x + ")";
       return true;
     }
-    if (t == ET::F32 && ret == ET::I32)
-      out = "sh_f2i(" + x + ")";
-    else if (t == ET::F32 && ret == ET::I1)
-      out = "sh_b(sh_nef(" + x + ", " + f32Lit(0.0f) + "))";
-    else if (ret == ET::F32)
-      out = "@as(f32, " + x + ")";
-    else if (t == ET::I32 && ret == ET::I1)
-      out = "sh_b(" + x + " != 0)";
-    else
-      out = x; // i1 -> i32: already 0 / 1
+    // Integer results.
+    if (t == ET::F32) {
+      // Truncated toward zero and saturated to the result type, NaN to 0
+      // (XLA's float -> integer convert).
+      switch (rnk) {
+      case NK::I8:
+        out = "sh_f2isat(" + x + ", -128.0, 127.0)";
+        return true;
+      case NK::U8:
+        out = "sh_f2isat(" + x + ", 0.0, 255.0)";
+        return true;
+      case NK::I16:
+        out = "sh_f2isat(" + x + ", -32768.0, 32767.0)";
+        return true;
+      case NK::U16:
+        out = "sh_f2isat(" + x + ", 0.0, 65535.0)";
+        return true;
+      case NK::U32:
+        out = "sh_f2u32(" + x + ")";
+        return true;
+      case NK::U64:
+        out = "sh_f2ul(" + x + ")";
+        return true;
+      default:
+        out = ret == ET::I64 ? "sh_f2l(" + x + ")" : "sh_f2i(" + x + ")";
+        return true;
+      }
+    }
+    if (ret == ET::I64) {
+      if (t == ET::I64)
+        out = x;
+      else if (snk == NK::U32)
+        out = "sh_u32tol(" + x + ")";
+      else
+        out = "@as(i64, " + x + ")"; // sign- / zero-extended already
+      return true;
+    }
+    // An i32-word result: the low 32 bits (wrapped by snapExpr if narrow).
+    out = t == ET::I64 ? "sh_lo32(" + x + ")" : x;
     return true;
   }
 
@@ -1022,22 +1761,65 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
       if (mlir::getElementTypeOrSelf(ty).isF64())
         return unsupported("of f64 is not supported (the device computes f64 "
                            "in f32)");
-    if (snk != NK::None || rnk != NK::None) {
-      // f8E4M3FN <-> its byte; i8 <-> ui8 (the result is wrapped after).
-      bool sByte = snk == NK::I8 || snk == NK::U8;
-      bool rByte = rnk == NK::I8 || rnk == NK::U8;
-      if (sByte && rnk == NK::F8E4M3FN)
-        out = "sh_dec_e4m3(" + a[0] + ")";
-      else if (snk == NK::F8E4M3FN && rByte)
-        out = "sh_enc_e4m3(" + a[0] + ")";
-      else if (sByte && rByte)
-        out = a[0];
-      else
+    mlir::Type se = mlir::getElementTypeOrSelf(op->getOperand(0).getType());
+    mlir::Type re = mlir::getElementTypeOrSelf(op->getResult(0).getType());
+    unsigned sw = se.getIntOrFloatBitWidth(), rw = re.getIntOrFloatBitWidth();
+    if (sw != rw)
+      return unsupported("between these element types is not supported");
+    if (sw == 8 || sw == 16) {
+      // Through the type's bit pattern in an i32 word.
+      std::string bits;
+      switch (snk) {
+      case NK::I8:
+        bits = "(" + a[0] + " & 0xff)";
+        break;
+      case NK::I16:
+        bits = "(" + a[0] + " & 0xffff)";
+        break;
+      case NK::U8:
+      case NK::U16:
+        bits = a[0];
+        break;
+      case NK::F8E4M3FN:
+        bits = "sh_enc_e4m3(" + a[0] + ")";
+        break;
+      case NK::F8E5M2:
+        bits = "(sh_enc_f16(" + a[0] + ") >> 8)";
+        break;
+      case NK::F16:
+        bits = "sh_enc_f16(" + a[0] + ")";
+        break;
+      case NK::BF16:
+        bits = "sh_enc_bf16(" + a[0] + ")";
+        break;
+      default:
         return unsupported("between these element types is not supported");
-      return true;
+      }
+      switch (rnk) {
+      case NK::I8:
+      case NK::I16:
+      case NK::U8:
+      case NK::U16:
+        out = bits; // wrapped by snapExpr
+        return true;
+      case NK::F8E4M3FN:
+        out = "sh_dec_e4m3(" + bits + ")";
+        return true;
+      case NK::F8E5M2:
+        out = "sh_dec_f16(" + bits + " << 8)";
+        return true;
+      case NK::F16:
+        out = "sh_dec_f16(" + bits + ")";
+        return true;
+      case NK::BF16:
+        out = "@bitcast(f32, @bitcast(u32, " + bits + ") << 16)";
+        return true;
+      default:
+        return unsupported("between these element types is not supported");
+      }
     }
     if (t == ret)
-      out = a[0];
+      out = a[0]; // i32 <-> ui32, i64 <-> ui64
     else if (t == ET::F32 && ret == ET::I32)
       out = "@bitcast(i32, " + a[0] + ")";
     else if (t == ET::I32 && ret == ET::F32)
@@ -1061,6 +1843,20 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
   return false;
 }
 
+/// The chlo ops lowered as elementwise scalar code.
+bool isChloElementwise(llvm::StringRef name) {
+  static const char *kChlo[] = {
+      "chlo.lgamma", "chlo.digamma", "chlo.polygamma", "chlo.erf",
+      "chlo.erfc", "chlo.erf_inv", "chlo.asin", "chlo.acos", "chlo.atan",
+      "chlo.sinh", "chlo.cosh", "chlo.asinh", "chlo.acosh", "chlo.atanh",
+      "chlo.tan", "chlo.square", "chlo.conj", "chlo.is_inf",
+      "chlo.is_pos_inf", "chlo.is_neg_inf", "chlo.next_after", "chlo.zeta"};
+  for (const char *k : kChlo)
+    if (name == k)
+      return true;
+  return false;
+}
+
 bool isElementwise(llvm::StringRef name) {
   static const char *kNames[] = {
       "add", "subtract", "multiply", "divide", "remainder", "maximum",
@@ -1069,9 +1865,9 @@ bool isElementwise(llvm::StringRef name) {
       "sign", "not", "exponential", "log", "sqrt", "rsqrt", "sine",
       "cosine", "tan", "tanh", "logistic", "exponential_minus_one",
       "log_plus_one", "floor", "ceil", "is_finite", "compare", "select",
-      "clamp", "convert", "bitcast_convert"};
-  if (name == "chlo.lgamma" || name == "chlo.digamma" ||
-      name == "chlo.polygamma")
+      "clamp", "convert", "bitcast_convert", "cbrt", "round_nearest_even",
+      "round_nearest_afz", "popcnt", "count_leading_zeros"};
+  if (isChloElementwise(name))
     return true;
   if (!name.consume_front("stablehlo."))
     return false;
@@ -1137,6 +1933,20 @@ struct ProgramState {
   llvm::DenseMap<mlir::Operation *, unsigned> captureIdx;
 };
 
+/// gather / scatter / dynamic slice indices: any integer type (i1 is not).
+bool isIndex(const TT &t) { return t.et == ET::I32 || t.et == ET::I64; }
+/// An i32 start index clamped into [0, hi] (the spec's clamping), read from
+/// any integer index type: signed values as they are, ui32 / ui64 words as
+/// unsigned, so an index past 2^31 clamps to `hi` instead of 0.
+std::string clampIdx(const TT &t, const std::string &x, int64_t hi) {
+  std::string h = ", " + i32Lit(hi) + ")";
+  if (t.et == ET::I64)
+    return (t.nk == NK::U64 ? "sh_clampul(" : "sh_clampl(") + x + h;
+  if (t.nk == NK::U32)
+    return "sh_clampu(" + x + h;
+  return "sh_clampi(" + x + h;
+}
+
 /// Generates the CSL for one PE (one function result).
 class PeGen {
 public:
@@ -1167,10 +1977,11 @@ public:
 
 private:
   struct Buf {
-    bool isF;
+    ET word; // F32, I32 (also i1) or I64
     int64_t cap;
     int refs;
   };
+  static ET wordOf(ET e) { return e == ET::I1 ? ET::I32 : e; }
   ProgramState &ps;
   std::vector<Buf> bufs;
   llvm::DenseMap<mlir::Value, PV> vals;
@@ -1187,10 +1998,10 @@ private:
   std::string fresh(const char *p) { return p + std::to_string(tmp++); }
 
   int alloc(ET et, int64_t n) {
-    bool isF = et == ET::F32;
+    ET word = wordOf(et);
     int best = -1;
     for (int k = 0; k < (int)bufs.size(); ++k) {
-      if (bufs[k].refs || bufs[k].isF != isF)
+      if (bufs[k].refs || bufs[k].word != word)
         continue;
       if (best < 0) {
         best = k;
@@ -1202,7 +2013,7 @@ private:
         best = k;
     }
     if (best < 0) {
-      bufs.push_back({isF, n, 0});
+      bufs.push_back({word, n, 0});
       best = (int)bufs.size() - 1;
     }
     bufs[best].cap = std::max(bufs[best].cap, n);
@@ -1350,9 +2161,8 @@ private:
     auto e = etOf(rt.getElementType());
     if (!e)
       return fail("element type " + typeStr(rt.getElementType()) +
-                  " is not supported (the generic lowering handles f32, f64 "
-                  "(computed in f32), bf16, f8E4M3FN, f4E2M1FN, i32, i8, ui8 "
-                  "and i1)");
+                  " is not supported (the generic lowering handles " +
+                  kSupportedTypes + ")");
     t.et = *e;
     t.nk = nkOf(rt.getElementType());
     t.shape.assign(rt.getShape().begin(), rt.getShape().end());
@@ -1391,6 +2201,7 @@ private:
   bool lowerSort(mlir::Operation *op, const std::string &ind,
                  llvm::DenseSet<mlir::Value> &dying);
   bool lowerReduceWindow(mlir::Operation *op, const std::string &ind);
+  bool lowerTopK(mlir::Operation *op, const std::string &ind);
   bool lowerUnpackBitcast(mlir::Operation *op, const std::string &ind);
   bool snapResults(mlir::Operation *op, const std::string &ind);
   bool lowerConvolution(mlir::Operation *op, const std::string &ind);
@@ -1481,10 +2292,10 @@ bool PeGen::regionScalar(mlir::Region &r, llvm::ArrayRef<std::string> args,
         if (!constF32(da.getSplatValue<llvm::APFloat>(), fv, ce))
           return fail(ce);
         expr = f32Lit(fv);
-      } else if (rt.et == ET::I32 && rt.nk != NK::U8)
-        expr = i32Lit(da.getSplatValue<llvm::APInt>().getSExtValue());
-      else
-        expr = i32Lit(da.getSplatValue<llvm::APInt>().getZExtValue());
+      } else {
+        expr = intLit(rt.et,
+                      intWordValue(rt.nk, da.getSplatValue<llvm::APInt>()));
+      }
     } else if (isElementwise(nm)) {
       std::vector<std::string> a;
       std::vector<ET> aet;
@@ -1541,10 +2352,10 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
         if (!constF32(da.getSplatValue<llvm::APFloat>(), fv, ce))
           return fail(ce);
         lit = f32Lit(fv);
-      } else if (t.et == ET::I32 && t.nk != NK::U8)
-        lit = i32Lit(da.getSplatValue<llvm::APInt>().getSExtValue());
-      else
-        lit = i32Lit(da.getSplatValue<llvm::APInt>().getZExtValue());
+      } else {
+        lit = intLit(t.et,
+                     intWordValue(t.nk, da.getSplatValue<llvm::APInt>()));
+      }
       vals[op->getResult(0)] = splatOf(t, lit, ind);
       return true;
     }
@@ -1554,16 +2365,19 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
       // The host writes the captured values as the device's 32-bit words:
       // an f64 constant is narrowed here (constF32), once.
       mlir::Attribute value = da;
-      if (t.nk == NK::I8 || t.nk == NK::U8) {
-        // Narrow integers: i32 words, sign- / zero-extended.
+      if (t.et == ET::I32 || t.et == ET::I64) {
+        // Integers as their device words: i32 words sign- / zero-extended
+        // (ui32: the bit pattern); i64 / ui64 as two words, low first.
         std::vector<int32_t> is;
-        is.reserve(t.n);
-        for (const llvm::APInt &ap : da.getValues<llvm::APInt>())
-          is.push_back((int32_t)(t.nk == NK::U8 ? ap.getZExtValue()
-                                                : ap.getSExtValue()));
+        is.reserve(t.n * elemWords(t.et));
+        for (const llvm::APInt &ap : da.getValues<llvm::APInt>()) {
+          int64_t v = intWordValue(t.nk, ap);
+          is.push_back((int32_t)(uint32_t)(uint64_t)v);
+          if (t.et == ET::I64)
+            is.push_back((int32_t)(uint32_t)((uint64_t)v >> 32));
+        }
         auto it = mlir::RankedTensorType::get(
-            da.getType().getShape(),
-            mlir::IntegerType::get(op->getContext(), 32));
+            {(int64_t)is.size()}, mlir::IntegerType::get(op->getContext(), 32));
         value = mlir::DenseElementsAttr::get(it, llvm::ArrayRef<int32_t>(is));
       } else if (da.getElementType().isF64() || t.nk != NK::None) {
         std::vector<float> fs;
@@ -1588,7 +2402,7 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     PV v;
     v.t = t;
     inputOperand(idx, t.et, ind, v.p);
-    dataBytes += t.n * 4;
+    dataBytes += t.n * elemBytes(t.et);
     vals[op->getResult(0)] = v;
     return true;
   }
@@ -1612,11 +2426,6 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     auto rnd = [&](const std::string &e) {
       return t.nk == NK::None || exact ? e : snapExpr(t.nk, e);
     };
-    if (t.nk != NK::None && !exact && snapExpr(t.nk, "x").empty())
-      return fail("'" + nm.str() + "' producing " +
-                  typeStr(mlir::getElementTypeOrSelf(op->getResult(0))) +
-                  " is not supported (f4E2M1FN values only come from a "
-                  "bitcast_convert of bytes)");
     std::vector<ET> aet;
     bool allSplat = true;
     for (unsigned k = 0; k < op->getNumOperands(); ++k) {
@@ -1768,7 +2577,8 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
            if (t.et == ET::F32)
              x = "@as(f32, " + x + ")";
            else
-             x = x == "0" ? i32Lit(0) : "@as(i32, " + x + ")";
+             x = x == "0" ? intLit(t.et, 0)
+                          : "@as(" + std::string(cslTy(t.et)) + ", " + x + ")";
            code += in2 + sto(r.p, linear(iv, ost)) + " = " + x + ";\n";
          });
     vals[op->getResult(0)] = r;
@@ -2140,6 +2950,8 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     return lowerTriangularSolve(op, ind, dying);
   if (nm == "stablehlo.sort")
     return lowerSort(op, ind, dying);
+  if (nm == "chlo.top_k")
+    return lowerTopK(op, ind);
   if (nm == "stablehlo.reduce_window")
     return lowerReduceWindow(op, ind);
   if (nm == "stablehlo.convolution")
@@ -2222,8 +3034,8 @@ bool PeGen::lowerGather(mlir::Operation *op, const std::string &ind) {
     return fail("stablehlo.gather expects an operand and start_indices");
   PV in = vals.lookup(op->getOperand(0));
   PV idx = vals.lookup(op->getOperand(1));
-  if (idx.t.et != ET::I32)
-    return fail("stablehlo.gather: start_indices must be i32");
+  if (!isIndex(idx.t))
+    return fail("stablehlo.gather: start_indices must be integers");
   mlir::DictionaryAttr dn = dimNumbers(op, "dimension_numbers");
   if (!dn)
     return fail("stablehlo.gather: unrecognized dimension_numbers " +
@@ -2301,9 +3113,10 @@ bool PeGen::lowerGather(mlir::Operation *op, const std::string &ind) {
            if (!implicitIvd)
              iterms[ivd] = std::to_string(k);
            std::string s = fresh("xs");
-           code += in2 + "var " + s + ": i16 = @as(i16, sh_clampi(" +
-                   atv(idx, iterms) + ", " +
-                   i32Lit(oshape[sim[k]] - sizes[sim[k]]) + "));\n";
+           code += in2 + "var " + s + ": i16 = @as(i16, " +
+                   clampIdx(idx.t, atv(idx, iterms),
+                            oshape[sim[k]] - sizes[sim[k]]) +
+                   ");\n";
            start[sim[k]] = s;
          }
          for (size_t k = 0; k < obd.size(); ++k)
@@ -2337,8 +3150,8 @@ bool PeGen::lowerScatter(mlir::Operation *op, const std::string &ind,
     return fail("stablehlo.scatter: expects N inputs, indices, N updates "
                 "and a body");
   PV idx = vals.lookup(op->getOperand(nres));
-  if (idx.t.et != ET::I32)
-    return fail("stablehlo.scatter: scatter_indices must be i32");
+  if (!isIndex(idx.t))
+    return fail("stablehlo.scatter: scatter_indices must be integers");
   mlir::DictionaryAttr dn = dimNumbers(op, "scatter_dimension_numbers");
   if (!dn)
     return fail("stablehlo.scatter: unrecognized scatter_dimension_numbers " +
@@ -2418,7 +3231,10 @@ bool PeGen::lowerScatter(mlir::Operation *op, const std::string &ind,
            if (!implicitIvd)
              iterms[ivd] = std::to_string(k);
            std::string s = fresh("xs");
-           code += in2 + "var " + s + ": i32 = " +
+           // Any integer index type: a ui32 / ui64 index at or past 2^31 /
+           // 2^63 reads as negative in its word, which is outside the
+           // operand either way.
+           code += in2 + "var " + s + ": " + cslTy(idx.t.et) + " = " +
                    atv(idx, iterms) + ";\n";
            start[sdod[k]] = "@as(i16, " + s + ")";
            // A window that does not fit inside the operand is skipped
@@ -2426,7 +3242,7 @@ bool PeGen::lowerScatter(mlir::Operation *op, const std::string &ind,
            // implementation).
            valid += std::string(valid.empty() ? "" : " and ") + s +
                     " >= 0 and " + s + " <= " +
-                    i32Lit(oshape[sdod[k]] - winSize[sdod[k]]);
+                    intLit(idx.t.et, oshape[sdod[k]] - winSize[sdod[k]]);
          }
          for (size_t k = 0; k < ibd.size(); ++k)
            start[ibd[k]] = iterms[sibd[k]];
@@ -2519,14 +3335,15 @@ bool PeGen::lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
     if (win[d] > in.t.shape[d])
       return fail(std::string(name) + ": window larger than the operand");
     PV s = vals.lookup(op->getOperand(first + d));
-    if (s.t.et != ET::I32 || s.t.n != 1)
-      return fail(std::string(name) + ": start indices must be i32 scalars");
+    if (!isIndex(s.t) || s.t.n != 1)
+      return fail(std::string(name) +
+                  ": start indices must be integer scalars");
     if (in.t.shape[d] == win[d])
       continue; // clamps to 0
     std::string v = fresh("xs");
-    code += ind + "var " + v + ": i16 = @as(i16, sh_clampi(" +
-            atv(s, zerosIdx(s)) +
-            ", " + i32Lit(in.t.shape[d] - win[d]) + "));\n";
+    code += ind + "var " + v + ": i16 = @as(i16, " +
+            clampIdx(s.t, atv(s, zerosIdx(s)), in.t.shape[d] - win[d]) +
+            ");\n";
     start[d] = v;
   }
   auto ost = stridesOf(in.t.shape), wst = stridesOf(win);
@@ -3201,6 +4018,96 @@ bool PeGen::lowerConvolution(mlir::Operation *op, const std::string &ind) {
   return true;
 }
 
+/// chlo.top_k: the k largest elements of each row (the last dimension), in
+/// descending order, and their indices. The order is XLA's: floats in IEEE
+/// totalOrder (+NaN above +inf, -0 below +0), unsigned integers unsigned,
+/// equal keys by increasing index. Each step selects the largest element
+/// below the previous pick in (key, -index) order, so no scratch is needed.
+bool PeGen::lowerTopK(mlir::Operation *op, const std::string &ind) {
+  if (op->getNumOperands() != 1 || op->getNumResults() != 2)
+    return fail("chlo.top_k expects one operand and two results");
+  TT vt, it;
+  if (!typeOf(op->getResult(0), vt) || !typeOf(op->getResult(1), it))
+    return false;
+  PV in = vals.lookup(op->getOperand(0));
+  auto ka = mlir::dyn_cast_or_null<mlir::IntegerAttr>(getAttr(op, "k"));
+  if (!ka)
+    return fail("chlo.top_k without a k");
+  int64_t k = ka.getInt();
+  if (in.t.shape.empty() || it.et != ET::I32 || in.t.et == ET::I1)
+    return fail("chlo.top_k: needs a ranked float or integer operand and "
+                "i32 indices");
+  int64_t nrow = in.t.shape.back();
+  if (k < 0 || k > nrow || vt.shape.back() != k || it.shape != vt.shape)
+    return fail("chlo.top_k: bad k or result shapes");
+  if (k == 0)
+    return fail("chlo.top_k with k = 0 is not supported");
+  int64_t rows = in.t.n / nrow;
+  PV src = in;
+  if (!isContiguous(in) || in.splat) {
+    src = newBuf(in.t);
+    copyAll(src, in, ind);
+  }
+  // The comparison key of an element and its CSL type.
+  NK nk = in.t.nk;
+  std::string kt;
+  auto key = [&](const std::string &x) -> std::string {
+    if (in.t.et == ET::F32) {
+      kt = "i32";
+      return "sh_tokey(" + x + ")";
+    }
+    if (isWordUnsigned(nk)) {
+      kt = in.t.et == ET::I64 ? "u64" : "u32";
+      return "@bitcast(" + kt + ", " + x + ")";
+    }
+    kt = cslTy(in.t.et);
+    return x;
+  };
+  key("x");
+  PV rv = newBuf(vt), ri = newBuf(it);
+  std::string row = rows == 1 ? "" : fresh("xi");
+  std::string in2 = ind;
+  if (!row.empty()) {
+    code += ind + forRange(rows) + " |" + row + "| {\n";
+    in2 += "  ";
+  }
+  auto base = [&](int64_t n) {
+    return row.empty() ? std::string("0")
+                       : "@as(i16, " + row + ") * " + std::to_string(n);
+  };
+  std::string pk = fresh("xs"), pi = fresh("xs"), j = fresh("xi"),
+              bk = fresh("xs"), bi = fresh("xs"), e = fresh("xi"),
+              kk = fresh("xs");
+  std::string in3 = in2 + "  ", in4 = in3 + "  ";
+  code += in2 + "var " + pk + ": " + kt + " = 0;\n";
+  code += in2 + "var " + pi + ": i16 = -1;\n";
+  code += in2 + forRange(k) + " |" + j + "| {\n";
+  code += in3 + "var " + bk + ": " + kt + " = 0;\n";
+  code += in3 + "var " + bi + ": i16 = -1;\n";
+  code += in3 + forRange(nrow) + " |" + e + "| {\n";
+  code += in4 + "const " + kk + ": " + kt + " = " +
+          key(at(src, base(nrow) + " + " + e)) + ";\n";
+  code += in4 + "if ((" + pi + " < 0 or " + kk + " < " + pk + " or (" + kk +
+          " == " + pk + " and " + e + " > " + pi + ")) and (" + bi +
+          " < 0 or " + kk + " > " + bk + ")) { " + bk + " = " + kk + "; " +
+          bi + " = " + e + "; }\n";
+  code += in3 + "}\n";
+  code += in3 + sto(rv.p, base(k) + " + " + j) + " = " +
+          at(src, base(nrow) + " + " + bi) + ";\n";
+  code += in3 + sto(ri.p, base(k) + " + " + j) + " = @as(i32, " + bi +
+          ");\n";
+  code += in3 + pk + " = " + bk + ";\n";
+  code += in3 + pi + " = " + bi + ";\n";
+  code += in2 + "}\n";
+  if (!row.empty())
+    code += ind + "}\n";
+  if (src.buf != in.buf || src.p != in.p)
+    release(src);
+  vals[op->getResult(0)] = rv;
+  vals[op->getResult(1)] = ri;
+  return true;
+}
+
 /// Rounds the narrow-typed results of an op that makes new values (a dot,
 /// a reduction, a convolution, iota, a scatter combiner, ...) back to their
 /// type, in place: the op computed them in f32 / i32 (XLA's convention for
@@ -3214,6 +4121,7 @@ bool PeGen::snapResults(mlir::Operation *op, const std::string &ind) {
       "stablehlo.pad", "stablehlo.concatenate", "stablehlo.gather",
       "stablehlo.dynamic_slice", "stablehlo.dynamic_update_slice",
       "stablehlo.sort", "stablehlo.while", "stablehlo.if", "stablehlo.case",
+      "chlo.top_k",
       "stablehlo.bitcast_convert"};
   if (isElementwise(nm))
     return true;
@@ -3225,12 +4133,8 @@ bool PeGen::snapResults(mlir::Operation *op, const std::string &ind) {
     if (it == vals.end() || it->second.t.nk == NK::None)
       continue;
     PV v = it->second;
-    std::string e = snapExpr(v.t.nk, "x");
-    if (e.empty())
-      return fail("'" + nm.str() + "' producing " +
-                  typeStr(mlir::getElementTypeOrSelf(r.getType())) +
-                  " is not supported (f4E2M1FN values only come from a "
-                  "bitcast_convert of bytes)");
+    if (snapExpr(v.t.nk, "x") == "x")
+      continue; // ui32 / ui64: the word wraps by itself
     if (v.splat) {
       vals[r] = splatOf(v.t, snapExpr(v.t.nk, v.s), ind);
       continue;
@@ -3656,7 +4560,7 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
     PV v;
     v.t = t;
     inputOperand(ba.getArgNumber(), t.et, ind, v.p);
-    dataBytes += t.n * 4;
+    dataBytes += t.n * elemBytes(t.et);
     vals[ba] = v;
   }
 
@@ -3686,7 +4590,7 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
   // (`name[`), so the rename is a plain textual one.
   int outBuf = -1;
   if (isPlain(rv) && rv.buf >= 0 && bufs[rv.buf].cap <= outT.n &&
-      bufs[rv.buf].isF == (outT.et == ET::F32))
+      bufs[rv.buf].word == wordOf(outT.et))
     outBuf = rv.buf;
   if (outBuf >= 0) {
     std::string from = bufName(outBuf) + "[", out;
@@ -3718,14 +4622,97 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
       continue;
     decls += "var " + bufName(k) + " = @zeros([if (pe_id == @@PE@@) " +
              std::to_string(bufs[k].cap) + " else 1]" +
-             (bufs[k].isF ? "f32" : "i32") + ");\n";
-    dataBytes += bufs[k].cap * 4;
+             cslTy(bufs[k].word) + ");\n";
+    dataBytes += bufs[k].cap * elemBytes(bufs[k].word);
   }
-  dataBytes += outT.n * 4;
+  dataBytes += outT.n * elemBytes(outT.et);
   return true;
 }
 
 } // namespace
+
+/// JAX serializes most chlo ops (erf, sinh, top_k, ...) as a
+/// `stablehlo.composite` for a plugin. One the generic lowering implements
+/// itself becomes that chlo op again (its `composite_attributes`, e.g.
+/// top_k's k, become the op's attributes); any other is replaced by the
+/// body of its decomposition function, plain StableHLO, so both lowerings
+/// see only ops they know or reject by name. `func.call`s are inlined the
+/// same way. Nested ones are expanded too (16 levels); a callee that is
+/// missing or not a one-block function is an error.
+mlir::LogicalResult inlineComposites(mlir::ModuleOp module) {
+  for (int round = 0; round < 16; ++round) {
+    llvm::SmallVector<mlir::Operation *> comps;
+    module.walk([&](mlir::Operation *op) {
+      if (op->getName().getStringRef() == "stablehlo.composite" ||
+          mlir::isa<mlir::func::CallOp>(op))
+        comps.push_back(op);
+    });
+    if (comps.empty())
+      break;
+    for (mlir::Operation *op : comps) {
+      auto prop = [&](llvm::StringRef k) -> mlir::Attribute {
+        if (mlir::Attribute a = op->getAttr(k))
+          return a;
+        if (auto d = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
+                op->getPropertiesAsAttribute()))
+          return d.get(k);
+        return {};
+      };
+      auto name = mlir::dyn_cast_or_null<mlir::StringAttr>(prop("name"));
+      if (name && (isChloElementwise(name.getValue()) ||
+                   name.getValue() == "chlo.top_k")) {
+        mlir::OperationState st(op->getLoc(), name.getValue());
+        st.addOperands(op->getOperands());
+        st.addTypes(op->getResultTypes());
+        if (auto ca = mlir::dyn_cast_or_null<mlir::DictionaryAttr>(
+                prop("composite_attributes")))
+          for (mlir::NamedAttribute na : ca)
+            st.addAttribute(na.getName(), na.getValue());
+        mlir::OpBuilder b(op);
+        mlir::Operation *chlo = b.create(st);
+        op->replaceAllUsesWith(chlo->getResults());
+        op->erase();
+        continue;
+      }
+      // A func.call is inlined the same way (MLIR's inliner would not inline
+      // a body holding chlo ops, an unregistered dialect).
+      auto call = mlir::dyn_cast<mlir::func::CallOp>(op);
+      mlir::Attribute a = call ? (mlir::Attribute)call.getCalleeAttr()
+                               : prop("decomposition");
+      auto sym = mlir::dyn_cast_or_null<mlir::FlatSymbolRefAttr>(a);
+      auto fn = sym ? module.lookupSymbol<mlir::func::FuncOp>(sym.getAttr())
+                    : mlir::func::FuncOp();
+      if (!fn || !fn.getBody().hasOneBlock() ||
+          fn.getNumArguments() != op->getNumOperands())
+        return op->emitError("--stablehlo-to-fabric: ")
+               << op->getName() << " without a usable callee / decomposition "
+               << "function";
+      mlir::Block &blk = fn.getBody().front();
+      mlir::IRMapping map;
+      for (unsigned k = 0; k < op->getNumOperands(); ++k)
+        map.map(blk.getArgument(k), op->getOperand(k));
+      mlir::OpBuilder b(op);
+      for (mlir::Operation &inner : blk.without_terminator())
+        b.clone(inner, map);
+      mlir::Operation *ret = blk.getTerminator();
+      if (ret->getNumOperands() != op->getNumResults())
+        return op->emitError("--stablehlo-to-fabric: ")
+               << op->getName() << " result count differs from its callee";
+      for (unsigned k = 0; k < op->getNumResults(); ++k)
+        op->getResult(k).replaceAllUsesWith(
+            map.lookupOrDefault(ret->getOperand(k)));
+      op->erase();
+    }
+  }
+  // Decomposition functions nothing refers to any more.
+  llvm::SmallVector<mlir::func::FuncOp> dead;
+  for (auto fn : module.getOps<mlir::func::FuncOp>())
+    if (fn.isPrivate() && mlir::SymbolTable::symbolKnownUseEmpty(fn, module))
+      dead.push_back(fn);
+  for (auto fn : dead)
+    fn.erase();
+  return mlir::success();
+}
 
 mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
                                  mlir::func::FuncOp entry, int64_t fabW,
@@ -3752,26 +4739,19 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
   for (mlir::BlockArgument ba : body.getArguments()) {
     auto rt = mlir::dyn_cast<mlir::RankedTensorType>(ba.getType());
     std::optional<ET> e = rt ? etOf(rt.getElementType()) : std::nullopt;
-    if (!rt || !rt.hasStaticShape() || !e ||
-        nkOf(rt.getElementType()) == NK::F4E2M1FN) {
+    if (!rt || !rt.hasStaticShape() || !e) {
       err = "argument element type " +
             (rt ? typeStr(rt.getElementType()) : typeStr(ba.getType())) +
             " is not supported (argument " +
             std::to_string(ba.getArgNumber()) + ": " + typeStr(ba.getType()) +
-            "; the generic lowering takes static-shape f32, f64 (computed "
-            "in f32), bf16, f8E4M3FN, i32, i8, ui8 and i1 tensors)";
+            "; the generic lowering takes static-shape tensors of " +
+            kSupportedTypes + ")";
       return mlir::failure();
     }
     argMeta.push_back({*e, {rt.getShape().begin(), rt.getShape().end()}});
     argDtype.push_back(hostDtype(rt.getElementType()));
   }
 
-  for (mlir::Value r : ret.getOperands())
-    if (nkOf(mlir::getElementTypeOrSelf(r.getType())) == NK::F4E2M1FN) {
-      err = "result element type f4E2M1FN is not supported (the host side "
-            "stages bf16, f8E4M3FN, i8 and ui8 but no sub-byte types)";
-      return mlir::failure();
-    }
 
   std::vector<PeGen> pes;
   pes.reserve(ret.getNumOperands());
@@ -3866,11 +4846,11 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
     if (idx < ps.numArgs) {
       for (int64_t d : argMeta[idx].second)
         n *= d;
-      return n;
+      return n * elemWords(argMeta[idx].first);
     }
     for (const Capture &c : ps.captures)
       if (c.idx == idx)
-        return c.t.n;
+        return c.t.n * elemWords(c.t.et);
     return 1;
   };
 
@@ -3892,7 +4872,9 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
     }
     mlir::Type relt = pg.outT.et == ET::F32 ? (mlir::Type)b.getF32Type()
                                             : (mlir::Type)b.getI32Type();
-    auto resDt = fab::DTensorType::get(ctx, relt, {pg.outT.n}, {});
+    // An i64 result leaves as two 32-bit words per element.
+    auto resDt = fab::DTensorType::get(
+        ctx, relt, {pg.outT.n * elemWords(pg.outT.et)}, {});
     auto kernel = fab::KernelOp::create(b,
         loc, mlir::TypeRange{resDt}, mlir::SymbolRefAttr::get(ctx, "fused"),
         operands);

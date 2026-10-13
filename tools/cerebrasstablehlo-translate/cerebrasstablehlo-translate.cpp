@@ -29,6 +29,7 @@
 #include "cerebrashlo/Dialect/Fabric/Transforms/Passes.h"
 #include "cerebrashlo/Emit/CslEmitter.h"
 #include "cerebrasstablehlo/Dialect/StablehloImport/IR/StablehloImport.h"
+#include "cerebrasstablehlo/Dialect/StablehloImport/Transforms/GenericLowering.h"
 #include "cerebrasstablehlo/Dialect/StablehloImport/Transforms/Passes.h"
 
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
@@ -91,6 +92,13 @@ int main(int argc, char **argv) {
       parseSourceFile<ModuleOp>(inputFile, &context);
   if (!module) {
     errs() << "error: failed to parse " << inputFile << "\n";
+    return 1;
+  }
+
+  // stablehlo.composite -> its decomposition, before the inliner drops the
+  // decomposition functions (only the composite's attribute names them).
+  if (failed(cerebrasstablehlo::stablehloimport::inlineComposites(*module))) {
+    errs() << "error: stablehlo.composite expansion failed\n";
     return 1;
   }
 

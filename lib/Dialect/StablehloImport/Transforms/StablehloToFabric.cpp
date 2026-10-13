@@ -87,6 +87,7 @@ std::string extractRanked(mlir::Type t, std::vector<int64_t> &dims) {
   return "";
 }
 
+
 struct StablehloToFabricPass
     : public impl::StablehloToFabricBase<StablehloToFabricPass> {
   using impl::StablehloToFabricBase<StablehloToFabricPass>::StablehloToFabricBase;
@@ -106,6 +107,8 @@ struct StablehloToFabricPass
                          << mode << "' (expected auto, patterns or generic)";
       return signalPassFailure();
     }
+    if (mlir::failed(inlineComposites(module)))
+      return signalPassFailure();
     if (mode == "patterns") {
       if (mlir::failed(runPatterns()))
         signalPassFailure();

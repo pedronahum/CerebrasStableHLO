@@ -1049,6 +1049,9 @@ size_t elementBytes(PJRT_Buffer_Type t) {
   case PJRT_Buffer_Type_S8:
   case PJRT_Buffer_Type_U8:
   case PJRT_Buffer_Type_F8E4M3FN:
+  case PJRT_Buffer_Type_F8E5M2:
+  // Unpacked: JAX hands sub-byte arrays over one element per byte.
+  case PJRT_Buffer_Type_F4E2M1FN:
     return 1;
   case PJRT_Buffer_Type_S16:
   case PJRT_Buffer_Type_U16:
@@ -4492,6 +4495,14 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
              : d == "f8e4m3fn" ? PJRT_Buffer_Type_F8E4M3FN
              : d == "i8"       ? PJRT_Buffer_Type_S8
              : d == "u8"       ? PJRT_Buffer_Type_U8
+             : d == "f16"      ? PJRT_Buffer_Type_F16
+             : d == "f8e5m2"   ? PJRT_Buffer_Type_F8E5M2
+             : d == "f4e2m1fn" ? PJRT_Buffer_Type_F4E2M1FN
+             : d == "i16"      ? PJRT_Buffer_Type_S16
+             : d == "u16"      ? PJRT_Buffer_Type_U16
+             : d == "u32"      ? PJRT_Buffer_Type_U32
+             : d == "i64"      ? PJRT_Buffer_Type_S64
+             : d == "u64"      ? PJRT_Buffer_Type_U64
                                : PJRT_Buffer_Type_F32;
     };
     const auto &art = loaded->sim_artifact;

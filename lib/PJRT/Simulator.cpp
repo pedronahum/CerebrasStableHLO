@@ -198,17 +198,22 @@ std::string getEnvOr(const char *name, const std::string &fallback) {
 
 /// Bytes per element of a jax_meta.json host dtype.
 size_t hostElementBytes(const std::string &dt) {
-  if (dt == "f64")
+  if (dt == "f64" || dt == "i64" || dt == "u64")
     return 8;
-  if (dt == "bf16")
+  if (dt == "bf16" || dt == "f16" || dt == "i16" || dt == "u16")
     return 2;
-  if (dt == "pred" || dt == "i8" || dt == "u8" || dt == "f8e4m3fn")
+  if (dt == "pred" || dt == "i8" || dt == "u8" || dt == "f8e4m3fn" ||
+      dt == "f8e5m2" || dt == "f4e2m1fn")
     return 1;
   return 4;
 }
 
+/// Host dtypes whose elements are not the device's 32-bit words (i64 / ui64
+/// are two words each, byte for byte, and ui32 is one: those travel raw).
 bool isNarrowHostDtype(const std::string &dt) {
-  return dt == "bf16" || dt == "f8e4m3fn" || dt == "i8" || dt == "u8";
+  return dt == "bf16" || dt == "f16" || dt == "f8e4m3fn" || dt == "f8e5m2" ||
+         dt == "f4e2m1fn" || dt == "i8" || dt == "u8" || dt == "i16" ||
+         dt == "u16";
 }
 
 float f32FromBits(uint32_t b) {
@@ -261,16 +266,89 @@ uint8_t f32ToF8e4m3fn(float f) {
   return sg | (uint8_t)code;
 }
 
-/// bf16 / f8E4M3FN / i8 / ui8 host bytes as the device's 32-bit words.
+/// The f32 value of an f16 bit pattern.
+float f16ToF32(uint16_t h) {
+  uint32_t e = (h >> 10) & 31, m = h & 1023;
+  float r;
+  if (e == 0)
+    r = std::ldexp((float)m, -24);
+  else if (e == 31) // a NaN keeps its payload: f16 m -> f32 m << 13
+    r = m ? f32FromBits(0x7f800000u | (m << 13))
+          : std::numeric_limits<float>::infinity();
+  else
+    r = f32FromBits(((e + 112) << 23) | (m << 13));
+  return (h & 0x8000) ? -r : r;
+}
+
+/// The f16 bit pattern nearest `f` (ties to even, infinity past 65504).
+uint16_t f32ToF16(float f) {
+  uint32_t b = bitsOfF32(f);
+  uint16_t sg = (uint16_t)((b >> 16) & 0x8000);
+  if (std::isnan(f)) {
+    uint16_t m = (uint16_t)((b >> 13) & 1023);
+    return sg | 0x7c00 | (m ? m : 0x200);
+  }
+  float a = std::fabs(f);
+  if (a < 6.103515625e-05f) { // subnormal: multiples of 2^-24
+    double t = (double)a * 16777216.0;
+    double lo = std::floor(t), fr = t - lo;
+    uint32_t q = (uint32_t)lo;
+    if (fr > 0.5 || (fr == 0.5 && (q & 1)))
+      ++q;
+    return sg | (uint16_t)q; // q == 1024 is the smallest normal's code
+  }
+  uint32_t ab = b & 0x7fffffff;
+  uint32_t r = (ab + 0xfff + ((ab >> 13) & 1)) & 0xffffe000;
+  if (f32FromBits(r) > 65504.0f)
+    return sg | 0x7c00;
+  return sg | (uint16_t)((((r >> 23) - 112) << 10) | ((r >> 13) & 1023));
+}
+
+/// The f32 value of an f4E2M1FN code (low 4 bits).
+float f4e2m1fnToF32(uint8_t v) {
+  static const float kVals[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f,
+                                 6.0f};
+  float r = kVals[v & 7];
+  return (v & 8) ? -r : r;
+}
+
+/// The f4E2M1FN code of a value the type represents exactly (the device
+/// keeps them so); anything else rounds to the nearest code, ties to the
+/// even one, saturating at 6 (NaN becomes -0, as XLA converts it).
+uint8_t f32ToF4e2m1fn(float f) {
+  uint8_t sg = std::signbit(f) ? 8 : 0;
+  if (std::isnan(f))
+    return 8;
+  float a = std::fabs(f);
+  uint8_t best = 0;
+  for (uint8_t c = 1; c < 8; ++c) {
+    float d = std::fabs(f4e2m1fnToF32(c) - a),
+          bd = std::fabs(f4e2m1fnToF32(best) - a);
+    if (d < bd || (d == bd && (c & 1) == 0))
+      best = c;
+  }
+  return sg | best;
+}
+
+/// Narrow host bytes (bf16, f16, f8E4M3FN, f8E5M2, f4E2M1FN, i8, ui8, i16,
+/// ui16) as the device's 32-bit words: floats widened to the f32 of the same
+/// value, integers sign- / zero-extended.
 std::vector<uint32_t> narrowToWords(const std::string &dt,
                                     const std::vector<uint8_t> &bytes) {
   std::vector<uint32_t> w;
-  if (dt == "bf16") {
+  if (hostElementBytes(dt) == 2) {
     w.resize(bytes.size() / 2);
     for (size_t k = 0; k < w.size(); ++k) {
       uint16_t h;
       std::memcpy(&h, bytes.data() + 2 * k, 2);
-      w[k] = (uint32_t)h << 16;
+      if (dt == "bf16")
+        w[k] = (uint32_t)h << 16;
+      else if (dt == "f16")
+        w[k] = bitsOfF32(f16ToF32(h));
+      else if (dt == "i16")
+        w[k] = (uint32_t)(int32_t)(int16_t)h;
+      else
+        w[k] = h;
     }
     return w;
   }
@@ -278,6 +356,10 @@ std::vector<uint32_t> narrowToWords(const std::string &dt,
   for (size_t k = 0; k < bytes.size(); ++k) {
     if (dt == "f8e4m3fn")
       w[k] = bitsOfF32(f8e4m3fnToF32(bytes[k]));
+    else if (dt == "f8e5m2")
+      w[k] = bitsOfF32(f16ToF32((uint16_t)(bytes[k] << 8)));
+    else if (dt == "f4e2m1fn")
+      w[k] = bitsOfF32(f4e2m1fnToF32(bytes[k]));
     else if (dt == "i8")
       w[k] = (uint32_t)(int32_t)(int8_t)bytes[k];
     else
@@ -286,7 +368,8 @@ std::vector<uint32_t> narrowToWords(const std::string &dt,
   return w;
 }
 
-/// The device's 32-bit words back as bf16 / f8E4M3FN / i8 / ui8 host bytes.
+/// The device's 32-bit words back as narrow host bytes (narrowToWords'
+/// types).
 /// The device keeps these values representable, so the float narrowing is
 /// exact (it still rounds to nearest even, and keeps NaN a NaN).
 std::vector<uint8_t> wordsToNarrow(const std::string &dt,
@@ -298,13 +381,25 @@ std::vector<uint8_t> wordsToNarrow(const std::string &dt,
     std::memcpy(&w, words.data() + 4 * k, 4);
     if (dt == "bf16") {
       uint16_t h;
+      // A NaN keeps its payload; one with none in the top bits is quiet.
       if ((w & 0x7fffffff) > 0x7f800000)
-        h = (uint16_t)((w >> 16) | 0x40);
+        h = (uint16_t)((w & 0x007f0000) ? (w >> 16) : ((w >> 16) | 0x40));
       else
         h = (uint16_t)((w + 0x7fff + ((w >> 16) & 1)) >> 16);
       std::memcpy(out.data() + 2 * k, &h, 2);
+    } else if (dt == "f16" || dt == "i16" || dt == "u16") {
+      uint16_t h = dt == "f16" ? f32ToF16(f32FromBits(w)) : (uint16_t)w;
+      std::memcpy(out.data() + 2 * k, &h, 2);
     } else if (dt == "f8e4m3fn") {
       out[k] = f32ToF8e4m3fn(f32FromBits(w));
+    } else if (dt == "f8e5m2") {
+      // The value is exact in f8E5M2, so it is exact in f16: the high byte.
+      uint16_t h = f32ToF16(f32FromBits(w));
+      if ((h & 0x7fff) > 0x7c00 && (h & 0x0300) == 0)
+        h |= 0x0200; // a NaN whose payload f8E5M2 would drop stays NaN
+      out[k] = (uint8_t)(h >> 8);
+    } else if (dt == "f4e2m1fn") {
+      out[k] = f32ToF4e2m1fn(f32FromBits(w));
     } else {
       out[k] = (uint8_t)(w & 0xff);
     }
