@@ -127,10 +127,12 @@ option `--stablehlo-to-fabric="lowering=..."`.
 | control flow | `while` `if` `case` | rolled loops on the PE, static or data-dependent trip count; any condition and body the rest of this table covers, nested loops and branches, outer values read from regions; pass-through (loop-invariant) slots read their init in place; a case index outside [0, N) runs the last branch |
 
 Not yet: ops outside this table (e.g. `fft`, `rng` ops, `custom_call`,
-`chlo.bessel_i1e`) are typed errors naming the op. A result whose buffers
-exceed 40 KB, whose buffers plus estimated code exceed the 48 KB PE, or
-that touches a tensor of more than 2^15 - 1 elements is a typed error
-too (no cross-PE splitting yet).
+`chlo.bessel_i1e`) are typed errors naming the op. A result that does not
+fit one PE (its buffers, code and runtime past the 47 KB a PE links with;
+DESIGN.md §3.4, "PE memory bounds") is a typed error too, from the
+importer or, under the simulator backend, from cslc's link (no cross-PE
+splitting yet). Tensors of more than 2^15 - 1 elements are fine as long
+as they are never stored (views and splats; such PEs use i32 indices).
 
 ### tlaloc device suite on the simulator
 
@@ -191,6 +193,10 @@ saturation, bitcasts, host boundary) — all against XLA:CPU.
 NaN in the unread triangle, non-positive-definite input), every
 `triangular_solve` attribute combination, `sort` (JAX's comparators, NaN,
 signed zeros, ties) and f64 computed in f32, against XLA:CPU.
+`test/memory_simulator_test.py` covers in-place updates after loops and
+branches and into dying host inputs, the PE memory bounds (a PE with
+43 KB of buffers that links, one cslc cannot fit reported as a typed
+error) and i32 indices over tensors of more than 2^15 − 1 elements.
 `test/stablehlo_text_compare.py <file>` runs any StableHLO text file on
 XLA:CPU and on the plugin with the same random inputs (e.g. a dumped
 tlaloc program retyped from f64 to f32: the 20 such LU / QR / eigh-loop

@@ -7,9 +7,9 @@ plugin, on the host interpreter and on the WSE simulator
 evidence is, why it happens and what a fix looks like. COVERAGE.md says what
 is supported; DESIGN.md §3.4 says how the generic lowering works.
 
-Snapshot: 2026-10-13, after the element-types / chlo / hygiene stage. §2–§4,
-§7, §9 and §10 are resolved (kept below for the record); §1 (scale) is what
-remains, with §5, §6, §8 and §11. Re-measure before relying on the numbers.
+Snapshot: 2026-10-13, after the memory and code-size stage. §2–§4, §6–§10
+are resolved (kept below for the record); §1 (scale) is what remains, with
+§5 and §11. Re-measure before relying on the numbers.
 
 ## How to measure
 
@@ -25,6 +25,8 @@ under `$TLALOC_LANE_WORK` (default `~/.cache/tlaloc-cerebras-lane`).
 | `results.py <dir>` | Per-class pass/fail/skip of JUnit XMLs, and each failure's first typed error. |
 | `regress.sh <dir>` | This repo's Python suites, host then simulator. |
 | `test/pe_quirks_simulator_test.py` | The PE arithmetic quirks and the cslc behaviours the generic prelude works around (§7), on one-PE CSL probes in `test/pe_probes/`. |
+| `tools/pe_size/helper_probes.py` | Measures each prelude helper's PE bytes with cslc and regenerates `PeHelperSizes.inc` (§6). Re-run after changing the prelude. |
+| `tools/pe_size/calibrate.py` | Compiles every corpus program with cslc and checks each PE's real footprint lies inside the importer's bounds (§6). |
 
 Also: `test/stablehlo_text_compare.py <file> [seed]` runs any pretty-printed
 StableHLO on XLA:CPU and on the plugin; `CEREBRASSTABLEHLO_GENERIC_DUMP=<file>`
@@ -55,9 +57,11 @@ CausalLmTraining 2. The 2 extra skips (vs Metal) are the dispatch-rate tests.
 result of a program its own PE in the composer's snake grid, with no routes
 between PEs, and that PE computes the result's whole cone with scalar loops.
 
-- **Limits:** loop counters and flat indices are `i16`, so a tensor over
-  2^15 − 1 elements is rejected (even a splat). A PE has about 48 KB for code
-  and data (40 KB data budget). The importer loud-fails at both.
+- **Limits:** a PE links when its code, constants and data end by 47 KB
+  (the task table takes the last 1 KB); §6 says how the importer checks
+  it. Tensors over 2^15 − 1 elements get i32 indices (88407e6)
+  but only views and splats of them fit: every corpus program that hit
+  the old 2^15 cap needs 575 KB to 10 MB of buffers on one PE.
 - **Fails today** (about 18 corpus programs):
   - BlockwisePagedAttention: 400×16×2×8 and 300×16×2×8 KV caches.
   - MoeExperts: 16×64×64 expert weights.
@@ -149,13 +153,40 @@ than the old unrolled code.
   - Keep the long training class out of the default simulator run and run it
     nightly.
 
-## 6. Code-size estimate is fitted, not measured
+## 6. Code-size estimate is fitted, not measured — resolved
 
-The generic lowering estimates PE code at 30 bytes per CSL line
-(`kCodeBytesPerLine`), fitted on 4 compiled PEs. An overestimate rejects
-programs that would fit. An underestimate still ends in a loud `cslc` link
-error ("ran out of PE memory"), so it is safe but wasteful. **Fix:** fit the
-estimate on more PEs, or read the real size back from `cslc` and retry.
+The generic lowering estimated PE code at 30 bytes per CSL line
+(`kCodeBytesPerLine`), fitted on 4 compiled PEs, with a separate 40 KB
+data budget. Measured against cslc on the 418 PEs of the corpus, that
+estimate was off both ways: it underestimated code and runtime by up to
+11 KB on helper-heavy PEs (polygamma, lgamma, sin / cos) and rejected any
+PE with more than 40 KB of buffers however small its code.
+
+- **Done (3e43b23):** what links is now known exactly — a PE links when
+  the end of its .bss is at most 48128 bytes (probe: links at 48128, fails
+  4 bytes later; the 1 KB task table goes at the next 1 KB boundary). The
+  importer bounds each PE: at least buffers + 3072 bytes; at most buffers
+  + 5120 + 24 per statement line + the cslc-measured size of each helper,
+  math function and compiler-rt routine called (`PeHelperSizes.inc`).
+  Below the upper bound: accepted. Above the lower bound: typed error. In
+  between: typed error by default; under the simulator backend
+  (`CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link`) accepted with a note, and
+  cslc's link decides — a failed link is a typed "does not fit in PE
+  memory" error. So the simulator path never rejects a PE that links and
+  never runs one that does not.
+- **Measured:** all 418 corpus PEs lie inside their bounds
+  (`tools/pe_size/calibrate.py`: upper bound 620–10064 bytes above the
+  footprint, median 2476; lower bound 284–17268 below). An 11000-element
+  sum (43 KB of buffers, past the old budget) links and matches XLA:CPU
+  on the simulator (memory_simulator_test.py).
+- **Corpus:** unchanged at 256/281. The two programs that failed on the
+  old budget do not fit: the 41 KB one has another result with 223 KB of
+  buffers, and the "48 KB" one, now left to the link, is refused by cslc
+  ("ran out of PE memory").
+- **Left:** the upper bound is an envelope fitted on the corpus (plus a
+  620-byte margin at its tightest point), so a new kind of program could
+  exceed it; outside the simulator backend that ends in cslc's own link
+  error. Re-run calibrate.py after changing the lowering.
 
 ## 7. `sh_z` workarounds and PE quirks — resolved
 
@@ -188,12 +219,31 @@ the gitignored `build/probe1..7`.
   would change results without a measured gain. Run the test before
   changing scalar semantics.
 
-## 8. Conservative copies after loops
+## 8. Conservative copies after loops — resolved
 
-Loop state backed by a host input, and pass-through arguments, are tracked
-conservatively, so some in-place updates after a `while` fall back to a copy.
-This is correct but costs PE memory, which feeds §1. **Fix:** a precise
-liveness analysis over loop regions.
+Loop state backed by a host input, and pass-through arguments, were
+tracked conservatively, so some in-place updates after a `while` fell
+back to a copy.
+
+- **Done (88407e6):** values defined inside a while / if / case are dead
+  once it ends (SSA scoping), so they no longer hold a host input against
+  an in-place update after it. No corpus program had that shape (0 bytes
+  there); the lit test generic_memory.mlir and memory_simulator_test.py
+  have it. An operand that is a contiguous view at offset 0 (a broadcast
+  adding a unit dimension) is now taken over like a plain buffer (4
+  triangular_solve right-hand sides in Vmap programs). Every copy left at
+  an in-place site in the corpus (16: while inits and triangular_solve
+  right-hand sides) is of an array read again later — needed.
+- **Also done:** elementwise ops write into a host input that dies at
+  them (never a dense constant inside a loop body, nor the PE's final
+  result, which can live in the stage output). Measured over the corpus:
+  1,035,508 → 1,006,992 bytes of PE buffers with both changes (−28,516,
+  2.8%), 101 PEs in 71 programs smaller, none larger; the largest single saving 15104 →
+  11008 bytes.
+- **Not done:** sharing work between results. Each result is its own
+  PE and @fused rectangle with one output buffer, so sharing a cone needs
+  either routes between PEs or several results on one PE — the §1 work,
+  not a cheap change.
 
 ## 9. Index types — resolved
 
