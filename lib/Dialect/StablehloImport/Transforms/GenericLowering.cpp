@@ -3146,11 +3146,16 @@ PV PeGen::resultFrom(const PV &src, mlir::Value srcVal, mlir::Operation *op,
   // unless another value still alive (a reshape of it, or the result)
   // shares the array.
   bool input = src.buf < 0 && !src.p.empty() && inputFree(srcVal);
-  if (isPlain(src) && (pooled || input) && dying.contains(srcVal) &&
-      uses == 1) {
+  // A contiguous view at offset 0 (a broadcast or reshape that only adds
+  // unit dimensions, say) is laid out like the buffer itself: it can be
+  // taken over the same way, its reference standing in for the buffer's.
+  bool flat = isPlain(src) || (isContiguous(src) && src.voff == 0);
+  if (flat && (pooled || input) && dying.contains(srcVal) && uses == 1) {
     dying.erase(srcVal);
     PV r = src;
     r.t = t;
+    r.view = false;
+    r.vst.clear();
     return r;
   }
   PV r = newBuf(t);
