@@ -1,0 +1,17 @@
+// math.log_f32 on 64 runtime inputs (pe_quirks_simulator_test.py).
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math = @import_module("<math>");
+var inp = @zeros([64]u32);
+var res = @zeros([64]u32);
+var inp_ptr: [*]u32 = &inp;
+var res_ptr: [*]u32 = &res;
+fn compute() void {
+  for (@range(i16, 64)) |i| { res[i] = @bitcast(u32, math.log_f32(@bitcast(f32, inp[i]))); }
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(inp_ptr, "inp");
+  @export_symbol(res_ptr, "res");
+  @export_symbol(compute);
+}

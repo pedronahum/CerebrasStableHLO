@@ -1,0 +1,72 @@
+// Appended to the generic lowering's prelude by pe_quirks_simulator_test.py:
+// runs the prelude's scalar helpers on runtime inputs (`inp`, so nothing is
+// folded at compile time) and stores the results in `res`.
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math = @import_module("<math>");
+var inp = @zeros([64]u32);
+var res = @zeros([64]u32);
+var inp_ptr: [*]u32 = &inp;
+var res_ptr: [*]u32 = &res;
+fn wi(k: i16) i32 { return @bitcast(i32, inp[k]); }
+fn wf(k: i16) f32 { return @bitcast(f32, inp[k]); }
+fn wl(k: i16) i64 { return @bitcast(i64, @as(u64, inp[k]) | (@as(u64, inp[k + 1]) << 32)); }
+fn pi(k: i16, v: i32) void { res[k] = @bitcast(u32, v); }
+fn pf(k: i16, v: f32) void { res[k] = @bitcast(u32, v); }
+fn pl(k: i16, v: i64) void {
+  const u = @bitcast(u64, v);
+  res[k] = @as(u32, u & 0xffffffff);
+  res[k + 1] = @as(u32, u >> 32);
+}
+fn compute() void {
+  // inp: 0 = -7, 1 = 2, 2 = 7, 3 = -2, 4 = NaN, 5 = 1.0, 6 = 3e9 (f32),
+  // 7 = 2^32 (f32), 8..9 = i64 -7, 10..11 = i64 -2, 12 = 1e19 (f32),
+  // 13 = 1.0000001 (f32), 14 = 0.7 (f32), 15 = 70000.5 (f32),
+  // 16 = 1.375 (f32), 17 = 5.0 (f32), 18..19 = u64 2^63 + 2^39 + 1,
+  // 20 = 0xfffffff9 (ui32), 21 = 40, 22 = -3e9 (f32), 23..24 = i64
+  // 3000000001, 25 = 1e30, 26 = 123456.7, 27 = -1e5, 28 = -64.5 (f32).
+  pi(0, sh_shrai(wi(0), wi(1)));
+  pi(1, sh_divi(wi(2), wi(3)));
+  pi(2, sh_remi(wi(2), wi(3)));
+  pi(3, sh_divi(wi(0), wi(1)));
+  pi(4, sh_remi(wi(0), wi(1)));
+  pi(5, sh_b(sh_nef(wf(4), wf(4))));
+  pi(6, sh_f2i(wf(4)));
+  pi(7, sh_f2i(wf(6)));
+  pi(8, sh_f2u32(wf(6)));
+  pi(9, sh_f2u32(wf(7)));
+  pl(10, sh_f2l(wf(12)));
+  pl(12, sh_f2ul(wf(12)));
+  pl(14, sh_divl(wl(8), wl(10)));
+  pl(16, sh_reml(wl(8), wl(10)));
+  pl(18, sh_shral(wl(8), @as(i64, wi(1))));
+  pf(20, sh_logf(wf(13)));
+  pf(21, sh_logf(wf(14)));
+  pf(22, sh_rf16(wf(15)));
+  pf(23, sh_rf8e5m2(wf(16)));
+  pf(24, sh_rf4e2m1(wf(17)));
+  pf(25, sh_u64tof(wl(18)));
+  pf(26, sh_u32tof(wi(20)));
+  pi(27, sh_divu(wi(20), wi(1)));
+  pi(28, sh_clampu(wi(20), wi(21)));
+  pi(29, sh_clampl(wl(8), wi(21)));
+  pi(30, sh_clampul(wl(18), wi(21)));
+  pf(31, math.log_f32(wf(13)));
+  pf(32, math.log_f32(wf(14)));
+  pi(33, sh_shrli(wi(0), wi(1)));
+  pl(34, sh_f2l(wf(6)));
+  pl(36, sh_f2l(wf(22)));
+  pl(38, sh_f2ul(wf(6)));
+  pf(40, @as(f32, wl(23)));
+  pf(41, @as(f32, 0 - wl(23)));
+  pf(42, sh_sinf(wf(25)));
+  pf(43, sh_cosf(wf(26)));
+  pf(44, sh_sinf(wf(27)));
+  pf(45, sh_expf(wf(28)));
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(inp_ptr, "inp");
+  @export_symbol(res_ptr, "res");
+  @export_symbol(compute);
+}

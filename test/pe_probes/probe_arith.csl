@@ -1,0 +1,48 @@
+// PE arithmetic on runtime operands (pe_quirks_simulator_test.py).
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+const math = @import_module("<math>");
+var inp = @zeros([64]u32);
+var res = @zeros([64]u32);
+var inp_ptr: [*]u32 = &inp;
+var res_ptr: [*]u32 = &res;
+fn b2u(c: bool) u32 { if (c) { return 1; } return 0; }
+fn compute() void {
+  const a = @bitcast(i32, inp[0]);   // 7
+  const b = @bitcast(i32, inp[1]);   // -2
+  const c = @bitcast(i32, inp[2]);   // -7
+  const d = @bitcast(i32, inp[3]);   // 2
+  const nan = @bitcast(f32, inp[4]); // NaN
+  const one = @bitcast(f32, inp[5]); // 1.0
+  const near = @bitcast(f32, inp[6]); // 1 + 2^-20
+  const big = @bitcast(f32, inp[7]); // 3e9
+  res[0] = @bitcast(u32, a % b);
+  res[1] = @bitcast(u32, c >> @as(u32, d));
+  res[2] = @bitcast(u32, c / d);
+  res[3] = @bitcast(u32, a / b);
+  res[4] = @bitcast(u32, c % d);
+  res[5] = b2u(nan != nan);
+  res[6] = b2u(nan == nan);
+  res[7] = b2u(nan < one);
+  res[8] = b2u(nan > one);
+  res[9] = b2u(!(nan == one));
+  res[10] = @bitcast(u32, math.log_f32(near));
+  res[11] = @bitcast(u32, @as(i32, big));
+  res[12] = @bitcast(u32, @as(i32, nan));
+  res[13] = @bitcast(u32, c >> @as(u32, 31));
+  res[14] = @bitcast(u32, math.exp_f32(one));
+  res[15] = @bitcast(u32, math.sqrt_f32(near));
+  res[16] = @bitcast(u32, one / near);
+  res[17] = b2u(nan <= one);
+  res[18] = b2u(nan >= one);
+  res[19] = @as(u32, big);
+  res[20] = @as(u32, @bitcast(u64, @as(i64, big)) & 0xffffffff);
+  res[21] = @bitcast(u32, math.sin_f32(@bitcast(f32, inp[8])));
+  res[22] = @bitcast(u32, math.exp_f32(@bitcast(f32, inp[9])));
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(inp_ptr, "inp");
+  @export_symbol(res_ptr, "res");
+  @export_symbol(compute);
+}

@@ -1,0 +1,142 @@
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+export var sh_z: i16 = 0;
+var inp = @zeros([64]u32);
+var res = @zeros([64]u32);
+var a = @zeros([48]f32);
+var b = @zeros([8]f32);
+var inp_ptr: [*]u32 = &inp;
+var res_ptr: [*]u32 = &res;
+// 24 small constant-count loop nests, the shape of the generic lowering's
+// elementwise code. Without sh_z in the trip counts LLVM unrolls them.
+fn compute() void {
+  for (@range(i16, 48)) |i| { a[(i)] = @as(f32, inp[i]); }
+  for (@range(i16, 8)) |i| { b[(i)] = @as(f32, inp[48 + i]); }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 2.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 3.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 4.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 5.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 6.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 7.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 8.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 9.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 10.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 11.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 12.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 13.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 14.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 15.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 16.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 17.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 18.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 19.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 20.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 21.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 22.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 23.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 24.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 6)) |i| {
+    for (@range(i16, 8)) |j| {
+      a[(i*8 + j)] = a[i*8 + j] * 25.0 + b[j] - @as(f32, i);
+    }
+  }
+  for (@range(i16, 48)) |i| { res[(i)] = @bitcast(u32, a[i]); }
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(inp_ptr, "inp");
+  @export_symbol(res_ptr, "res");
+  @export_symbol(compute);
+}

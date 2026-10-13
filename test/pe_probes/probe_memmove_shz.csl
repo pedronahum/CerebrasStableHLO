@@ -1,0 +1,25 @@
+param memcpy_params;
+const sys_mod = @import_module("<memcpy/memcpy>", memcpy_params);
+export var sh_z: i16 = 0;
+var inp = @zeros([64]u32);
+var res = @zeros([64]u32);
+var a = @zeros([64]f32);
+var b = @zeros([16]f32);
+var inp_ptr: [*]u32 = &inp;
+var res_ptr: [*]u32 = &res;
+// A window copied out of `a` at a runtime offset, then written back into
+// `a` at another: memcpy forwarding can merge the two into a memmove.
+fn compute() void {
+  for (@range(i16, 64 + sh_z)) |i| { a[(i) | sh_z] = @as(f32, inp[i]); }
+  const s = @as(i16, inp[62]);
+  const t = @as(i16, inp[63]);
+  for (@range(i16, 16 + sh_z)) |i| { b[(i) | sh_z] = a[s + i]; }
+  for (@range(i16, 16 + sh_z)) |i| { a[(t + i) | sh_z] = b[i]; }
+  for (@range(i16, 64 + sh_z)) |i| { res[(i) | sh_z] = @as(u32, a[i]); }
+  sys_mod.unblock_cmd_stream();
+}
+comptime {
+  @export_symbol(inp_ptr, "inp");
+  @export_symbol(res_ptr, "res");
+  @export_symbol(compute);
+}
