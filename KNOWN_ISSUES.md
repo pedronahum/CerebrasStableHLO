@@ -7,9 +7,9 @@ plugin, on the host interpreter and on the WSE simulator
 evidence is, why it happens and what a fix looks like. COVERAGE.md says what
 is supported; DESIGN.md §3.4 says how the generic lowering works.
 
-Snapshot: 2026-10-12, after the indexing and control-flow work. f64,
-cholesky, triangular_solve and sort were being added at the time of
-writing (§2–§3 below); re-measure before relying on the numbers.
+Snapshot: 2026-10-13, after the windowed-ops and narrow-types work. §2–§4
+are resolved (kept below for the record); §1 (scale) is what remains.
+Re-measure before relying on the numbers.
 
 ## How to measure
 
@@ -38,9 +38,13 @@ Measured so far (simulator, one Gradle call per class):
 | foundations | 73 | 43 pass, 12 fail, 6 skip |
 | indexing (gather/scatter/dynamic slices/while) | 97 | + Embedding 2/2, KvCacheWrite 1/1, PagedAttention 3/3, BlockwisePagedAttention 2/4, GatedDeltaOps 1/4 |
 | control flow (if/case, views) | 97 | unchanged; Linalg 0/11 |
+| f64 in f32, cholesky, triangular_solve, sort | 217 | + Linalg 8/11 (3 skip), Vmap 10/10, Rng 5/5, F64Grad 2/3 (1 skip) |
+| convolution, reduce_window, chlo gamma functions, bf16 / f8E4M3FN / i8 / ui8 | 256 | whole suite: 134 pass, 68 skip, 11 fail (Metal: 147 / 66 / 0) |
 
 Every failure is a typed importer error that names the op or limit; none
-measured so far is a wrong result.
+measured so far is a wrong result. The 11 remaining failures are all §1:
+BlockwisePagedAttention 2, GatedDeltaOps 2, MoeExperts 3, Qwen35MoeParity 2,
+CausalLmTraining 2. The 2 extra skips (vs Metal) are the dispatch-rate tests.
 
 ## 1. Scale: one result's computation runs on one PE
 
@@ -67,13 +71,15 @@ between PEs, and that PE computes the result's whole cone with scalar loops.
   tables or a fabric request/response. Widening the counters to `i32` lifts
   the 32767-element cap but not the memory one.
 
-## 2. f64 (about 90 programs)
+## 2. f64 (about 90 programs) — resolved
 
 Programs with f64 arguments or types are rejected. This affects:
 F64Ops, F64Grad, Linalg, most of Vmap, and Rng (Box-Muller normal draws use
 f64 internally: PjrtRngSmokeTest's 2 failures).
 
-- **Plan, in progress:** compute f64 as f32 on the wafer and convert buffers
+- **Done:** f64 is computed as f32 on the wafer (DESIGN.md §3.4). Linalg,
+  Vmap, F64Grad, F64Ops and Rng pass on the simulator.
+- **How:** compute f64 as f32 on the wafer and convert buffers
   at the plugin boundary (commit 2a35518), with
   `TestBackend.f64IsDouble = false` for Cerebras in tlaloc (7189e746), the
   same policy as MetalHLO. Tests that need true doubles then skip by name.
@@ -85,30 +91,36 @@ f64 internally: PjrtRngSmokeTest's 2 failures).
   XLA:CPU on the simulator. The other 39 stopped at triangular_solve (24) or
   sort (15).
 
-## 3. Missing ops
+## 3. Missing ops — resolved
 
 | Op | First errors in the corpus | Blocks | Status |
 |---|---|---|---|
-| `triangular_solve` | 27 | Linalg, GatedDeltaOps, Vmap, Qwen35Moe | being added (ba83da2) |
-| `cholesky` | 7 | Linalg, Vmap | being added (ba83da2) |
-| `sort` | 6, plus 15 f64 programs once retyped | Vmap qr/eigh, Linalg eigh, MoE routing | being added (ba83da2) |
-| `convolution` | 6 | ConvSmoke, ConvTranspose (1 of 2 fails), GatedDelta conv | planned next |
-| `reduce_window` | 4 | Pooling | planned next |
-| `chlo.polygamma` / `lgamma` / `digamma` | 4–8 | special-function tests | not planned |
+| `triangular_solve` | 27 | Linalg, GatedDeltaOps, Vmap, Qwen35Moe | done (ba83da2) |
+| `cholesky` | 7 | Linalg, Vmap | done (ba83da2) |
+| `sort` | 6, plus 15 f64 programs once retyped | Vmap qr/eigh, Linalg eigh, MoE routing | done (ba83da2) |
+| `convolution` | 6 | ConvSmoke, ConvTranspose (1 of 2 fails), GatedDelta conv | done (e94682e) |
+| `reduce_window` | 4 | Pooling | done (e94682e) |
+| `chlo.polygamma` / `lgamma` / `digamma` | 4–8 | special-function tests | done (83db7e2) |
 
 Add any new op as one more case in `PeGen::lowerOp`. Read operands through
 `atv()` (or `at()` only on contiguous values: a strided view reaching `at()`
 sets `viewMisuse`, which becomes a typed error). Never make a view writable or
 hand it over.
 
-## 4. Narrow and integer element types
+## 4. Narrow and integer element types — resolved
 
 bf16, f8 (E4M3FN / E5M2), i8 and ui8 are rejected. This blocks Bf16,
 NarrowFloat, MixedPrecision, Fp8KvCache, Quant and Qwen35Moe (f8/i8).
 **Fix:** the same storage/compute split as MetalHLO: compute in f32 holding
 exactly representable values, round in the graph at each convert, and
 encode/decode buffers at the plugin boundary (MetalHLO's
-`NarrowFloat.swift` has the codecs). Planned for the next stage.
+`NarrowFloat.swift` has the codecs).
+**Done (dcf5fd5):** bf16, f8E4M3FN, i8 and ui8 (and f4E2M1FN inside a
+program) as above, rounded after every op that makes new values, matching
+XLA:CPU bit for bit on converts. f8E5M2, f16 and i16 are still typed
+errors (no tlaloc program uses them). tlaloc's Bf16 gradient probe needed
+`TestBackend.foldsConvertPairs = false` (tlaloc 563e0a45): like MetalHLO,
+the lowering never elides an f32 → bf16 → f32 pair.
 
 ## 5. Simulator time
 
@@ -117,7 +129,10 @@ compile in the `cs_sdk` VM per new program. Rolled loops simulate more slowly
 than the old unrolled code.
 
 - **PjrtBoundedTrainingTest:** 31 programs, 40 SGD steps; about 900–1070 s
-  in one Gradle call.
+  in one Gradle call (998 s on 2026-10-13).
+- **PjrtLinalgTest:** about 900 s. **PjrtVmapTest:** run it one method per
+  Gradle call; the batched QR / eigh method alone takes about 2150 s, and
+  the whole class in one call is far past the ~10-minute budget.
 - **Dispatch-rate tests:** tlaloc skips its two dispatch-rate tests on the
   simulator (`TestBackend.isWaferSimulator` / `noFastDispatch`, commit
   d4650844). Before the skip, one measured 1030 ms per call and the other

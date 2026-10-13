@@ -14,7 +14,8 @@ error message points back here.
 - **Loud-fail**: the importer rejects with a typed error pointing at
   this doc; not silently miscompiled.
 - **Unknown**: not exercised, no test on file. Likely loud-fail.
-- All dtypes are `f32` unless stated; non-f32 is a loud-fail today.
+- All dtypes are `f32` unless stated. The pattern lowering is f32-only;
+  the generic lowering's types are in its table below.
 
 ## Elementwise & shape ops (S1, op-by-op)
 
@@ -107,54 +108,68 @@ option `--stablehlo-to-fabric="lowering=..."`.
 
 | area | supported | notes |
 |---|---|---|
-| element types | `f32`, `f64` (computed in f32), `i32`, `i1` | i1 lives on the device as 0/1 words; the plugin packs/unpacks host booleans. f64 is held and computed as f32 on the wafer (DESIGN.md §3.4): arguments narrowed to the nearest f32, results widened; an f64 constant f32 cannot hold (it would become ±inf or 0) and `bitcast_convert` of f64 are typed errors; `CEREBRASSTABLEHLO_F64=error` makes any f64 a typed error. Anything else (bf16, i64, ui8, fp8, …) is a typed error naming the type. |
+| element types | `f32`, `f64` (computed in f32), `i32`, `i1`, `bf16`, `f8E4M3FN`, `i8`, `ui8`; `f4E2M1FN` inside a program | i1 lives on the device as 0/1 words; the plugin packs/unpacks host booleans. f64 is held and computed as f32 on the wafer (DESIGN.md §3.4): arguments narrowed to the nearest f32, results widened; an f64 constant f32 cannot hold (it would become ±inf or 0) and `bitcast_convert` of f64 are typed errors; `CEREBRASSTABLEHLO_F64=error` makes any f64 a typed error. bf16 / f8E4M3FN live in f32 words and i8 / ui8 in i32 words, rounded back to the type after every op that makes new values (elementwise inline; dots, reductions and convolutions accumulate wide and round once, as XLA does); rounding follows XLA's `convert` (ties to even, f8E4M3FN overflow → NaN, float → i8 / ui8 saturating). f4E2M1FN only comes from `bitcast_convert` of bytes and leaves through `convert`; rounding to it, and f4E2M1FN arguments / results, are typed errors. Anything else (f16, i16, i64, ui32, complex, …) is a typed error naming the type. |
 | shapes | any static rank, rank-0 included | zero-element tensors loud-fail |
 | constants | splat and dense, any shape | splats inline as scalars; dense constants become captured host inputs |
 | arithmetic | `add` `subtract` `multiply` `divide` `remainder` `maximum` `minimum` `power` `atan2` `negate` `abs` `sign` | integer ops wrap; integer `divide`/`remainder` by 0 give -1 / the dividend; `INT_MIN / -1` wraps; f32 min/max propagate NaN; f32 `remainder` is exact (fmod) |
 | bitwise | `and` `or` `xor` `not` `shift_left` `shift_right_logical` `shift_right_arithmetic` | i32 and i1; shifts ≥ 32 follow the spec |
 | math | `exponential` `log` `sqrt` `rsqrt` `sine` `cosine` `tan` `tanh` `logistic` `exponential_minus_one` `log_plus_one` `floor` `ceil` `is_finite` | f32; CSL `<math>` plus helpers in the program prelude |
+| special functions | `chlo.lgamma` `chlo.digamma` `chlo.polygamma` | prelude helpers expanded as XLA legalizes them (Lanczos with reflection; Hurwitz zeta by Euler–Maclaurin); poles, ±inf and NaN as XLA |
 | logic | `compare` (FLOAT / SIGNED / UNSIGNED / TOTALORDER, all six directions) `select` `clamp` | TOTALORDER (f32) compares integer keys in IEEE totalOrder |
-| conversion | `convert` between f32 / f64 / i32 / i1, `bitcast_convert` f32 ↔ i32 | f32 → i32 truncates and saturates, NaN → 0; f32 ↔ f64 is the identity on the device |
+| conversion | `convert` between every supported type; `bitcast_convert` f32 ↔ i32, i8 ↔ ui8, ui8 / i8 ↔ f8E4M3FN, ui8 / i8 → 2 × f4E2M1FN | float → i32 / i8 / ui8 truncates and saturates, NaN → 0; f32 ↔ f64 is the identity on the device; f32 → bf16 / f8E4M3FN bit-exact with XLA |
 | shape | `iota` `broadcast_in_dim` `reshape` `transpose` `slice` `pad` (edge, negative, interior) `concatenate` `reverse` | `broadcast_in_dim` / `transpose` / `slice` are strided views read in place (no buffer) |
 | reduction | `reduce` over any set of axes, any number of operands | the body is compiled to scalar code (sum / max / min / argmax-style compare+select bodies all work); it may read scalars defined outside it |
 | sorting | `sort` along any dimension, any number of operands | stable insertion sort; the comparator runs as scalar code (JAX's TOTALORDER float comparator, FLOAT / SIGNED comparators, descending orders) |
 | linear algebra | `cholesky` (lower / upper) `triangular_solve` (left_side, lower, transpose_a NO_TRANSPOSE / TRANSPOSE / ADJOINT, unit_diagonal) | any batch dims; only the named triangle is read; cholesky zeroes the other triangle and returns an all-NaN matrix for a non-positive or NaN pivot (as XLA); LU / QR / eigh arrive as `while` loops over the ops in this table |
-| contraction | `dot_general` with any batching and contracting dimensions | f32 or i32, accumulated in the result type |
+| contraction | `dot_general` with any batching and contracting dimensions | f32 or i32, accumulated in the result type (bf16 / f8 in f32, rounded once) |
+| windowed | `convolution` `reduce_window` | convolution: strides, padding (negative crops), lhs / rhs dilation, `window_reversal`, `feature_group_count`, `batch_group_count`, any layout, f32 or i32. reduce_window: N operands, base / window dilation, padding; a tap in the padding or a dilation hole is skipped (XLA's behaviour; the spec text would apply the body to the init value there, which differs only for a non-identity init) |
 | indexing | `gather` `scatter` `dynamic_slice` `dynamic_update_slice` | i32 indices. gather / dynamic_slice / dynamic_update_slice clamp the start into the operand; scatter drops an update window that does not fit (as XLA does); any scatter update computation (set, add, max, multi-operand); operand / index batching dims supported |
 | control flow | `while` `if` `case` | rolled loops on the PE, static or data-dependent trip count; any condition and body the rest of this table covers, nested loops and branches, outer values read from regions; pass-through (loop-invariant) slots read their init in place; a case index outside [0, N) runs the last branch |
 
-Not yet: `reduce_window`, `convolution`, `chlo.*` special
-functions — each a typed error naming the op. A result whose buffers
+Not yet: ops outside this table (e.g. `erf`, `popcnt`, `fft`, `rng`
+ops, `custom_call`) are typed errors naming the op. A result whose buffers
 exceed 40 KB, whose buffers plus estimated code exceed the 48 KB PE, or
 that touches a tensor of more than 2^15 - 1 elements is a typed error
 too (no cross-PE splitting yet).
 
 ### tlaloc device suite on the simulator
 
-`TLALOC_TEST_PJRT_TARGET=cerebras CEREBRASSTABLEHLO_BACKEND=simulator`
-(tlaloc's `runtime-pjrt` jvmTest, one class at a time) passes
-`PjrtShapePlumbingSmokeTest` (compare/select/slice/pad/concatenate),
-`PjrtTanAtanSmokeTest` (tan / atan2 forward and gradient graphs),
-`PjrtSessionI32BufferTest` (i32 inputs above 2²⁴), `PjrtSessionSmokeTest`,
-`PjrtFlipSmokeTest`, `PjrtMetalSmokeTest`, `PjrtCerebrasSmokeTest`,
-`PjrtBoundedTrainingTest` (40 SGD steps over 31 programs),
-`PjrtEmbeddingSmokeTest` (gather forward, scatter-add gradient),
-`PjrtKvCacheWriteSmokeTest` (scatter into a cache argument, in place),
-`PjrtPagedAttentionSmokeTest`, `PjrtRngSmokeTest`, `PjrtLinalgTest` (8
-pass; the 3 checks that need double precision skip by name),
-`PjrtVmapTest` (all 10, batched cholesky / triangular solves / LU / QR /
-eigh included), `PjrtF64GradTest` (2 pass, 1 double-precision skip), and
-the f32 cases of `PjrtConvTransposeSmokeTest`,
-`PjrtBlockwisePagedAttentionTest`, `PjrtGatedDeltaOpsTest` and
-`PjrtSessionConcurrencyTest`. The rest of those classes stop at the typed
-errors above: `convolution` (also `PjrtF64OpsTest`), or a KV cache /
-state too large for one PE (e.g. a 400x16x2x8 cache). Linear algebra is
-slow to simulate — one Gradle call for `PjrtLinalgTest` takes about 15
-minutes and the batched QR / eigh case of `PjrtVmapTest` about 36 — since
-every result recomputes its whole cone on one PE with scalar loops.
-(With the simulator,
-tlaloc skips its two dispatch-rate tests by name —
-`TestBackend.isWaferSimulator`.)
+Measured 2026-10-13 with `TLALOC_TEST_PJRT_TARGET=cerebras
+CEREBRASSTABLEHLO_BACKEND=simulator`, over the whole of tlaloc's
+`runtime-pjrt` jvmTest, one Gradle call per class (`PjrtVmapTest` one per
+method). There are 213 tests in 66 classes:
+
+| | pass | skip | fail |
+|---|---|---|---|
+| Cerebras, WSE simulator | 134 | 68 | 11 |
+| Metal (MetalHLO), for comparison | 147 | 66 | 0 |
+
+- **Skips.** 66 of the 68 skips are the same tests Metal skips: CUDA-, TPU- and
+  KPTX-only tests, benchmarks, and the checks that need double precision.
+  The other 2 are tlaloc's dispatch-rate tests, which skip on the
+  simulator by name (`TestBackend.isWaferSimulator`).
+- **Failures.** All 11 are typed importer errors about scale: a tensor
+  over 2^15 − 1 elements, or a result that needs more than one PE's memory.
+  None is a wrong result. They are:
+  - `PjrtBlockwisePagedAttentionTest`: 2 of 4 (400x16x2x8 and 300x16x2x8 KV caches).
+  - `PjrtGatedDeltaOpsTest`: 2 of 4 (3x400x48 and 4x64x160 states).
+  - `PjrtMoeExpertsTest`: 3 of 3 (16x64x64 expert weights).
+  - `PjrtQwen35MoeParityTest`: 2 of 2 (236 KB and 298 KB on one PE).
+  - `PjrtCausalLmTrainingTest`: 2 of 2 (117 KB and 187 KB on one PE).
+- **Every other class with device tests passes all of them.** That includes
+  convolutions (`PjrtConvSmokeTest`, `PjrtConvTransposeSmokeTest`), pooling
+  (`PjrtPoolingSmokeTest`), the special functions
+  (`PjrtLgammaDigammaSmokeTest`, `PjrtPolygammaSmokeTest`), the narrow
+  types (`PjrtBf16SmokeTest`, `PjrtMixedPrecisionSmokeTest`,
+  `PjrtNarrowFloatTest`, `PjrtFp8KvCacheTest`), `PjrtF64OpsTest`,
+  `PjrtLinalgTest` (8 pass, 3 double-precision skips), `PjrtVmapTest`
+  (10 of 10), `PjrtRngSmokeTest`, the paged-attention and KV-cache classes,
+  and `PjrtBoundedTrainingTest`.
+- **Simulation is slow.** Each result recomputes its whole cone on one PE
+  with scalar loops, so long classes take a while:
+  - `PjrtBoundedTrainingTest`: about 1000 s.
+  - `PjrtLinalgTest`: about 900 s.
+  - The batched QR / eigh method of `PjrtVmapTest`: about 2150 s.
 
 `test/generic_lowering_simulator_test.py` checks the generic lowering
 against JAX's CPU backend on the simulator, special values included;
@@ -166,6 +181,12 @@ state handling (inits handed over, a body returning a view of its state,
 an init shared by two slots, zero-trip and data-dependent loops) and
 `case` / `if` (`lax.cond`, `lax.switch`, branches in loops and loops in
 branches) and LU / QR factorization loops.
+`test/windowed_simulator_test.py` covers `convolution` (every attribute,
+several layouts, i32) and `reduce_window` (dilations, padding, a
+non-identity init, two operands); `test/special_simulator_test.py` the
+CHLO special functions; `test/narrow_types_simulator_test.py` bf16 /
+f8E4M3FN / i8 / ui8 (converts bit for bit, arithmetic, wraparound,
+saturation, bitcasts, host boundary) — all against XLA:CPU.
 `test/linalg_simulator_test.py` covers `cholesky` (both triangles, batched,
 NaN in the unread triangle, non-positive-definite input), every
 `triangular_solve` attribute combination, `sort` (JAX's comparators, NaN,
@@ -199,7 +220,7 @@ the subset we support. Run `python test/flax_probe.py` to refresh.
 | `stablehlo.reduce` (standalone) | `.sum()`, `.mean()`, `.max()` along axis | pattern lowering: only inside RMSNorm/LayerNorm/softmax; any axes via the generic lowering |
 | `stablehlo.cosine` / `stablehlo.sine` | RoPE | generic lowering |
 | `stablehlo.compare` + `stablehlo.select` | `jnp.where`, causal masking | generic lowering |
-| `stablehlo.gather` / `stablehlo.scatter` | embedding lookup, indexed updates | loud-fail (Flax Embed pattern only) |
+| `stablehlo.gather` / `stablehlo.scatter` | embedding lookup, indexed updates | pattern lowering: Flax Embed only; generic lowering: any |
 | `stablehlo.slice` / `stablehlo.concatenate` | sequence splitting, attention-head extraction | generic lowering (any rank) |
 | `stablehlo.iota` | range, mask construction | generic lowering |
 | `stablehlo.erf` | exact GELU | loud-fail |
@@ -208,8 +229,8 @@ the subset we support. Run `python test/flax_probe.py` to refresh.
 ## Dtype / shape limitations
 
 - **Pattern lowering: f32 only** (i32 only as Embed indices). The
-  generic lowering adds i32 and i1 compute, and f64 computed in f32. No
-  bf16 or f16 yet.
+  generic lowering adds i32, i1, i8, ui8, bf16 and f8E4M3FN compute, and
+  f64 computed in f32. No f16 yet.
 - **Static shapes only.** Dynamic shape ops (`stablehlo.dynamic_*`)
   loud-fail.
 - **No batching dims** on `dot_general`. Standard 2-D matmul only.
