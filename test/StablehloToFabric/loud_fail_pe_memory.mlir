@@ -1,8 +1,10 @@
-// RUN: not cerebrasstablehlo-opt --stablehlo-to-fabric="lowering=generic" %s 2>&1 | FileCheck %s
-// RUN: env CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link not cerebrasstablehlo-opt --stablehlo-to-fabric="lowering=generic" %s 2>&1 | FileCheck %s --check-prefix=LINK
+// RUN: env CEREBRASSTABLEHLO_SPMD_MAX_RANKS=1 not cerebrasstablehlo-opt --stablehlo-to-fabric="lowering=generic" %s 2>&1 | FileCheck %s
+// RUN: env CEREBRASSTABLEHLO_SPMD_MAX_RANKS=1 CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link not cerebrasstablehlo-opt --stablehlo-to-fabric="lowering=generic" %s 2>&1 | FileCheck %s --check-prefix=LINK
 //
-// PE memory bounds of the generic lowering (DESIGN.md §3.4, "Memory";
-// KNOWN_ISSUES §6). Result 0 sums an 11000-element input: its 43 KB of
+// PE memory bounds of the generic lowering on one PE (DESIGN.md §3.4,
+// "Memory"; KNOWN_ISSUES §6), with SPMD groups (§3.5) turned off — with them
+// both results run split across a few PEs (spmd_group.mlir). Result 0 sums
+// an 11000-element input: its 43 KB of
 // buffers fit under the 47 KB a PE links with, but code and runtime may not
 // (bounds 46..48 KB). By default that is a typed error; with
 // CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link (the simulator backend, which runs
