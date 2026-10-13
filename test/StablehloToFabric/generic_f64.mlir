@@ -10,7 +10,7 @@
 // CHECK-SAME:    jax_inputs = [{dtype = "f64", shape = array<i64: 2>}]
 // CHECK-SAME:    jax_outputs = [{dtype = "f64", shape = array<i64: 2>}]
 // CHECK:       fabric.kernel @fused
-// CHECK-SAME:    csl_body = "{{.*}}var [[H:xs[0-9]+]]: f32 = @as(f32, 0.5);{{.*}}(xo[xe] * [[H]])
+// CHECK-SAME:    csl_body = "{{.*}}var [[H:xs[0-9]+]]: f32 = @as(f32, 0.5);{{.*}}(xa0[xe] * [[H]])
 // OFF: error: --stablehlo-to-fabric: argument element type f64 is not supported
 module {
   func.func @main(%a: tensor<2xf64>) -> tensor<2xf64> {

@@ -335,14 +335,27 @@ std::string i32Lit(int64_t v) {
   return "@as(i32, " + std::to_string((int32_t)v) + ")";
 }
 
-/// Loop header over [0, n). Indices are i16 — the PE's native integer
-/// width; every buffer fits the per-PE budget, far below 2^15 elements
-/// (PeGen::fits checks). The trip count is offset by `sh_z` — an exported
-/// zero the compiler cannot see through — so cslc's LLVM does not fully
-/// unroll small constant-count loops: unrolled loop nests overflow the PE's
-/// 48 KB of SRAM long before the data does.
+/// Loop counters and flat indices are i16, the PE's native integer width,
+/// unless the PE's cone has a tensor over 2^15 - 1 elements: then they are
+/// i32 throughout that PE (PeGen::run sets this before lowering a PE). Such
+/// a tensor can only be a value that is never stored whole — a broadcast,
+/// transposed or sliced view, a splat — or a loop over one; its elements
+/// do not fit in PE memory. i32 arithmetic costs more code and time on the
+/// 16-bit PE, so it is used only where it is needed.
+thread_local bool gWideIdx = false;
+/// The index type, its unsigned twin, and the exported zero of that type.
+const char *ixT() { return gWideIdx ? "i32" : "i16"; }
+const char *uxT() { return gWideIdx ? "u32" : "u16"; }
+const char *zT() { return gWideIdx ? "sh_zw" : "sh_z"; }
+
+/// Loop header over [0, n). The trip count is offset by `sh_z` (`sh_zw`
+/// for i32 indices) — an exported zero the compiler cannot see through —
+/// so cslc's LLVM does not fully unroll small constant-count loops:
+/// unrolled loop nests overflow the PE's 48 KB of SRAM long before the
+/// data does.
 std::string forRange(int64_t n) {
-  return "for (@range(i16, " + std::to_string(n) + " + sh_z))";
+  return std::string("for (@range(") + ixT() + ", " + std::to_string(n) +
+         " + " + zT() + "))";
 }
 
 /// A store target inside a loop. The index is or-ed with `sh_z` so a pure
@@ -352,7 +365,7 @@ std::string forRange(int64_t n) {
 std::string sto(const std::string &arr, const std::string &idx) {
   if (idx == "0")
     return arr + "[0]";
-  return arr + "[(" + idx + ") | sh_z]";
+  return arr + "[(" + idx + ") | " + zT() + "]";
 }
 
 std::string zeroOf(ET e) {
@@ -434,6 +447,7 @@ const char *kPrelude = R"CSL(// ---- StableHLO scalar helpers (CerebrasStableHLO
 // and copy-store indices go through it (see forRange / sto in
 // GenericLowering.cpp).
 export var sh_z: i16 = 0;
+export var sh_zw: i32 = 0;
 fn sh_nan() f32 { return @bitcast(f32, @as(u32, 0x7fc00000)); }
 fn sh_sbit(x: f32) bool { return @bitcast(i32, x) < 0; }
 // NaN / finiteness by bit pattern: on the PE `x != x` is false for a NaN
@@ -2172,12 +2186,14 @@ private:
     if (t.n == 0)
       return fail("zero-element tensor " + typeStr(v.getType()) +
                   " is not supported");
-    // Loop counters and flat indices are i16 (forRange).
-    if (t.n > 32767)
+    // Loop counters and flat indices are i16, or i32 on a PE whose cone
+    // needs them (forRange, run).
+    if (t.n > (gWideIdx ? (int64_t)INT32_MAX : (int64_t)32767))
       return fail("tensor " + typeStr(v.getType()) +
-                  " has more elements than one PE can index (2^15 - 1); the "
-                  "generic lowering keeps each result's computation on a "
-                  "single PE");
+                  " has more elements than one PE can index (2^" +
+                  (gWideIdx ? "31" : "15") +
+                  " - 1); the generic lowering keeps each result's "
+                  "computation on a single PE");
     return true;
   }
 
@@ -2187,6 +2203,25 @@ private:
                     std::vector<std::string> &results, const std::string &ind);
   unsigned inputOperand(unsigned hostIdx, ET et, const std::string &ind,
                         std::string &ptr);
+  /// A host-input array (an argument or captured constant, the host
+  /// refills it before every run) that no value other than `v` still alive
+  /// reads: `v`'s last reader may overwrite it.
+  /// A dense constant inside a while body is the same array on every
+  /// iteration, so it is never free: overwriting it would change what the
+  /// next iteration reads.
+  bool inputFree(mlir::Value v) {
+    mlir::Operation *d = v.getDefiningOp();
+    if (d && d->getName().getStringRef() == "stablehlo.constant")
+      for (mlir::Operation *p = d->getParentOp(); p; p = p->getParentOp())
+        if (p->getName().getStringRef() == "stablehlo.while")
+          return false;
+    const PV &src = vals[v];
+    for (auto &kv : vals)
+      if (kv.first != v && !kv.second.splat && kv.second.p == src.p &&
+          !deadVals.contains(kv.first))
+        return false;
+    return true;
+  }
   PV resultFrom(const PV &src, mlir::Value srcVal, mlir::Operation *op,
                 const TT &t, const std::string &ind,
                 llvm::DenseSet<mlir::Value> &dying);
@@ -2206,6 +2241,8 @@ private:
   bool snapResults(mlir::Operation *op, const std::string &ind);
   bool lowerConvolution(mlir::Operation *op, const std::string &ind);
   llvm::DenseMap<unsigned, std::string> inputPtr;
+  /// The function result this PE computes.
+  mlir::Value finalResult;
   /// Region header (host-input pointers), emitted before `code`.
   std::string hdr;
   /// Values past their last use. An in-place update may take over an array
@@ -2455,14 +2492,37 @@ bool PeGen::lowerOp(mlir::Operation *op, const std::string &ind,
     }
     // In place: a same-size operand that dies here can hand its buffer to
     // the result (each element is read before it is overwritten).
+    bool pooled = false;
     for (unsigned k = 0; k < op->getNumOperands(); ++k) {
       mlir::Value ov = op->getOperand(k);
-      if (dying.contains(ov) && vals[ov].t.n == t.n && isPlain(vals[ov])) {
+      if (dying.contains(ov) && vals[ov].t.n == t.n && isPlain(vals[ov]) &&
+          vals[ov].buf >= 0) {
         release(vals[ov]);
         dying.erase(ov);
+        pooled |= bufs[vals[ov].buf].word == wordOf(t.et);
       }
     }
-    PV r = newBuf(t);
+    // Otherwise a dying host input of the same word type whose array no
+    // live value shares (the host refills it before every run; see
+    // resultFrom) takes the result, instead of a new pool buffer. Not for
+    // the PE's result itself: a pool buffer can live in the stage output
+    // (run), an input array would need a final copy.
+    PV r;
+    bool last = op->getResult(0) == finalResult;
+    for (unsigned k = 0; !pooled && !last && r.p.empty() &&
+                         k < op->getNumOperands();
+         ++k) {
+      mlir::Value ov = op->getOperand(k);
+      PV a = vals[ov];
+      if (!dying.contains(ov) || a.t.n != t.n || !isPlain(a) || a.buf >= 0 ||
+          a.p.empty() || wordOf(a.t.et) != wordOf(t.et) || !inputFree(ov))
+        continue;
+      dying.erase(ov);
+      r = a;
+      r.t = t;
+    }
+    if (r.p.empty())
+      r = newBuf(t);
     if (strided) {
       auto ost = stridesOf(t.shape);
       bool ok = true;
@@ -3008,12 +3068,7 @@ PV PeGen::resultFrom(const PV &src, mlir::Value srcVal, mlir::Operation *op,
   // host fills before every run, so the last reader may overwrite it too —
   // unless another value still alive (a reshape of it, or the result)
   // shares the array.
-  bool input = src.buf < 0 && !src.p.empty();
-  if (input)
-    for (auto &kv : vals)
-      if (kv.first != srcVal && !kv.second.splat && kv.second.p == src.p &&
-          !deadVals.contains(kv.first))
-        input = false;
+  bool input = src.buf < 0 && !src.p.empty() && inputFree(srcVal);
   if (isPlain(src) && (pooled || input) && dying.contains(srcVal) &&
       uses == 1) {
     dying.erase(srcVal);
@@ -3113,7 +3168,7 @@ bool PeGen::lowerGather(mlir::Operation *op, const std::string &ind) {
            if (!implicitIvd)
              iterms[ivd] = std::to_string(k);
            std::string s = fresh("xs");
-           code += in2 + "var " + s + ": i16 = @as(i16, " +
+           code += in2 + "var " + s + ": " + ixT() + " = @as(" + ixT() + ", " +
                    clampIdx(idx.t, atv(idx, iterms),
                             oshape[sim[k]] - sizes[sim[k]]) +
                    ");\n";
@@ -3236,7 +3291,7 @@ bool PeGen::lowerScatter(mlir::Operation *op, const std::string &ind,
            // operand either way.
            code += in2 + "var " + s + ": " + cslTy(idx.t.et) + " = " +
                    atv(idx, iterms) + ";\n";
-           start[sdod[k]] = "@as(i16, " + s + ")";
+           start[sdod[k]] = std::string("@as(") + ixT() + ", " + s + ")";
            // A window that does not fit inside the operand is skipped
            // whole (XLA's behaviour; the spec leaves it to the
            // implementation).
@@ -3266,7 +3321,7 @@ bool PeGen::lowerScatter(mlir::Operation *op, const std::string &ind,
                     s = s == "0" ? wv[k] : "(" + s + " + " + wv[k] + ")";
                 }
                 std::string oi = fresh("xs");
-                code += in4 + "const " + oi + ": i16 = " +
+                code += in4 + "const " + oi + ": " + ixT() + " = " +
                         linear(oterms, ost) + ";\n";
                 std::vector<std::string> args;
                 for (unsigned k = 0; k < nres; ++k) {
@@ -3341,7 +3396,7 @@ bool PeGen::lowerDynamicSlice(mlir::Operation *op, const std::string &ind,
     if (in.t.shape[d] == win[d])
       continue; // clamps to 0
     std::string v = fresh("xs");
-    code += ind + "var " + v + ": i16 = @as(i16, " +
+    code += ind + "var " + v + ": " + ixT() + " = @as(" + ixT() + ", " +
             clampIdx(s.t, atv(s, zerosIdx(s)), in.t.shape[d] - win[d]) +
             ");\n";
     start[d] = v;
@@ -3396,10 +3451,10 @@ static std::optional<bool> boolAttr(mlir::Operation *op, const char *name,
   return std::nullopt;
 }
 
-/// Loop header over [0, n) for a runtime extent (an i16 expression): the
+/// Loop header over [0, n) for a runtime extent (an index expression): the
 /// triangular loops of cholesky and triangular_solve.
 static std::string forRangeDyn(const std::string &n) {
-  return "for (@range(i16, " + n + "))";
+  return std::string("for (@range(") + ixT() + ", " + n + "))";
 }
 
 /// stablehlo.cholesky: the unblocked column-by-column factorization of every
@@ -3470,7 +3525,8 @@ bool PeGen::lowerCholesky(mlir::Operation *op, const std::string &ind) {
          code += in3 + forRangeDyn(std::to_string(n - 1) + " - " + j) + " |" +
                  q + "| {\n";
          std::string i = fresh("xs");
-         code += in4 + "const " + i + ": i16 = " + j + " + 1 + " + q + ";\n";
+         code += in4 + "const " + i + ": " + ixT() + " = " + j + " + 1 + " + q +
+                 ";\n";
          std::string sacc = fresh("xs");
          code += in4 + "var " + sacc + ": f32 = " + atv(a, idx(i, j)) + ";\n";
          std::string k2 = fresh("xi");
@@ -3553,7 +3609,7 @@ bool PeGen::lowerTriangularSolve(mlir::Operation *op, const std::string &ind,
          std::string ii = fresh("xi");
          code += in2 + forRange(na) + " |" + ii + "| {\n";
          std::string i = fresh("xs");
-         code += in3 + "const " + i + ": i16 = " +
+         code += in3 + "const " + i + ": " + ixT() + " = " +
                  (effLower ? ii : std::to_string(na - 1) + " - " + ii) +
                  ";\n";
          std::string sacc = fresh("xs");
@@ -3620,7 +3676,7 @@ bool PeGen::lowerSort(mlir::Operation *op, const std::string &ind,
            std::string i = fresh("xi");
            code += in2 + forRange(len - 1) + " |" + i + "| {\n";
            std::string j = fresh("xs");
-           code += in3 + "var " + j + ": i16 = " + i + " + 1;\n";
+           code += in3 + "var " + j + ": " + ixT() + " = " + i + " + 1;\n";
            std::vector<std::string> cur, prev;
            for (unsigned k = 0; k < n; ++k) {
              cur.push_back(fresh("xs"));
@@ -3695,17 +3751,17 @@ static void windowTap(std::string &code, const std::string &ind,
     idx = e == "0" ? "0" : "(" + e + ")";
     return;
   }
-  code += ind + "const " + pos + ": i16 = " + e + ";\n";
+  code += ind + "const " + pos + ": " + ixT() + " = " + e + ";\n";
   std::string c;
   if (minPos < 0)
     c = pos + " >= 0";
   if (maxPos > dilated - 1)
     c += (c.empty() ? "" : " and ") + pos + " < " + std::to_string(dilated);
   if (dil != 1) {
-    c += (c.empty() ? "" : " and ") + std::string("@bitcast(u16, ") + pos +
-         ") % " + std::to_string(dil) + " == 0";
-    idx = "@bitcast(i16, @bitcast(u16, " + pos + ") / " + std::to_string(dil) +
-          ")";
+    c += (c.empty() ? "" : " and ") + std::string("@bitcast(") + uxT() +
+         ", " + pos + ") % " + std::to_string(dil) + " == 0";
+    idx = std::string("@bitcast(") + ixT() + ", @bitcast(" + uxT() + ", " +
+          pos + ") / " + std::to_string(dil) + ")";
   } else {
     idx = pos;
   }
@@ -3969,8 +4025,8 @@ bool PeGen::lowerConvolution(mlir::Operation *op, const std::string &ind) {
              grp = "0";
            } else {
              grp = fresh("xs");
-             code += in2 + "const " + grp + ": i16 = @bitcast(i16, " +
-                     "@bitcast(u16, " + fo + ") / " +
+             code += in2 + "const " + grp + ": " + ixT() + " = @bitcast(" +
+                     ixT() + ", @bitcast(" + uxT() + ", " + fo + ") / " +
                      std::to_string(outPerGroup) + ");\n";
            }
          }
@@ -4073,17 +4129,18 @@ bool PeGen::lowerTopK(mlir::Operation *op, const std::string &ind) {
   }
   auto base = [&](int64_t n) {
     return row.empty() ? std::string("0")
-                       : "@as(i16, " + row + ") * " + std::to_string(n);
+                       : std::string("@as(") + ixT() + ", " + row + ") * " +
+                             std::to_string(n);
   };
   std::string pk = fresh("xs"), pi = fresh("xs"), j = fresh("xi"),
               bk = fresh("xs"), bi = fresh("xs"), e = fresh("xi"),
               kk = fresh("xs");
   std::string in3 = in2 + "  ", in4 = in3 + "  ";
   code += in2 + "var " + pk + ": " + kt + " = 0;\n";
-  code += in2 + "var " + pi + ": i16 = -1;\n";
+  code += in2 + "var " + pi + ": " + ixT() + " = -1;\n";
   code += in2 + forRange(k) + " |" + j + "| {\n";
   code += in3 + "var " + bk + ": " + kt + " = 0;\n";
-  code += in3 + "var " + bi + ": i16 = -1;\n";
+  code += in3 + "var " + bi + ": " + ixT() + " = -1;\n";
   code += in3 + forRange(nrow) + " |" + e + "| {\n";
   code += in4 + "const " + kk + ": " + kt + " = " +
           key(at(src, base(nrow) + " + " + e)) + ";\n";
@@ -4242,6 +4299,20 @@ bool PeGen::lowerSeq(llvm::ArrayRef<mlir::Operation *> ops,
         release(vals[r]);
         deadVals.insert(r);
       }
+    // Values defined inside the op's regions (a while's state arguments, a
+    // branch's results, a loop body's views) cannot be named after it: they
+    // no longer hold an array against an in-place update. Without this, a
+    // while result held in a host input (its state took the input over, or
+    // a pass-through slot) was copied by the first in-place update after
+    // the loop.
+    if (op->getNumRegions())
+      op->walk([&](mlir::Block *blk) {
+        for (mlir::BlockArgument a : blk->getArguments())
+          deadVals.insert(a);
+        for (mlir::Operation &o : *blk)
+          for (mlir::Value r : o.getResults())
+            deadVals.insert(r);
+      });
   }
   return true;
 }
@@ -4544,6 +4615,26 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
     if (cone.contains(&op))
       ops.push_back(&op);
 
+  // i32 loop counters and flat indices when any tensor the cone names
+  // (results, region arguments, the host inputs it reads) has more than
+  // 2^15 - 1 elements; i16 otherwise (forRange).
+  auto big = [](mlir::Type ty) {
+    auto rt = mlir::dyn_cast<mlir::RankedTensorType>(ty);
+    return rt && rt.hasStaticShape() && rt.getNumElements() > 32767;
+  };
+  gWideIdx = big(result.getType());
+  for (mlir::Operation *op : ops) {
+    forEachUse(op, [&](mlir::Value v) { gWideIdx |= big(v.getType()); });
+    op->walk([&](mlir::Operation *in) {
+      for (mlir::Value r : in->getResults())
+        gWideIdx |= big(r.getType());
+      for (mlir::Region &reg : in->getRegions())
+        for (mlir::Block &blk : reg)
+          for (mlir::BlockArgument a : blk.getArguments())
+            gWideIdx |= big(a.getType());
+    });
+  }
+
   std::string ind = "  ";
   // Host inputs the cone reads.
   llvm::DenseSet<mlir::Value> read{result};
@@ -4565,6 +4656,7 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err) {
   }
 
   llvm::DenseSet<mlir::Value> keep{result};
+  finalResult = result;
   if (!lowerSeq(ops, ind, keep, nullptr)) {
     err = err_;
     return false;
@@ -4795,6 +4887,8 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
       return mlir::failure();
     }
   }
+
+  gWideIdx = false;
 
   mlir::OpBuilder b(ctx);
   b.setInsertionPointToStart(module.getBody());

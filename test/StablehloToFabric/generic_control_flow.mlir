@@ -16,7 +16,7 @@
 // CHECK-SAME:   csl_body = "{{.*}}// stablehlo.while\0A gb@@PE@@_0[0] = xs{{[0-9]+}};\0A while (true) {{.*}}// stablehlo.dot_general{{.*}} * xa1[xi{{[0-9]+}}];{{.*}}// loop state <- body results\0A for (@range(i16, 6 + sh_z)) |xe| {\0A xa1[(xe) | sh_z] = gb@@PE@@_2[xe];\0A }\0A }\0A const xo
 // CHECK-NOT:    @range(i16, 36
 // CHECK:      fabric.kernel @fused
-// CHECK-SAME:   csl_body = "{{.*}}// stablehlo.if\0A var [[P:xs[0-9]+]]: i32 = gb@@PE@@_0[0];\0A if ([[P]] != 0) {\0A // stablehlo.multiply{{.*}}} else {\0A // stablehlo.negate{{.*}}}\0A"
+// CHECK-SAME:   csl_body = "{{.*}}// stablehlo.if\0A var [[P:xs[0-9]+]]: i32 = xa1[0];\0A if ([[P]] != 0) {\0A // stablehlo.multiply{{.*}}} else {\0A // stablehlo.negate{{.*}}}\0A"
 // CHECK:      fabric.kernel @fused
 // CHECK-SAME:   csl_body = "{{.*}}// stablehlo.case\0A var [[I:xs[0-9]+]]: i32 = xa1[0];\0A if ([[I]] == 0) {{{.*}}} else if ([[I]] == 1) {\0A // stablehlo.sine{{.*}}} else {\0A // stablehlo.cosine{{.*}}}\0A"
 module {
