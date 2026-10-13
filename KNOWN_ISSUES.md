@@ -44,9 +44,11 @@ Measured so far (simulator, one Gradle call per class):
 | f64 in f32, cholesky, triangular_solve, sort | 217 | + Linalg 8/11 (3 skip), Vmap 10/10, Rng 5/5, F64Grad 2/3 (1 skip) |
 | convolution, reduce_window, chlo gamma functions, bf16 / f8E4M3FN / i8 / ui8 | 256 | whole suite: 134 pass, 68 skip, 11 fail (Metal: 147 / 66 / 0) |
 | f16 / f8E5M2 / f4E2M1FN / i16 / i64 / unsigned, any index type, chlo ops, sin / cos reduction | 256 (the same 256: no tlaloc program uses the new types or ops) | 19 classes re-run (Rng, Lgamma/Digamma, Polygamma, TanAtan, NarrowFloat, Bf16, Fp8KvCache, MixedPrecision, Embedding, KvCacheWrite, Pooling, Conv, Flip, SessionI32Buffer, ShapePlumbing, F64Grad, F64Ops, PagedAttention, CerebrasSmoke): 37 pass, 1 skip, 0 fail, as before |
+| PE memory bounds measured with cslc, in-place updates into dying inputs, i32 indices | 256 (same set; 257 import with `CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link`, and cslc refuses the extra one) | whole suite: 134 pass, 68 skip, 11 fail, as before (one PjrtVmapTest method re-run after a cslc hang was killed) |
 
 Every failure is a typed importer error that names the op or limit; none
-measured so far is a wrong result. The 11 remaining failures are all §1:
+measured so far is a wrong result. The 11 remaining failures are all §1
+(each needs 118 KB to 3 MB of buffers on one PE):
 BlockwisePagedAttention 2, GatedDeltaOps 2, MoeExperts 3, Qwen35MoeParity 2,
 CausalLmTraining 2. The 2 extra skips (vs Metal) are the dispatch-rate tests.
 
@@ -278,8 +280,8 @@ on in-range, negative, past-the-end and extreme values
 - **CerebrasHLO untracked files:** `.cache/` and
   `examples/p2_midchain_minimal/` are untracked and left as they were.
 - **cslc hangs:** a `cslc-driver` in the VM occasionally sits in
-  `futex_wait` with no CPU (three times in this stage, about one an hour
-  under continuous compiles). Killing that process
+  `futex_wait` with no CPU (three times in the element-types stage, once
+  in the 4.5-hour suite run of the memory stage). Killing that process
   fails the one compile; rerun the test.
 
 ## 11. Transcendental accuracy on the PE

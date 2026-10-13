@@ -150,9 +150,10 @@ method). There are 213 tests in 66 classes:
   KPTX-only tests, benchmarks, and the checks that need double precision.
   The other 2 are tlaloc's dispatch-rate tests, which skip on the
   simulator by name (`TestBackend.isWaferSimulator`).
-- **Failures.** All 11 are typed importer errors about scale: a tensor
-  over 2^15 − 1 elements, or a result that needs more than one PE's memory.
-  None is a wrong result. They are:
+- **Failures.** All 11 are typed importer errors about scale: a result
+  that needs more than one PE's memory (118 KB to 3 MB of buffers). None is
+  a wrong result. Re-measured after the PE memory change (same counts).
+  They are:
   - `PjrtBlockwisePagedAttentionTest`: 2 of 4 (400x16x2x8 and 300x16x2x8 KV caches).
   - `PjrtGatedDeltaOpsTest`: 2 of 4 (3x400x48 and 4x64x160 states).
   - `PjrtMoeExpertsTest`: 3 of 3 (16x64x64 expert weights).
