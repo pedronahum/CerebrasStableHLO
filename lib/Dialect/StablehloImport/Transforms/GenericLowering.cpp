@@ -440,6 +440,9 @@ std::string i32Lit(int64_t v) {
 /// do not fit in PE memory. i32 arithmetic costs more code and time on the
 /// 16-bit PE, so it is used only where it is needed.
 thread_local bool gWideIdx = false;
+/// The SPMD replication threshold of the group being tried (0: the
+/// default, repMaxWords()).
+thread_local int64_t gRepWords = 0;
 /// The index type, its unsigned twin, and the exported zero of that type.
 const char *ixT() { return gWideIdx ? "i32" : "i16"; }
 const char *uxT() { return gWideIdx ? "u32" : "u16"; }
@@ -2663,6 +2666,9 @@ private:
                 llvm::DenseSet<mlir::Value> &dying);
   bool spmdDot(mlir::Operation *op, const std::string &ind,
                llvm::DenseSet<mlir::Value> &dying);
+  bool spmdDotStream(mlir::Operation *op, const Plc &po, bool streamLhs,
+                     const std::string &ind,
+                     llvm::DenseSet<mlir::Value> &dying, bool &handled);
   bool spmdReduce(mlir::Operation *op, const std::string &ind,
                   llvm::DenseSet<mlir::Value> &dying);
   bool spmdWindowPull(mlir::Operation *op, const std::string &ind,
@@ -5184,7 +5190,7 @@ int64_t repMaxWords() {
     const char *e = std::getenv("CEREBRASSTABLEHLO_SPMD_REP_WORDS");
     return e ? std::max<int64_t>(1, std::atoll(e)) : (int64_t)1024;
   }();
-  return v;
+  return gRepWords > 0 ? gRepWords : v;
 }
 
 bool PeGen::smallT(const TT &g) const {
@@ -7044,6 +7050,27 @@ bool PeGen::spmdDot(mlir::Operation *op, const std::string &ind,
   std::vector<Bind> binds;
   std::vector<PV> temps;
   bool cl = contracted(pl, true), cr = !cl && contracted(pr, false);
+  // One operand split along its contraction, the other not: stream the
+  // first one's blocks past the second (spmdDotStream) when that holds less
+  // than the partial results would.
+  if ((cl && pr && !contracted(pr, false)) || (cr && pl)) {
+    const Plc &pk = cl ? *pr : *pl;
+    Plc po;
+    for (const Plc::Dg &g : pk.dg)
+      po.dg.push_back({g.dim < 0 ? g.dim : outOf(!cl, g.dim), g.blk, g.cnt});
+    Plc pt;
+    for (const Plc::Dg &g : (cl ? *pl : *pr).dg) {
+      int64_t j = g.dim < 0 ? g.dim : outOf(cl, g.dim);
+      pt.dg.push_back({j < 0 ? -1 : j, g.blk, g.cnt});
+    }
+    if (!po.dg.empty() && !weak(po, go) &&
+        localWords(po, go) < localWords(pt, go)) {
+      bool handled = false;
+      bool ok = spmdDotStream(op, po, cl, ind, dying, handled);
+      if (handled)
+        return ok;
+    }
+  }
   if (cl || cr) {
     // A split contraction: each rank multiplies its blocks (a partial
     // result) and the group adds the partials up.
@@ -7126,12 +7153,271 @@ bool PeGen::spmdDot(mlir::Operation *op, const std::string &ind,
       f.dg.push_back({g.dim < 0 ? g.dim : inOf(lhs, g.dim), g.blk, g.cnt});
     return f;
   };
+  // An operand split along dimensions the result's placement holds whole
+  // would be gathered: stream its blocks past the other operand instead
+  // when the gathered frame is bigger than its own block.
+  for (bool lhs : {true, false}) {
+    const std::optional<Plc> &p = lhs ? pl : pr;
+    if (!p || p->rep() || po.dg.empty())
+      continue;
+    Plc f = frameFor(lhs);
+    if (samePlc(*p, f) || refines(*p, f))
+      continue;
+    if (localWords(f, lhs ? gl : gr) <= localWords(*p, lhs ? gl : gr))
+      continue;
+    bool handled = false;
+    bool ok = spmdDotStream(op, po, lhs, ind, dying, handled);
+    if (handled)
+      return ok;
+  }
   bindOperand(op, 0, frameFor(true), ind, dying, binds, temps);
   bindOperand(op, 1, frameFor(false), ind, dying, binds, temps);
   setPlc(res, po);
   bool ok = lowerOpLocal(op, ind, dying);
   unbind(binds, temps, dying);
   return ok;
+}
+
+/// dot_general with one operand S streamed past the other, K: S stays in
+/// its own placement and its blocks go round the group one by one
+/// (grp_bcast, one round per block), while K is read in the result's frame
+/// `po`. In each round every rank whose batch blocks match the round's adds
+/// the products with that block to its block of the result: a block of S's
+/// free dimensions fills those result columns, a block of its contracted
+/// dimensions adds one partial sum. No rank holds more of S than one block,
+/// where gathering it (S split along dimensions the result holds whole) or
+/// combining partials (S split along a contraction) would hold the whole.
+/// `handled` false: the shapes do not suit (the caller's other paths run).
+bool PeGen::spmdDotStream(mlir::Operation *op, const Plc &po0, bool streamLhs,
+                          const std::string &ind,
+                          llvm::DenseSet<mlir::Value> &dying, bool &handled) {
+  handled = false;
+  mlir::Value L = op->getOperand(0), R = op->getOperand(1),
+              res = op->getResult(0);
+  mlir::Value S = streamLhs ? L : R, K = streamLhs ? R : L;
+  TT gl, gr, go;
+  if (!typeOf(L, gl, true) || !typeOf(R, gr, true) || !typeOf(res, go, true))
+    return false;
+  if (go.et != ET::F32 || gl.et != ET::F32 || gr.et != ET::F32 ||
+      go.nk != NK::None || gl.nk != NK::None || gr.nk != NK::None)
+    return true;
+  if (unplaced.contains(S) || !plcs.count(S))
+    return true;
+  std::vector<int64_t> lb, rb, lc, rc;
+  if (!dotDims(op, lb, rb, lc, rc))
+    return true;
+  const TT &gs = streamLhs ? gl : gr, &gk = streamLhs ? gr : gl;
+  const std::vector<int64_t> &sb = streamLhs ? lb : rb, &kb = streamLhs ? rb : lb;
+  const std::vector<int64_t> &sc = streamLhs ? lc : rc, &kc = streamLhs ? rc : lc;
+  auto pos = [](int64_t v, const std::vector<int64_t> &x) -> int {
+    for (size_t k = 0; k < x.size(); ++k)
+      if (x[k] == v)
+        return (int)k;
+    return -1;
+  };
+  std::vector<int64_t> lf, rf;
+  for (int64_t d = 0; d < (int64_t)gl.shape.size(); ++d)
+    if (pos(d, lb) < 0 && pos(d, lc) < 0)
+      lf.push_back(d);
+  for (int64_t d = 0; d < (int64_t)gr.shape.size(); ++d)
+    if (pos(d, rb) < 0 && pos(d, rc) < 0)
+      rf.push_back(d);
+  const std::vector<int64_t> &sf = streamLhs ? lf : rf, &kf = streamLhs ? rf : lf;
+  int64_t nb = lb.size();
+  // Result dimension of an S / K free dimension.
+  auto outS = [&](int64_t k) {
+    return nb + (streamLhs ? k : (int64_t)lf.size() + k);
+  };
+  auto outK = [&](int64_t k) {
+    return nb + (streamLhs ? (int64_t)lf.size() + k : k);
+  };
+  Plc po = po0;
+  po.norm();
+  Plc ps = plcOf(S);
+  ps.norm();
+  if (ps.dg.empty())
+    return true;
+  // po splits only batch and K-free result dimensions, each once.
+  std::vector<int> poDigit(go.shape.size(), -1);
+  for (size_t m = 0; m < po.dg.size(); ++m) {
+    int64_t j = po.dg[m].dim;
+    if (j == -2)
+      return true;
+    if (j < 0)
+      continue;
+    if (poDigit[j] >= 0)
+      return true;
+    poDigit[j] = (int)m;
+    bool kfree = false;
+    for (size_t k = 0; k < kf.size(); ++k)
+      kfree |= outK(k) == j;
+    if (j >= nb && !kfree)
+      return true;
+  }
+  // S's digits: replicas (one source per class), batch digits matching the
+  // result's, streamed free or contracted dimensions (each split once).
+  struct SD {
+    int kind; // 0 replica, 1 batch, 2 streamed
+    int m;    // batch: po's digit
+  };
+  std::vector<SD> sdig;
+  std::vector<int> sDigit(gs.shape.size(), -1);
+  for (size_t k = 0; k < ps.dg.size(); ++k) {
+    const Plc::Dg &g = ps.dg[k];
+    if (g.dim == -2)
+      return true;
+    if (g.dim < 0) {
+      sdig.push_back({0, -1});
+      continue;
+    }
+    if (sDigit[g.dim] >= 0)
+      return true;
+    sDigit[g.dim] = (int)k;
+    if (int b = pos(g.dim, sb); b >= 0) {
+      int m = poDigit[b];
+      if (m < 0 || po.dg[m].blk != g.blk || po.dg[m].cnt != g.cnt)
+        return true;
+      sdig.push_back({1, m});
+      continue;
+    }
+    sdig.push_back({2, -1});
+  }
+  bool streams = false;
+  for (const SD &x : sdig)
+    streams |= x.kind == 2;
+  if (!streams)
+    return true;
+  handled = true;
+
+  // K in the result's frame: its contracted dimensions whole.
+  Plc fk;
+  for (const Plc::Dg &g : po.dg) {
+    int64_t d = -1;
+    if (g.dim >= 0 && g.dim < nb)
+      d = kb[g.dim];
+    else if (g.dim >= 0)
+      for (size_t k = 0; k < kf.size(); ++k)
+        if (outK(k) == g.dim)
+          d = kf[k];
+    fk.dg.push_back({g.dim < 0 ? g.dim : d, g.blk, g.cnt});
+  }
+  std::vector<Bind> binds;
+  std::vector<PV> temps;
+  bindOperand(op, streamLhs ? 1 : 0, fk, ind, dying, binds, temps);
+  PV kv = vals.lookup(K);
+  PV sv = contiguous(vals.lookup(S), ind, temps);
+  setPlc(res, po);
+  TT tl;
+  typeOf(res, tl);
+  TT ts = localTT(gs, ps);
+  PV stg = staging(ts);
+  PV out = newBuf(tl);
+  fillCode(code, ind, out.p, tl.n, zeroOf(tl.et));
+  auto sst = stridesOf(ts.shape), ost = stridesOf(tl.shape);
+  const char *ix = ixT();
+  std::string q = fresh("xr"), in2 = ind + "  ", in3 = in2 + "  ",
+              in4 = in3 + "  ";
+  code += ind + "for (@range(i16, " + std::to_string(ps.ranks()) +
+          " + sh_z)) |" + q + "| {\n";
+  auto dig = [&](size_t k) {
+    return "((@as(i32, " + q + ") / " + std::to_string(ps.place(k)) +
+           ") % " + std::to_string(ps.dg[k].cnt) + ")";
+  };
+  std::string src = "true", match = "true";
+  for (size_t k = 0; k < sdig.size(); ++k) {
+    if (sdig[k].kind == 0)
+      src += " and " + dig(k) + " == 0";
+    else if (sdig[k].kind == 1)
+      match += " and " + dig(k) + " == " + digitSym(po, sdig[k].m);
+  }
+  code += in2 + "if (" + src + ") {\n";
+  code += in3 + "grp_bcast(@ptrcast([*]u32, " + ptrOf(sv) + "), " + q +
+          ", @ptrcast([*]u32, " + stg.p + "), " +
+          std::to_string(ts.n * elemWords(ts.et)) + ");\n";
+  code += in3 + "if (" + match + ") {\n";
+  // The round's block of each streamed dimension: offset and extent.
+  std::vector<std::string> soff(gs.shape.size()), sext(gs.shape.size());
+  for (size_t k = 0; k < sdig.size(); ++k) {
+    if (sdig[k].kind != 2)
+      continue;
+    int64_t d = ps.dg[k].dim, blk = ps.dg[k].blk, ext = gs.shape[d];
+    std::string o = fresh("xo"), n = fresh("xn");
+    code += in4 + "const " + o + " = " + dig(k) + " * " + std::to_string(blk) +
+            ";\n";
+    code += in4 + "const " + n + ": " + ix + " = @as(" + ix + ", if (" +
+            std::to_string(ext) + " - " + o + " >= " + std::to_string(blk) +
+            ") @as(i32, " + std::to_string(blk) + ") else if (" +
+            std::to_string(ext) + " - " + o + " > 0) " + std::to_string(ext) +
+            " - " + o + " else @as(i32, 0));\n";
+    soff[d] = "@as(" + std::string(ix) + ", " + o + ")";
+    sext[d] = n;
+  }
+  // Result loops: batch and K-free dimensions over this rank's block,
+  // S-free ones over the round's block (or whole).
+  std::vector<int64_t> rshape(tl.shape.begin(), tl.shape.end());
+  std::vector<std::string> rsx(tl.shape.size());
+  for (size_t j = 0; j < rsx.size(); ++j)
+    rsx[j] = j < tl.sx.size() ? tl.sx[j] : "";
+  for (size_t k = 0; k < sf.size(); ++k)
+    if (!sext[sf[k]].empty())
+      rsx[outS(k)] = sext[sf[k]];
+  nest(rshape, in4,
+       [&](const std::vector<std::string> &iv, const std::string &in5) {
+         std::vector<std::string> oi = iv, kvI(gk.shape.size(), "0"),
+                                  si(gs.shape.size(), "0");
+         for (int64_t b = 0; b < nb; ++b) {
+           kvI[kb[b]] = iv[b];
+           si[sb[b]] = iv[b];
+           // S holds this batch dimension whole, the result split: the
+           // rank's block starts at its offset.
+           if (sDigit[sb[b]] < 0 && poDigit[b] >= 0)
+             si[sb[b]] = iv[b] == "0"
+                             ? offSym(po, poDigit[b])
+                             : "(" + offSym(po, poDigit[b]) + " + " + iv[b] +
+                                   ")";
+         }
+         for (size_t k = 0; k < kf.size(); ++k)
+           kvI[kf[k]] = iv[outK(k)];
+         for (size_t k = 0; k < sf.size(); ++k) {
+           si[sf[k]] = iv[outS(k)];
+           if (!soff[sf[k]].empty() && iv[outS(k)] != "0")
+             oi[outS(k)] = "(" + soff[sf[k]] + " + " + iv[outS(k)] + ")";
+           else if (!soff[sf[k]].empty())
+             oi[outS(k)] = soff[sf[k]];
+         }
+         std::vector<int64_t> cshape;
+         std::vector<std::string> csx;
+         for (int64_t d : sc) {
+           cshape.push_back(ts.shape[d]);
+           csx.push_back(sext[d]);
+         }
+         std::string acc = fresh("xs");
+         code += in5 + "var " + acc + ": f32 = 0.0;\n";
+         nest(cshape, in5,
+              [&](const std::vector<std::string> &cv, const std::string &in6) {
+                for (size_t c = 0; c < sc.size(); ++c) {
+                  si[sc[c]] = cv[c];
+                  std::string g = cv[c];
+                  if (!soff[sc[c]].empty())
+                    g = cv[c] == "0" ? soff[sc[c]]
+                                     : "(" + soff[sc[c]] + " + " + cv[c] + ")";
+                  kvI[kc[c]] = g;
+                }
+                code += in6 + acc + " = " + acc + " + " + atv(kv, kvI) +
+                        " * " + stg.p + "[" + linear(si, sst) + "];\n";
+              },
+              &csx);
+         std::string at = linear(oi, ost);
+         code += in5 + sto(out.p, at) + " = " + out.p + "[" + at + "] + " +
+                 acc + ";\n";
+       },
+       &rsx);
+  code += in3 + "}\n";
+  code += in2 + "}\n";
+  code += ind + "}\n";
+  unbind(binds, temps, dying);
+  vals[res] = out;
+  return true;
 }
 
 bool PeGen::spmdReduce(mlir::Operation *op, const std::string &ind,
@@ -9218,7 +9504,18 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
     std::vector<mlir::Value> extra;
     for (size_t k = 1; k < idx.size(); ++k)
       extra.push_back(ret.getOperand(idx[k]));
-    for (int P : cands) {
+    // Per group size, values up to 1024 words are replicated first; when
+    // the ranks do not fit, smaller thresholds split more of them (more
+    // rotations, less memory). CEREBRASSTABLEHLO_SPMD_REP_WORDS fixes it.
+    std::vector<int64_t> reps{0};
+    if (!std::getenv("CEREBRASSTABLEHLO_SPMD_REP_WORDS"))
+      reps = {0, 256, 64};
+    struct RepReset {
+      ~RepReset() { gRepWords = 0; }
+    } repReset;
+    for (int P : cands)
+    for (int64_t rw : reps) {
+      gRepWords = rw;
       auto q = std::make_unique<PeGen>(ps, P);
       std::string qe;
       if (!q->run(body, ret.getOperand(idx[0]), qe, extra)) {
