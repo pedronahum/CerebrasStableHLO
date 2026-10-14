@@ -204,6 +204,10 @@ def main() -> int:
         return lax.fori_loop(0, 3, lambda i, s: s * 0.5 + a, x)
     check("while with split state", 4, decay, a10, a10)
 
+    # A sort along a split dimension gathers its operand whole first.
+    check("sort along a split dimension", 4,
+          lambda a: jnp.sort(a * 2.0, axis=0) + 1.0, a10)
+
     print("--- several results on one group, triangular_solve by rows ---")
 
     def two_out(t, x):
