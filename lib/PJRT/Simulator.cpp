@@ -438,7 +438,20 @@ std::string compile(const std::string &mlirSource,
   // makes the importer refuse it instead).
   std::string peCheck = "CEREBRASSTABLEHLO_PE_MEMORY_CHECK=" +
                         getEnvOr("CEREBRASSTABLEHLO_PE_MEMORY_CHECK", "link");
-  int rc = runSubprocess({"env", peCheck, translateBin, mlirPath, "-o", cslDir,
+  // An SPMD group left to the link that cslc refuses: the importer has
+  // further candidates (CEREBRASSTABLEHLO_SPMD_LINK_TRY), tried in turn.
+  const bool userTry = std::getenv("CEREBRASSTABLEHLO_SPMD_LINK_TRY");
+  std::string manifestPath = cslDir + "/manifest.json";
+  for (int attempt = 0;; ++attempt) {
+  log.clear();
+  runSubprocess({"rm", "-rf", cslDir}, log);
+  log.clear();
+  int rc = runSubprocess({"env", peCheck,
+                          "CEREBRASSTABLEHLO_SPMD_LINK_TRY=" +
+                              (userTry ? std::string(std::getenv(
+                                             "CEREBRASSTABLEHLO_SPMD_LINK_TRY"))
+                                       : std::to_string(attempt)),
+                          translateBin, mlirPath, "-o", cslDir,
                           "--fabric-dims", fabricDims},
                          log);
   if (rc != 0)
@@ -453,7 +466,6 @@ std::string compile(const std::string &mlirSource,
 
   // Step 3: read manifest.json to extract fabric_dims / fabric_offsets to
   // pass into cslc, and to extract input/output specs for execute.
-  std::string manifestPath = cslDir + "/manifest.json";
   std::ifstream mIn(manifestPath);
   if (!mIn) return "simulator: missing " + manifestPath;
   std::stringstream mSs;
@@ -514,11 +526,16 @@ std::string compile(const std::string &mlirSource,
     // A PE that does not fit is a typed error, not a link failure to dig
     // out of the log.
     size_t oom = log.find("ran out of PE memory");
+    if (oom != std::string::npos && !userTry && attempt < 3 &&
+        memNotes.find("cslc's link decides (candidate") != std::string::npos)
+      continue;
     if (oom != std::string::npos)
       return "simulator: the program does not fit in PE memory (cslc: " +
              log.substr(oom, log.find('\n', oom) - oom) + ")\n" + memNotes;
     return "simulator: cslc_driver failed (exit " + std::to_string(rc) +
            "):\n" + log;
+  }
+  break;
   }
 
   out.artifactDir = cslDir + "/out";

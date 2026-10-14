@@ -91,8 +91,13 @@ constexpr int64_t kPeLinkEnd = 47 * 1024;
 constexpr int64_t kPeMinOverhead = 3072;
 constexpr int64_t kPeBaseBytes = 5120;
 constexpr int64_t kPeBytesPerLine = 24;
-/// The SPMD group primitives (grp_bcast and its queues) on a PE of a group.
-constexpr int64_t kPeGroupBytes = 1024;
+/// A rank of an SPMD group: more index arithmetic per line, the group
+/// primitives (grp_bcast, grp_bcast_seg, the chains' queues) and the
+/// rotation helper. Fitted on 36 group regions compiled with cslc
+/// (tools/pe_size/calibrate_spmd.py: envelope 32 bytes a line, base 5666,
+/// plus a margin).
+constexpr int64_t kPeGroupBaseBytes = 6400;
+constexpr int64_t kPeGroupBytesPerLine = 32;
 
 struct HelperSize {
   const char *name;
@@ -2629,6 +2634,8 @@ private:
                   const std::string &ind,
                   const std::vector<std::string> &rtShift = {});
   bool needRot = false;
+  /// Some round loop is segmented: the region declares sh_seg.
+  bool needSeg = false;
   bool combineChain(const PV &part, const Plc &pp, const PV &acc,
                     const std::function<std::string(const std::string &,
                                                     const std::string &)>
@@ -5765,11 +5772,8 @@ fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16, seg
   var shi: i16 = grp_size;
   if (seg > 0) {
     lo = (grp_rank / seg) * seg;
-    shi = lo + seg;
-    if (shi > grp_size) { shi = grp_size; }
-    hi = shi;
-    if (hi > p[1]) { hi = p[1]; }
-    if (hi < lo) { hi = lo; }
+    shi = sh_seg@@PE@@(lo, seg, grp_size);
+    hi = sh_seg@@PE@@(lo, shi - lo, p[1]);
   }
   for (@range(i16, hi - lo + sh_z)) |j| {
     const s = lo + j;
@@ -5921,20 +5925,20 @@ void PeGen::openRounds(int64_t seg, int64_t nsrc, const std::string &ind,
             q + "| {\n";
     return;
   }
-  std::string lo = fresh("xl"), hi = fresh("xh"), n = fresh("xn"),
-              j = fresh("xj");
-  code += ind + "const " + lo + ": i16 = (grp_rank / " + std::to_string(seg) +
-          ") * " + std::to_string(seg) + ";\n";
-  code += ind + "var " + hi + ": i16 = " + lo + " + " + std::to_string(seg) +
+  // The segment's bounds and source count come from one shared helper
+  // (sh_seg), keeping each call site to a few lines of PE code.
+  std::string lo = fresh("xl"), hi = fresh("xh"), j = fresh("xj");
+  std::string S = std::to_string(seg);
+  code += ind + "const " + lo + ": i16 = (grp_rank / " + S + ") * " + S +
           ";\n";
-  code += ind + "if (" + hi + " > grp_size) { " + hi + " = grp_size; }\n";
-  code += ind + "var " + n + ": i16 = " + hi + " - " + lo + ";\n";
-  code += ind + "if (" + lo + " + " + n + " > " + std::to_string(nsrc) +
-          ") { " + n + " = " + std::to_string(nsrc) + " - " + lo + "; }\n";
-  code += ind + "if (" + n + " < 0) { " + n + " = 0; }\n";
-  code += ind + "for (@range(i16, " + n + " + sh_z)) |" + j + "| {\n";
+  code += ind + "const " + hi + ": i16 = sh_seg@@PE@@(" + lo + ", " + S +
+          ", grp_size);\n";
+  code += ind + "for (@range(i16, sh_seg@@PE@@(" + lo + ", " + hi + " - " +
+          lo + ", " + std::to_string(nsrc) + ") - " + lo + " + sh_z)) |" + j +
+          "| {\n";
   code += ind + "  const " + q + ": i16 = " + lo + " + " + j + ";\n";
   segArgs = ", " + lo + ", " + hi;
+  needSeg = true;
 }
 
 bool PeGen::rotateCall(const PV &src, const Plc &sp0,
@@ -9445,6 +9449,14 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err,
   decls = symDecls + decls;
   if (needRot)
     decls += kRotHelper;
+  if (needSeg || needRot)
+    decls += "// min(lo + n, cap), at least lo: a segment's end.\n"
+             "fn sh_seg@@PE@@(lo: i16, n: i16, cap: i16) i16 {\n"
+             "  var e = lo + n;\n"
+             "  if (e > cap) { e = cap; }\n"
+             "  if (e < lo) { e = lo; }\n"
+             "  return e;\n"
+             "}\n";
   if (stgWords) {
     decls += "var xgsb@@PE@@ = @zeros([if (pe_id == @@PE@@) " +
              std::to_string(stgWords) + " else 1]u32);\n";
@@ -9616,8 +9628,11 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
                     int64_t &lo, int64_t &hi, int64_t &helpers) {
     helpers = helperBytes(pg.code);
     lo = pg.dataBytes + kPeMinOverhead;
-    hi = pg.dataBytes + kPeBaseBytes + pg.codeLines() * kPeBytesPerLine +
-         helpers + (pg.grp > 1 ? kPeGroupBytes : 0) + pg.extraCodeBytes();
+    hi = pg.grp > 1
+             ? pg.dataBytes + kPeGroupBaseBytes +
+                   pg.codeLines() * kPeGroupBytesPerLine + helpers
+             : pg.dataBytes + kPeBaseBytes + pg.codeLines() * kPeBytesPerLine +
+                   helpers + pg.extraCodeBytes();
     // CEREBRASSTABLEHLO_GENERIC_DUMP=<file>: append every PE's region and
     // its size estimate (written before the budget checks, so a region that
     // does not fit can still be inspected).
@@ -9649,21 +9664,26 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
   // (and why in `spErr`) when none does.
   auto searchGroup = [&](const std::vector<unsigned> &idx,
                          std::string &spErr) -> std::unique_ptr<PeGen> {
-    std::unique_ptr<PeGen> best;
     // Under the link check (the simulator backend), should no group fit for
-    // sure: the one whose upper bound is lowest among those whose lower
-    // bound fits, cslc's link deciding.
-    std::unique_ptr<PeGen> linkBest;
-    int64_t linkHi = INT64_MAX, linkLo = 0;
+    // sure: the candidates whose lower bound fits, by upper bound, cslc's
+    // link deciding. CEREBRASSTABLEHLO_SPMD_LINK_TRY=k takes the k-th (the
+    // plugin retries with the next one when a link runs out of memory).
+    struct LinkCand {
+      int64_t hi, lo;
+      int P;
+      int64_t rw;
+    };
+    std::vector<LinkCand> linkCands;
     std::vector<mlir::Value> extra;
     for (size_t k = 1; k < idx.size(); ++k)
       extra.push_back(ret.getOperand(idx[k]));
     // Per group size, values up to 1024 words are replicated first; when
-    // the ranks do not fit, smaller thresholds split more of them (more
-    // rotations, less memory). CEREBRASSTABLEHLO_SPMD_REP_WORDS fixes it.
+    // the ranks do not fit, smaller thresholds (256, 128, 64) split more of
+    // them (more rotations and code, less data).
+    // CEREBRASSTABLEHLO_SPMD_REP_WORDS fixes it.
     std::vector<int64_t> reps{0};
     if (!std::getenv("CEREBRASSTABLEHLO_SPMD_REP_WORDS"))
-      reps = {0, 256, 64};
+      reps = {0, 256, 128, 64};
     struct RepReset {
       ~RepReset() { gRepWords = 0; }
     } repReset;
@@ -9689,20 +9709,35 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
       }
       spErr = "on " + std::to_string(P) + " ranks each needs " + kb(qlo) +
               " to " + kb(qhi) + " KB";
-      if (linkMode && forced < 2 && qlo <= kPeLinkEnd && qhi < linkHi) {
-        linkHi = qhi;
-        linkLo = qlo;
-        linkBest = std::move(q);
-      }
+      if (linkMode && forced < 2 && qlo <= kPeLinkEnd)
+        linkCands.push_back({qhi, qlo, P, rw});
     }
-    if (linkBest) {
-      llvm::errs() << "note: --stablehlo-to-fabric: result " << idx[0]
-                   << " needs " << linkLo << " to " << linkHi
-                   << " bytes on each of " << linkBest->grp
-                   << " ranks; cslc's link decides\n";
-      return linkBest;
+    std::stable_sort(linkCands.begin(), linkCands.end(),
+                     [](const LinkCand &a, const LinkCand &b) {
+                       return a.hi < b.hi;
+                     });
+    size_t pick = 0;
+    if (const char *t = std::getenv("CEREBRASSTABLEHLO_SPMD_LINK_TRY"))
+      pick = std::max(0, std::atoi(t));
+    if (pick >= linkCands.size()) {
+      if (!linkCands.empty())
+        spErr = "none of the " + std::to_string(linkCands.size()) +
+                " group sizes left to cslc's link fits";
+      return nullptr;
     }
-    return best;
+    const LinkCand &c = linkCands[pick];
+    gRepWords = c.rw;
+    auto q = std::make_unique<PeGen>(ps, c.P);
+    std::string qe;
+    if (!q->run(body, ret.getOperand(idx[0]), qe, extra)) {
+      spErr = qe;
+      return nullptr;
+    }
+    llvm::errs() << "note: --stablehlo-to-fabric: result " << idx[0]
+                 << " needs " << c.lo << " to " << c.hi << " bytes on each of "
+                 << c.P << " ranks; cslc's link decides (candidate "
+                 << pick + 1 << " of " << linkCands.size() << ")\n";
+    return q;
   };
 
   // One PE per result where it fits (§3.4); the others need a group.
@@ -9856,6 +9891,31 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
     }
   std::sort(regions.begin(), regions.end(),
             [](const Region &a, const Region &b) { return a.res[0] < b.res[0]; });
+  // The dump's last word on each region: the candidate kept (the search
+  // above dumps every one it tried).
+  if (const char *dump = std::getenv("CEREBRASSTABLEHLO_GENERIC_DUMP")) {
+    std::error_code ec;
+    llvm::raw_fd_ostream os(dump, ec, llvm::sys::fs::OF_Append);
+    for (const Region &reg : regions) {
+      int64_t lo, hi, h;
+      const PeGen &pg = *reg.pg;
+      h = helperBytes(pg.code);
+      lo = pg.dataBytes + kPeMinOverhead;
+      hi = pg.grp > 1 ? pg.dataBytes + kPeGroupBaseBytes +
+                            pg.codeLines() * kPeGroupBytesPerLine + h
+                      : pg.dataBytes + kPeBaseBytes +
+                            pg.codeLines() * kPeBytesPerLine + h +
+                            pg.extraCodeBytes();
+      if (!ec) {
+        os << "// ===== kept result";
+        for (unsigned i : reg.res)
+          os << " " << i;
+        os << " on " << pg.grp << " ranks: " << pg.dataBytes
+           << " data bytes, " << pg.codeLines() << " code lines, " << h
+           << " helper bytes, " << lo << ".." << hi << " PE bytes\n";
+      }
+    }
+  }
 
   gWideIdx = false;
 
