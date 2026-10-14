@@ -443,6 +443,12 @@ thread_local bool gWideIdx = false;
 /// The SPMD replication threshold of the group being tried (0: the
 /// default, repMaxWords()).
 thread_local int64_t gRepWords = 0;
+/// CEREBRASSTABLEHLO_SPMD_SEGMENTS=0: every rotation round crosses the
+/// whole group (no segmented broadcasts).
+static const bool gNoSeg = [] {
+  const char *e = std::getenv("CEREBRASSTABLEHLO_SPMD_SEGMENTS");
+  return e && std::string(e) == "0";
+}();
 /// The index type, its unsigned twin, and the exported zero of that type.
 const char *ixT() { return gWideIdx ? "i32" : "i16"; }
 const char *uxT() { return gWideIdx ? "u32" : "u16"; }
@@ -2666,6 +2672,16 @@ private:
                 llvm::DenseSet<mlir::Value> &dying);
   bool spmdDot(mlir::Operation *op, const std::string &ind,
                llvm::DenseSet<mlir::Value> &dying);
+  /// Segment size for rounds from placement sp into dp: the place of the
+  /// last of their shared leading digits (same dimension and block and
+  /// not in `moving`, or replicating in both); 0 when none.
+  int64_t segPrefix(const Plc &sp, const Plc &dp,
+                    const std::vector<bool> &moving) const;
+  /// Opens the loop over the rounds of `nsrc` source ranks, confined to
+  /// the rank's segment when seg > 0; sets the round's rank variable `q`
+  /// and the extra grp_bcast_seg arguments (empty for grp_bcast).
+  void openRounds(int64_t seg, int64_t nsrc, const std::string &ind,
+                  std::string &q, std::string &segArgs);
   bool spmdDotStream(mlir::Operation *op, const Plc &po, bool streamLhs,
                      const std::string &ind,
                      llvm::DenseSet<mlir::Value> &dying, bool &handled);
@@ -5197,6 +5213,13 @@ bool PeGen::smallT(const TT &g) const {
   return g.n * elemWords(g.et) <= repMaxWords();
 }
 
+/// Words up to which an op that needs an operand whole (a sort along a
+/// split dimension, a reduce whose body does not combine) gathers it onto
+/// every rank; the PE memory bounds then decide whether the ranks fit.
+static bool gatherableT(const TT &g) {
+  return g.n * elemWords(g.et) <= std::max<int64_t>(repMaxWords(), 4096);
+}
+
 /// Elements of a rank's block of a value of type g placed p.
 int64_t localWords(const Plc &p, const TT &g) {
   int64_t local = 1;
@@ -5728,16 +5751,32 @@ void PeGen::rotate(const PV &src, const Plc &sp0, const std::vector<int64_t> &se
 /// lands nowhere in the destination is skipped by every rank. `comb`: 0
 /// copy, else the combine of rotateCall's table.
 static const char *kRotHelper = R"CSL(
-fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16) void {
+fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16, seg: i16) void {
   const R = p[0];
   const nd = p[3];
   var cnt = @zeros([6]i16);
   var dst_st = @zeros([6]i16);
   var stg_st = @zeros([6]i16);
-  for (@range(i16, p[1] + sh_z)) |s| {
+  // seg > 0: only the sources of the rank's segment of seg consecutive
+  // ranks (those sharing its outer digits) hold blocks it needs; the
+  // segments run their rounds independently (grp_bcast_seg).
+  var lo: i16 = 0;
+  var hi: i16 = p[1];
+  var shi: i16 = grp_size;
+  if (seg > 0) {
+    lo = (grp_rank / seg) * seg;
+    shi = lo + seg;
+    if (shi > grp_size) { shi = grp_size; }
+    hi = shi;
+    if (hi > p[1]) { hi = p[1]; }
+    if (hi < lo) { hi = lo; }
+  }
+  for (@range(i16, hi - lo + sh_z)) |j| {
+    const s = lo + j;
     var skip = false;
     for (@range(i16, nd + sh_z)) |k| {
-      if (p[4 + 4 * k + 3] == -1 and (s / p[4 + 4 * k]) % p[4 + 4 * k + 1] != 0) {
+      if (p[4 + 4 * k + 3] == -1 and (seg == 0 or p[4 + 4 * k] < seg) and
+          (s / p[4 + 4 * k]) % p[4 + 4 * k + 1] != 0) {
         skip = true;
       }
     }
@@ -5756,7 +5795,11 @@ fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16) voi
       if (tl + sn <= 0 or tl >= p[b + 6] or sn <= 0) { skip = true; }
     }
     if (!skip) {
-      grp_bcast(src, s, stg, p[2]);
+      if (seg > 0) {
+        grp_bcast_seg(src, s, stg, p[2], lo, shi);
+      } else {
+        grp_bcast(src, s, stg, p[2]);
+      }
       var ok = true;
       var db: i16 = 0;
       var sb: i16 = 0;
@@ -5849,6 +5892,51 @@ fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16) voi
 }
 )CSL";
 
+int64_t PeGen::segPrefix(const Plc &sp, const Plc &dp,
+                         const std::vector<bool> &moving) const {
+  if (gNoSeg)
+    return 0;
+  size_t m = 0;
+  while (m < sp.dg.size() && m < dp.dg.size()) {
+    const Plc::Dg &a = sp.dg[m], &b = dp.dg[m];
+    if (a.cnt != b.cnt || sp.place(m) != dp.place(m))
+      break;
+    bool same = a.dim == -1 && b.dim == -1;
+    if (a.dim >= 0 && a.dim == b.dim && a.blk == b.blk &&
+        !((size_t)a.dim < moving.size() && moving[a.dim]))
+      same = true;
+    if (!same)
+      break;
+    ++m;
+  }
+  return m > 0 ? sp.place(m - 1) : 0;
+}
+
+void PeGen::openRounds(int64_t seg, int64_t nsrc, const std::string &ind,
+                       std::string &q, std::string &segArgs) {
+  q = fresh("xr");
+  segArgs.clear();
+  if (seg <= 0) {
+    code += ind + "for (@range(i16, " + std::to_string(nsrc) + " + sh_z)) |" +
+            q + "| {\n";
+    return;
+  }
+  std::string lo = fresh("xl"), hi = fresh("xh"), n = fresh("xn"),
+              j = fresh("xj");
+  code += ind + "const " + lo + ": i16 = (grp_rank / " + std::to_string(seg) +
+          ") * " + std::to_string(seg) + ";\n";
+  code += ind + "var " + hi + ": i16 = " + lo + " + " + std::to_string(seg) +
+          ";\n";
+  code += ind + "if (" + hi + " > grp_size) { " + hi + " = grp_size; }\n";
+  code += ind + "var " + n + ": i16 = " + hi + " - " + lo + ";\n";
+  code += ind + "if (" + lo + " + " + n + " > " + std::to_string(nsrc) +
+          ") { " + n + " = " + std::to_string(nsrc) + " - " + lo + "; }\n";
+  code += ind + "if (" + n + " < 0) { " + n + " = 0; }\n";
+  code += ind + "for (@range(i16, " + n + " + sh_z)) |" + j + "| {\n";
+  code += ind + "  const " + q + ": i16 = " + lo + " + " + j + ";\n";
+  segArgs = ", " + lo + ", " + hi;
+}
+
 bool PeGen::rotateCall(const PV &src, const Plc &sp0,
                        const std::vector<int64_t> &sext, const PV &dst,
                        const Plc &dp0, const std::vector<int64_t> &dext,
@@ -5912,9 +6000,17 @@ bool PeGen::rotateCall(const PV &src, const Plc &sp0,
       code += ind + arr + "[" +
               std::to_string(4 + 4 * sp.dg.size() + 7 * d + 1) + "] = " +
               rtShift[d] + ";\n";
+  // Segments: the leading digits source and destination share (the same
+  // dimension and block, no shift along it, or both replicating) make a
+  // rank's sources the ranks of its own run of `seg` ranks.
+  std::vector<bool> moving(rank, false);
+  for (size_t d = 0; d < rank; ++d)
+    moving[d] = shift[d] != 0 || (d < rtShift.size() && !rtShift[d].empty());
+  int64_t seg = segPrefix(sp, dp, moving);
   code += ind + "sh_rot@@PE@@(@ptrcast([*]u32, " + ptrOf(src) +
           "), @ptrcast([*]u32, " + ptrOf(stg) + "), @ptrcast([*]u32, " +
-          ptrOf(dst) + "), &" + arr + ", " + std::to_string(kind) + ");\n";
+          ptrOf(dst) + "), &" + arr + ", " + std::to_string(kind) + ", " +
+          std::to_string(seg) + ");\n";
   needRot = true;
   return true;
 }
@@ -6456,11 +6552,12 @@ bool PeGen::spmdLocalOrReplicate(
       return fail("'" + op->getName().getStringRef().str() +
                   "' on operands of different ranks split across an SPMD "
                   "group is not supported");
-    if (target.rep() && !smallT(g) && !isVirtual(vals.lookup(op->getOperand(k))))
+    if (target.rep() && !gatherableT(g) &&
+        !isVirtual(vals.lookup(op->getOperand(k))))
       return fail("'" + op->getName().getStringRef().str() + "' needs its "
                   "operand " + typeStr(op->getOperand(k).getType()) +
                   " whole on every rank of an SPMD group, and it is too big "
-                  "to replicate (the generic lowering splits only " +
+                  "to gather (more than 4096 words) (the generic lowering splits only " +
                   "elementwise ops, views, dot_general, reduce, gather, "
                   "dynamic slices, pad and concatenate, and batched "
                   "sort / cholesky / triangular_solve, across ranks)");
@@ -7323,23 +7420,58 @@ bool PeGen::spmdDotStream(mlir::Operation *op, const Plc &po0, bool streamLhs,
   const char *ix = ixT();
   std::string q = fresh("xr"), in2 = ind + "  ", in3 = in2 + "  ",
               in4 = in3 + "  ";
-  code += ind + "for (@range(i16, " + std::to_string(ps.ranks()) +
-          " + sh_z)) |" + q + "| {\n";
+  // Segments: leading digits of S that are batch digits matching the
+  // result's at the same place (or replicate in both) confine a rank's
+  // rounds to the run of ranks sharing them; segments stream independently
+  // (grp_bcast_seg).
+  int64_t seg = 0;
+  {
+    size_t m = 0;
+    while (m < sdig.size() && m < po.dg.size() && sdig[m].kind != 2 &&
+           ps.place(m) == po.place(m) && ps.dg[m].cnt == po.dg[m].cnt &&
+           ((sdig[m].kind == 1 && sdig[m].m == (int)m) ||
+            (sdig[m].kind == 0 && po.dg[m].dim == -1)))
+      ++m;
+    if (m > 0 && !gNoSeg)
+      seg = ps.place(m - 1);
+  }
+  std::string seglo = fresh("xl"), seghi = fresh("xh"), segn = fresh("xn");
+  if (seg > 0) {
+    code += ind + "const " + seglo + ": i16 = (grp_rank / " +
+            std::to_string(seg) + ") * " + std::to_string(seg) + ";\n";
+    code += ind + "var " + seghi + ": i16 = " + seglo + " + " +
+            std::to_string(seg) + ";\n";
+    code += ind + "if (" + seghi + " > grp_size) { " + seghi +
+            " = grp_size; }\n";
+    code += ind + "var " + segn + ": i16 = " + seghi + " - " + seglo + ";\n";
+    code += ind + "if (" + seglo + " + " + segn + " > " +
+            std::to_string(ps.ranks()) + ") { " + segn + " = " +
+            std::to_string(ps.ranks()) + " - " + seglo + "; }\n";
+    code += ind + "if (" + segn + " < 0) { " + segn + " = 0; }\n";
+    std::string j = fresh("xj");
+    code += ind + "for (@range(i16, " + segn + " + sh_z)) |" + j + "| {\n";
+    code += ind + "  const " + q + ": i16 = " + seglo + " + " + j + ";\n";
+  } else {
+    code += ind + "for (@range(i16, " + std::to_string(ps.ranks()) +
+            " + sh_z)) |" + q + "| {\n";
+  }
   auto dig = [&](size_t k) {
     return "((@as(i32, " + q + ") / " + std::to_string(ps.place(k)) +
            ") % " + std::to_string(ps.dg[k].cnt) + ")";
   };
   std::string src = "true", match = "true";
   for (size_t k = 0; k < sdig.size(); ++k) {
-    if (sdig[k].kind == 0)
+    if (sdig[k].kind == 0 && (seg == 0 || ps.place(k) < seg))
       src += " and " + dig(k) + " == 0";
     else if (sdig[k].kind == 1)
       match += " and " + dig(k) + " == " + digitSym(po, sdig[k].m);
   }
   code += in2 + "if (" + src + ") {\n";
-  code += in3 + "grp_bcast(@ptrcast([*]u32, " + ptrOf(sv) + "), " + q +
+  code += in3 + "grp_bcast" + std::string(seg > 0 ? "_seg" : "") +
+          "(@ptrcast([*]u32, " + ptrOf(sv) + "), " + q +
           ", @ptrcast([*]u32, " + stg.p + "), " +
-          std::to_string(ts.n * elemWords(ts.et)) + ");\n";
+          std::to_string(ts.n * elemWords(ts.et)) +
+          (seg > 0 ? ", " + seglo + ", " + seghi : std::string()) + ");\n";
   code += in3 + "if (" + match + ") {\n";
   // The round's block of each streamed dimension: offset and extent.
   std::vector<std::string> soff(gs.shape.size()), sext(gs.shape.size());
@@ -7472,7 +7604,7 @@ bool PeGen::spmdReduce(mlir::Operation *op, const std::string &ind,
     partial |= g.dim >= 0 && isRed(g.dim);
   mlir::Operation *body = partial ? identityReduce(op) : nullptr;
   if (partial && !body) {
-    if (!smallT(gi))
+    if (!gatherableT(gi))
       return fail("stablehlo.reduce over a dimension split across an SPMD "
                   "group needs one commutative op as its body: maximum, "
                   "minimum, and, or with any init, or add, multiply, xor "
@@ -7979,13 +8111,19 @@ bool PeGen::spmdUpdateSlice(mlir::Operation *op, const std::string &ind,
   if (rounds) {
     src = contiguous(up, ind, temps);
     stg = staging(src.t);
-    std::string xs = fresh("xr");
-    code += ind + "for (@range(i16, " + std::to_string(pu.ranks()) +
-            " + sh_z)) |" + xs + "| {\n";
+    // Dimensions the start moves the update along cannot segment.
+    std::vector<bool> moving(rank, false);
+    for (int64_t d = 0; d < rank; ++d)
+      moving[d] = st[d] != "0";
+    Plc pxn = px;
+    pxn.norm();
+    int64_t seg = segPrefix(pu, pxn, moving);
+    std::string xs, segArgs;
+    openRounds(seg, pu.ranks(), ind, xs, segArgs);
     in2 += "  ";
     std::string cond;
     for (size_t k = 0; k < pu.dg.size(); ++k)
-      if (pu.dg[k].dim == -1)
+      if (pu.dg[k].dim == -1 && (seg == 0 || pu.place(k) < seg))
         cond += std::string(cond.empty() ? "" : " and ") + "(" + xs + " / " +
                 std::to_string(pu.place(k)) + ") % " +
                 std::to_string(pu.dg[k].cnt) + " == 0";
@@ -7993,9 +8131,10 @@ bool PeGen::spmdUpdateSlice(mlir::Operation *op, const std::string &ind,
       code += in2 + "if (" + cond + ") {\n";
       in2 += "  ";
     }
-    code += in2 + "grp_bcast(@ptrcast([*]u32, " + ptrOf(src) + "), " + xs +
+    code += in2 + "grp_bcast" + std::string(seg > 0 ? "_seg" : "") +
+            "(@ptrcast([*]u32, " + ptrOf(src) + "), " + xs +
             ", @ptrcast([*]u32, " + ptrOf(stg) + "), " +
-            std::to_string(src.t.n * elemWords(src.t.et)) + ");\n";
+            std::to_string(src.t.n * elemWords(src.t.et)) + segArgs + ");\n";
     for (size_t k = 0; k < pu.dg.size(); ++k) {
       const Plc::Dg &g = pu.dg[k];
       if (g.dim < 0)
