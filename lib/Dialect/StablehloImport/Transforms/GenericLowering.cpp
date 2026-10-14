@@ -9148,9 +9148,17 @@ bool PeGen::spmdTrsmRows(mlir::Operation *op, const std::string &ind,
   // 2. Every rank of row block s broadcasts its solved rows; the ranks of
   // the same batch block below update theirs.
   PV stg = staging(tl);
-  std::string q = fresh("xr");
-  code += in2 + "for (@range(i16, " + std::to_string(tb.ranks()) +
-          " + sh_z)) |" + q + "| {\n";
+  // Leading batch digits: a rank's sources share them (segments).
+  int64_t seg = 0;
+  {
+    size_t m = 0;
+    while (m < tb.dg.size() && tb.dg[m].dim >= 0 && tb.dg[m].dim < rank - 2)
+      ++m;
+    if (m > 0 && !gNoSeg)
+      seg = tb.place(m - 1);
+  }
+  std::string q, segArgs;
+  openRounds(seg, tb.ranks(), in2, q, segArgs);
   std::string srcCond = "(" + q + " / " + std::to_string(tb.place(kr)) +
                         ") % " + std::to_string(R) + " == " + s;
   for (size_t kk = 0; kk < tb.dg.size(); ++kk)
@@ -9159,9 +9167,9 @@ bool PeGen::spmdTrsmRows(mlir::Operation *op, const std::string &ind,
                  std::to_string(tb.dg[kk].cnt) + " == 0";
   code += in3 + "if (" + srcCond + ") {\n";
   std::string in4 = in3 + "  ", in5 = in4 + "  ";
-  code += in4 + "grp_bcast(@ptrcast([*]u32, " + ptrOf(x) + "), " + q +
-          ", @ptrcast([*]u32, " + stg.p + "), " +
-          std::to_string(tl.n) + ");\n";
+  code += in4 + "grp_bcast" + std::string(seg > 0 ? "_seg" : "") +
+          "(@ptrcast([*]u32, " + ptrOf(x) + "), " + q + ", @ptrcast([*]u32, " +
+          stg.p + "), " + std::to_string(tl.n) + segArgs + ");\n";
   std::string mine = myRow + " > @as(i32, " + s + ")";
   for (size_t kk = 0; kk < tb.dg.size(); ++kk)
     if (tb.dg[kk].dim >= 0 && (int)kk != kr)
