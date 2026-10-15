@@ -28,6 +28,21 @@ Sibling repositories:
 - `../MetalHLO`: the same idea for Apple GPUs; the PJRT layer and the JAX
   entry point started as ports of it.
 
+## Which repository do I need?
+
+| You want to… | Use |
+|---|---|
+| Run a JAX program, or a [tlaloc](https://github.com/pedronahum/tlaloc) model, on the WSE simulator | **CerebrasStableHLO**: install its PJRT plugin and pick the `cerebrasstablehlo` device. You never write CSL or Fabric IR. |
+| Add support for a StableHLO op, a data type, or a program that is too big today | **CerebrasStableHLO**: its importer (`--stablehlo-to-fabric`) decides how StableHLO maps onto the wafer. |
+| Add or tune a hand-written CSL kernel, change routing, placement or the composers, or work on the `cslc` / simulator runtime | **CerebrasHLO**: the compiler and runtime underneath. |
+| Write a wafer program directly in the Fabric dialect | **CerebrasHLO**: its examples start from Fabric IR. |
+
+CerebrasStableHLO is the front door and CerebrasHLO is the engine. To run
+anything through CerebrasStableHLO you need both, checked out side by side
+(`CerebrasStableHLO/` and `CerebrasHLO/` in the same parent directory):
+CerebrasStableHLO builds CerebrasHLO as part of its own build. CerebrasHLO
+builds and runs on its own, but has no JAX or StableHLO front end.
+
 ## Status
 
 All phases of DESIGN.md §6 (S0–S4) are done. Since then the work has been
