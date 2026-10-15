@@ -6829,14 +6829,13 @@ bool PeGen::spmdView(mlir::Operation *op, const std::string &ind,
     }
     std::vector<PV> temps;
     if (!unit) {
-      if (!smallT(gi))
-        return fail("a strided stablehlo.slice along a dimension split "
-                    "across an SPMD group is not supported");
-      std::vector<Bind> binds;
-      bindOperand(op, 0, Plc(), ind, dying, binds, temps);
-      bool ok = lowerOpLocal(op, ind, dying);
-      unbind(binds, temps, dying);
-      return ok;
+      // A strided slice: local along the split dimensions it leaves in
+      // place (start 0, stride 1); the others are gathered whole first
+      // (a typed error when the operand is too big to gather).
+      std::vector<bool> bd(ri);
+      for (int64_t d = 0; d < ri; ++d)
+        bd[d] = starts[d] == 0 && strides[d] == 1;
+      return spmdLocalOrReplicate(op, ind, dying, {bd});
     }
     Plc po = smallT(go) ? Plc() : fresh(go);
     setPlc(op->getResult(0), po);
@@ -8272,9 +8271,16 @@ bool PeGen::spmdBoxMove(mlir::Operation *op, const std::string &ind,
       if (g.dim >= 0 && contains(dims, g.dim))
         g.dim = -1;
     p.norm();
-    if (p.dg.empty() && !smallT(go))
-      return fail("stablehlo.reverse of a tensor split across an SPMD group "
-                  "along a reversed dimension is not supported");
+    if (p.dg.empty() && !smallT(go)) {
+      // Reversed along every split dimension: the operand is gathered
+      // whole (a typed error when it is too big), reversed, and the
+      // result cut back to its blocks.
+      std::vector<bool> bd(go.shape.size(), true);
+      for (int64_t d : dims)
+        if (d >= 0 && d < (int64_t)bd.size())
+          bd[d] = false;
+      return spmdLocalOrReplicate(op, ind, dying, {bd});
+    }
     bindOperand(op, 0, p, ind, dying, binds, temps);
     return finishLocal(p);
   }
