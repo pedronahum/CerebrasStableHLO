@@ -22,7 +22,8 @@ under `$TLALOC_LANE_WORK` (default `~/.cache/tlaloc-cerebras-lane`).
 |---|---|
 | `dump_corpus.sh` | Runs tlaloc's suite on Metal with `METALHLO_DUMP_MLIR` and keeps every program it sends, per test class (281 programs from 67 classes). A copy is already in the work directory. |
 | `coverage.sh <out.txt>` | Pretty → generic text, then `cerebrasstablehlo-translate` on every program: OK / total and a first-error histogram. |
-| `sim_classes.sh <dir> <Class>...` | tlaloc test classes on the simulator, one Gradle call each, then `results.py`. |
+| `sim_classes.sh <dir> <Class>...` | tlaloc test classes on the simulator, one Gradle call each, then `results.py`. With `TLALOC_LANE_TIMING=1` also a timing log per class and its `timing.py` summary (§5). |
+| `timing.py <log.jsonl>...` | Splits a `CEREBRASSTABLEHLO_TIMING_LOG` log into compile / launch / simulate and lists the slowest programs (§5). |
 | `results.py <dir>` | Per-class pass/fail/skip of JUnit XMLs, and each failure's first typed error. |
 | `regress.sh <dir>` | This repo's Python suites, host then simulator. |
 | `test/pe_quirks_simulator_test.py` | The PE arithmetic quirks and the cslc behaviours the generic prelude works around (§7), on one-PE CSL probes in `test/pe_probes/`. |
@@ -247,25 +248,95 @@ the lowering never elides an f32 → bf16 → f32 pair.
 
 ## 5. Simulator time
 
-Each execute costs about 1 s or more on the simulator, plus a `cslc`
-compile in the `cs_sdk` VM per new program. Rolled loops simulate more slowly
-than the old unrolled code.
+Measured 2026-10-16 (ROADMAP step 1) with the plugin's timing log:
+`CEREBRASSTABLEHLO_TIMING_LOG=<file>` makes every simulator compile and
+execute (and the bytecode-to-text helper) append one JSON line: translate
+and cslc wall time per compile; per execute the `limactl` call's wall time,
+the runner's own phases (`simulator_run.py --timing-out`: Python start,
+imports, SDK import, load, h2d, launch, d2h, stop) and the simulator's
+report from `sim.log` (simulated cycles, seconds spent simulating, tiles).
+`tools/tlaloc_lane/timing.py` sums a log; `sim_classes.sh` writes one per
+class with `TLALOC_LANE_TIMING=1`. Off by default; nothing changes without
+the variable.
 
-- **PjrtBoundedTrainingTest:** 31 programs, 40 SGD steps; about 900–1070 s
-  in one Gradle call (998 s on 2026-10-13).
-- **PjrtLinalgTest:** about 900 s. **PjrtVmapTest:** run it one method per
-  Gradle call; the batched QR / eigh method alone takes about 2150 s, and
-  the whole class in one call is far past the ~10-minute budget.
+One Gradle call per class (Vmap: one per method, summed), importer and
+plugin of 15ed3cc, VM `cs_sdk` with 4 vCPUs and 4 GiB, nothing else
+running. Compile = bytecode-to-text helper + translate + cslc; launch =
+everything per execute that is not simulation (limactl, Apptainer, Python,
+SDK import and load); simulate = the simulator's own seconds. Logs in
+`~/.cache/tlaloc-cerebras-lane/step1_timing/`.
+
+| Class | Result | Wall | Compile (cslc) | Launch | Simulate | Programs / executes | Cycles | Dominant |
+|---|---|---|---|---|---|---|---|---|
+| PjrtLinalgTest | 8 pass, 3 skip | 842 s | 462 s (445 s, 6.4 s each) | 60 s | 306 s | 69 / 71 | 6.4M | compile 55% |
+| PjrtBoundedTrainingTest | 1 pass | 828 s | 198 s (191 s, 6.1 s each) | 69 s | 561 s | 31 / 80 | 12.0M | simulate 68% |
+| PjrtVmapTest, 10 methods | 10 pass | 2232 s | 276 s (266 s, 6.6 s each) | 34 s | 1910 s | 40 / 40 | 38.3M | simulate 86% |
+| — of which batched qr / eigh | pass | 1579 s | 47 s | 5 s | 1526 s | 6 / 6 | 30.5M | simulate 97% |
+| — the other 9 methods | pass | 653 s | 229 s | 29 s | 384 s | 34 / 34 | 7.8M | simulate 59% |
+| PjrtGatedDeltaOpsTest small block (one PE) | pass | 44 s | 16 s | 2 s | 25 s | 2 / 2 | 0.48M | simulate 57% |
+| SPMD: `test/spmd_gated_delta_simulator_test.py` (same block forced onto 6, 24, 48 ranks) | ALL OK | 410 s | 36 s (11.6 s each) | 3 s | 372 s | 3 / 3 | 3.3M | simulate 91% |
+
+The JVM / Gradle side is 0.1–14 s per call. tlaloc's own SPMD methods do
+not fit a 40-minute subset (GatedDeltaOps' 64-token program alone took
+52 min, §1), so the SPMD row is this repository's test of the same block.
+
+- **Simulation is the dominant cost overall** (2,777 of 3,902 s over the
+  table's first three classes; 71%), compile second (936 s, 24%), launch
+  last (163 s, 4%).
+  - The simulator runs about **20,000 cycles a second** (19–23k) on the
+    16–24-tile fabrics of one-PE programs, whatever the tile count: the
+    cost is per simulated cycle, not per PE. A 160-tile SPMD fabric (48
+    ranks) ran at 7,800 cycles a second. So wall time follows the
+    program's cycle count; fewer cycles (vector DSDs, step 4; the pipelined
+    all-gather, step 3) is what shortens it, and shrinking the fabric does
+    little for one-PE programs.
+  - The simulator is one process using about 2 of the VM's 4 vCPUs (14
+    threads, ~190% CPU). The Mac has 15 cores and 48 GB; the VM's 4 vCPUs
+    / 4 GiB cap any parallel runs.
+  - Vmap's qr / eigh method is two programs of 13.6M cycles (679 s each),
+    the same CSL run twice (below).
+- **Compile: cslc is about 6 s per program however small** (5.8 s for a
+  one-PE program run by hand: ~0.9 s Apptainer and the Python wrapper, then
+  cslc-driver, cslc-backend and the linker for the program and the memcpy
+  infrastructure; 11.6 s for the SPMD fabrics). Translate is 0.01–0.02 s,
+  the bytecode-to-text helper 0.23 s.
+  - **No cache across runs:** every compile goes to a new
+    `build/sim/compile_<pid>_<n>` directory, so `cslc_driver.py`'s cache
+    (keyed by the CSL sources and flags, per output directory) never hits.
+    A second run of a class compiles everything again.
+  - **The same CSL compiled twice within a run:** the f64 variant of a
+    test lowers to the f32 program's CSL (f64 computes in f32 on the
+    device; only `jax_meta.json` differs). Linalg: 18 of 69 cslc runs
+    (122 s); Vmap: 3 of every 6 in the methods that test both types.
+- **Launch: 0.86 s per execute** (0.26 s limactl / bash / flock /
+  Apptainer before Python starts, 0.10 s Python start, 0.24 s numpy and
+  other imports, 0.25 s the SDK import, 0.12 s SdkRuntime load; stop and
+  file I/O a few ms). 4–8% of a class. A long-lived server saves this but
+  not more.
+- **Repeated executes:** those f64 twins also get the same 32-bit inputs
+  (f64 is narrowed to f32 on the way in), so the device runs an identical
+  program on identical inputs: Vmap 18 of 40 executes (958 of 1,943 s of
+  execute time, 765 s in qr / eigh alone), Linalg 16 of 71 (89 s). A memo
+  of (CSL, fabric, input bytes) → outputs would skip them; the simulator
+  is deterministic.
+- **The global simulator lock** serializes executes machine-wide: in a
+  run that overlapped another test (discarded from the table), each of
+  Vmap's matmul-method executes waited 61 s on average, counted as launch.
+- **For step 2:** at these numbers a simulator server alone cannot bring
+  Linalg, Vmap and BoundedTraining well under 10 minutes. What the table
+  says would: a content-addressed cslc cache across runs (Linalg: −445 s on
+  a warm run) and one compile per distinct CSL; the execute memo above
+  (Vmap −958 s); compiling ahead / in parallel with simulation and running
+  several simulations at once, which needs more VM vCPUs (and lifting the
+  global lock, each run in its own working directory). BoundedTraining's
+  561 s of simulation (12M cycles, 80 executes, none repeated) needs fewer
+  cycles or parallel executes.
 - **Dispatch-rate tests:** tlaloc skips its two dispatch-rate tests on the
   simulator (`TestBackend.isWaferSimulator` / `noFastDispatch`, commit
   d4650844). Before the skip, one measured 1030 ms per call and the other
   timed out at 120 s.
-- **Ideas:**
-  - Cache compiled ELFs by program hash across Gradle runs (check whether
-    the plugin already does).
-  - Batch a test class's dispatches.
-  - Keep the long training class out of the default simulator run and run it
-    nightly.
+- Earlier figures (2026-10-13): BoundedTraining 900–1070 s, Linalg about
+  900 s, Vmap's qr / eigh method about 2150 s.
 
 ## 6. Code-size estimate is fitted, not measured — resolved
 

@@ -23,8 +23,8 @@ faster makes everything after it cheaper.
 | # | Step | Estimate | Done when |
 |---|---|---|---|
 | 0 | Review the SPMD-groups stage (independent check that never ran) — done 2026-10-15 | 2–4 h | Findings fixed or recorded |
-| 1 | Measure: split each slow class's time into compile, launch and simulated cycles | 2–4 h | A table in KNOWN_ISSUES §5 |
-| 2 | Per-execute cost: a long-lived simulator server in the VM (load each artifact once, requests over a socket), drop the global simulator lock and run in parallel, confirm compiled artifacts are cached across Gradle runs, size the fabric to what is used | ~1 day | Linalg, Vmap and BoundedTraining each well under 10 min |
+| 1 | Measure: split each slow class's time into compile, launch and simulated cycles — done 2026-10-16 (KNOWN_ISSUES §5: simulation 71%, cslc 24%, launch 4%) | 2–4 h | A table in KNOWN_ISSUES §5 |
+| 2 | Per-execute cost, in the order step 1 measured them: a content-addressed cslc cache across Gradle runs and one compile per distinct CSL (none today; ~6 s per program), a memo of identical executes (same CSL and input bytes: the f64 twins, Vmap −958 s), drop the global simulator lock and run compiles and simulations in parallel (VM needs more vCPUs), a long-lived simulator server (0.86 s per execute, 4%); fabric size barely matters (~20k cycles/s for 16–24 tiles) | ~1 day | Linalg, Vmap and BoundedTraining each well under 10 min |
 | 3 | Pipelined all-gather for SPMD groups (KNOWN_ISSUES §1, "Next"): blocks flow down the chain back to back, sends must not block a rank's main thread | 1–2 days | GatedDeltaOps and BlockwisePagedAttention in minutes, not hours |
 | 4 | Vector DSD operations instead of scalar loops in the generic lowering | 2–4 days | Every regression suite green, measured speed-up |
 | 5 | The last three classes: MoeExperts (77–97 KB per rank on 384 ranks; stop replicating the 64x64 product, distribute the routing sort), Qwen35MoeParity, CausalLmTraining; corpus 281/281 | 2–4 days | All three pass on the simulator |
