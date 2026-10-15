@@ -33,6 +33,10 @@ SRC = REPO / "lib/Dialect/StablehloImport/Transforms/GenericLowering.cpp"
 OUT = REPO / "lib/Dialect/StablehloImport/Transforms/PeHelperSizes.inc"
 WORK = REPO / "build" / "pe_size"
 VM = os.environ.get("CEREBRASSTABLEHLO_VM", "cs_sdk")
+# cslc runs under cslc_driver.py's watchdog: a cslc that hangs (no CPU)
+# is killed and rerun (CerebrasHLO/runtime/cerebrashlo/cslc_driver.py).
+CSLC = (f"python3 '{REPO.parent / 'CerebrasHLO' / 'runtime' / 'cerebrashlo' / 'cslc_driver.py'}'"
+        " watch -- cslc")
 
 ARG = {"f32": "wf({k})", "i32": "wi({k})", "u32": "wu({k})",
        "i64": "wl({k})", "u64": "@bitcast(u64, wl({k}))",
@@ -162,7 +166,7 @@ def build(ps, calls: int, pre: str):
     (d / "pe.csl").write_text(HEAD + pre + stage(ps, calls) + TAIL)
     r = subprocess.run(
         ["limactl", "shell", VM, "--", "bash", "-lc",
-         f"cd '{d}' && cslc --arch=wse3 ./layout.csl --fabric-dims={n + 7},3 "
+         f"cd '{d}' && {CSLC} --arch=wse3 ./layout.csl --fabric-dims={n + 7},3 "
          "--fabric-offsets=4,1 -o out --memcpy --channels=1"],
         capture_output=True, text=True)
     if r.returncode != 0:

@@ -43,6 +43,10 @@ LANE = Path(os.environ.get("TLALOC_LANE_WORK",
                            Path.home() / ".cache" / "tlaloc-cerebras-lane"))
 TRANSLATE = REPO / "build" / "bin" / "cerebrasstablehlo-translate"
 VM = os.environ.get("CEREBRASSTABLEHLO_VM", "cs_sdk")
+# cslc runs under cslc_driver.py's watchdog: a cslc that hangs (no CPU)
+# is killed and rerun (CerebrasHLO/runtime/cerebrashlo/cslc_driver.py).
+CSLC = (f"python3 '{REPO.parent / 'CerebrasHLO' / 'runtime' / 'cerebrashlo' / 'cslc_driver.py'}'"
+        " watch --timeout 900 -- cslc")
 LINK_END = 48128
 HDR = re.compile(r"// ===== result (\d+): (\d+) data bytes, (\d+) code lines, "
                  r"(\d+) helper bytes, (\d+)\.\.(\d+) PE bytes")
@@ -51,11 +55,11 @@ VM_LOOP = r"""
 for d in "$@"; do
   [ -f "$d/compiled" ] && continue
   read dims offs < "$d/dims"
-  ( cd "$d/csl" && timeout 900 cslc --arch=wse3 ./layout.csl \
+  ( cd "$d/csl" && CSLC_CMD --arch=wse3 ./layout.csl \
       --fabric-dims=$dims --fabric-offsets=$offs --memcpy --channels=1 \
       -o out > ../cslc.log 2>&1; echo $? > ../compiled )
 done
-"""
+""".replace("CSLC_CMD", CSLC)
 
 
 def bss_end(elf: Path) -> int:

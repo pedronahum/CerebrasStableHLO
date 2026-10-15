@@ -514,10 +514,21 @@ std::string compile(const std::string &mlirSource,
       relCslDir = cslDir;  // best-effort
   }
 
+  // The driver kills and reruns a cslc that hangs (no CPU for a while);
+  // pass its knobs through when they are set on the host.
+  std::string driverEnv;
+  for (const char *k : {"CSLC_DRIVER_IDLE_TIMEOUT", "CSLC_DRIVER_TIMEOUT",
+                        "CSLC_DRIVER_RETRIES", "CSLC_DRIVER_RETRY_LOG"}) {
+    const char *v = std::getenv(k);
+    if (v && *v && std::strchr(v, '\'') == nullptr)
+      driverEnv += std::string(k) + "='" + v + "' ";
+  }
+
   log.clear();
   rc = runSubprocess(
       {"limactl", "shell", vm, "--", "bash", "-lc",
-       std::string("cd '") + repoParent + "' && python3 '" + cslcDriver +
+       std::string("cd '") + repoParent + "' && " + driverEnv + "python3 '" +
+           cslcDriver +
            "' --source-dir '" + relCslDir + "' --top layout.csl " +
            "--out out --arch wse3 --fabric-dims '" + fabDims +
            "' --fabric-offsets '" + fabOffs + "' --channels 1"},

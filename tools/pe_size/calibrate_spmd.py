@@ -30,7 +30,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from calibrate import LANE, LINK_END, REPO, TRANSLATE, VM, bss_end  # noqa: E402
+from calibrate import CSLC, LANE, LINK_END, REPO, TRANSLATE, VM, bss_end  # noqa: E402
 
 WORK = REPO / "build" / "pe_size" / "spmd"
 HDR = re.compile(r"// ===== kept result ([\d ]+) on (\d+) ranks: (\d+) data bytes, "
@@ -66,11 +66,11 @@ VM_LOOP = r"""
 for d in "$@"; do
   [ -f "$d/compiled" ] && continue
   read dims offs < "$d/dims"
-  ( cd "$d/csl" && timeout 900 cslc --arch=wse3 ./layout.csl \
+  ( cd "$d/csl" && CSLC_CMD --arch=wse3 ./layout.csl \
       --fabric-dims=$dims --fabric-offsets=$offs --memcpy --channels=1 \
       -o out > ../cslc.log 2>&1; echo $? > ../compiled )
 done
-"""
+""".replace("CSLC_CMD", CSLC)
 
 
 def region_of(elf: Path) -> int:

@@ -51,6 +51,10 @@ REPO = Path(__file__).resolve().parents[1]
 PROBES = REPO / "test" / "pe_probes"
 WORK = REPO / "build" / "pe_probes"
 VM = os.environ.get("CEREBRASSTABLEHLO_VM", "cs_sdk")
+# cslc runs under cslc_driver.py's watchdog: a cslc that hangs (no CPU)
+# is killed and rerun (CerebrasHLO/runtime/cerebrashlo/cslc_driver.py).
+CSLC = (f"python3 '{REPO.parent / 'CerebrasHLO' / 'runtime' / 'cerebrashlo' / 'cslc_driver.py'}'"
+        " watch -- cslc")
 
 
 def f2u(x: float) -> int:
@@ -85,7 +89,7 @@ def build(name: str, source: str):
     (d / "probe.csl").write_text(source)
     r = subprocess.run(
         ["limactl", "shell", VM, "--", "bash", "-lc",
-         f"cd '{d}' && cslc --arch=wse3 ./layout.csl --fabric-dims=8,3 "
+         f"cd '{d}' && {CSLC} --arch=wse3 ./layout.csl --fabric-dims=8,3 "
          "--fabric-offsets=4,1 -o out --memcpy --channels=1"],
         capture_output=True, text=True)
     elf = d / "out" / "bin" / "out_0_0.elf"
