@@ -1,6 +1,7 @@
 //===- Simulator.cpp - PJRT plugin's simulator-backend hooks --------------===//
 #include "Simulator.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <fcntl.h>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -106,6 +108,165 @@ std::string uniqueSubdir(const std::string &buildRoot, const char *prefix) {
   std::error_code ec;
   fs::create_directories(p, ec);
   return p.string();
+}
+
+/// SHA-256 (FIPS 180-4), for the content keys of the cslc cache and the
+/// execute memo.
+class Sha256 {
+public:
+  Sha256() {
+    static const uint32_t init[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372,
+                                     0xa54ff53a, 0x510e527f, 0x9b05688c,
+                                     0x1f83d9ab, 0x5be0cd19};
+    std::memcpy(h_, init, sizeof h_);
+  }
+  Sha256 &update(const void *data, size_t n) {
+    const uint8_t *p = static_cast<const uint8_t *>(data);
+    total_ += n;
+    while (n > 0) {
+      size_t take = std::min(n, (size_t)64 - fill_);
+      std::memcpy(buf_ + fill_, p, take);
+      fill_ += take;
+      p += take;
+      n -= take;
+      if (fill_ == 64) {
+        block(buf_);
+        fill_ = 0;
+      }
+    }
+    return *this;
+  }
+  Sha256 &update(const std::string &s) { return update(s.data(), s.size()); }
+  /// A length-prefixed field, so concatenations cannot collide.
+  Sha256 &field(const std::string &s) {
+    uint64_t n = s.size();
+    update(&n, 8);
+    return update(s);
+  }
+  std::string hex() {
+    uint64_t bits = total_ * 8;
+    uint8_t pad = 0x80;
+    update(&pad, 1);
+    uint8_t zero = 0;
+    while (fill_ != 56) update(&zero, 1);
+    uint8_t len[8];
+    for (int i = 0; i < 8; ++i) len[i] = (uint8_t)(bits >> (56 - 8 * i));
+    update(len, 8);
+    static const char *hx = "0123456789abcdef";
+    std::string out;
+    for (uint32_t w : h_)
+      for (int i = 28; i >= 0; i -= 4) out.push_back(hx[(w >> i) & 15]);
+    return out;
+  }
+
+private:
+  static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+  void block(const uint8_t *b) {
+    static const uint32_t k[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
+        0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i)
+      w[i] = (uint32_t)b[4 * i] << 24 | (uint32_t)b[4 * i + 1] << 16 |
+             (uint32_t)b[4 * i + 2] << 8 | b[4 * i + 3];
+    for (int i = 16; i < 64; ++i) {
+      uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+      uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+      w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h_[0], bb = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5],
+             g = h_[6], h = h_[7];
+    for (int i = 0; i < 64; ++i) {
+      uint32_t t1 = h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) +
+                    ((e & f) ^ (~e & g)) + k[i] + w[i];
+      uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) +
+                    ((a & bb) ^ (a & c) ^ (bb & c));
+      h = g; g = f; f = e; e = d + t1; d = c; c = bb; bb = a; a = t1 + t2;
+    }
+    h_[0] += a; h_[1] += bb; h_[2] += c; h_[3] += d;
+    h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += h;
+  }
+  uint32_t h_[8];
+  uint8_t buf_[64];
+  size_t fill_ = 0;
+  uint64_t total_ = 0;
+};
+
+std::string readFileBytes(const std::string &path, bool &ok) {
+  std::ifstream f(path, std::ios::binary);
+  ok = (bool)f;
+  if (!ok) return "";
+  std::stringstream ss;
+  ss << f.rdbuf();
+  return ss.str();
+}
+
+/// Where compiled artifacts are kept, keyed by content (KNOWN_ISSUES §5):
+/// CEREBRASSTABLEHLO_CSLC_CACHE, default <buildRoot>/cslc_cache; "off"
+/// disables it. It must sit under the repo parent (the VM's bind mount).
+std::string cslcCacheRoot(const std::string &buildRoot) {
+  const char *e = std::getenv("CEREBRASSTABLEHLO_CSLC_CACHE");
+  if (e && (std::string(e) == "off" || std::string(e) == "0")) return "";
+  if (e && *e) return e;
+  return buildRoot + "/cslc_cache";
+}
+
+/// The SDK the artifacts were built with: the name, size and mtime of each
+/// container image in CEREBRASSTABLEHLO_SDK_DIR (default
+/// <repoParent>/cerebras/sdk). An SDK upgrade changes every key.
+std::string sdkIdentity(const std::string &repoParent) {
+  static std::mutex mu;
+  static std::map<std::string, std::string> memo;
+  const char *e = std::getenv("CEREBRASSTABLEHLO_SDK_DIR");
+  std::string dir = e && *e ? std::string(e) : repoParent + "/cerebras/sdk";
+  std::lock_guard<std::mutex> lock(mu);
+  auto it = memo.find(dir);
+  if (it != memo.end()) return it->second;
+  std::vector<std::string> parts;
+  std::error_code ec;
+  for (fs::directory_iterator d(dir, ec), end; !ec && d != end;
+       d.increment(ec)) {
+    if (d->path().extension() != ".sif") continue;
+    std::error_code ec2;
+    auto sz = fs::file_size(d->path(), ec2);
+    auto mt = fs::last_write_time(d->path(), ec2).time_since_epoch().count();
+    parts.push_back(d->path().filename().string() + ":" + std::to_string(sz) +
+                    ":" + std::to_string((long long)mt));
+  }
+  std::sort(parts.begin(), parts.end());
+  std::string id;
+  for (auto &p : parts) id += p + ";";
+  return memo[dir] = id;
+}
+
+/// The content key of one cslc compile: every .csl source the translator
+/// wrote, the cslc flags and the SDK.
+std::string cslcKey(const std::string &cslDir, const std::string &flags,
+                    const std::string &repoParent) {
+  std::vector<std::string> names;
+  std::error_code ec;
+  for (fs::directory_iterator d(cslDir, ec), end; !ec && d != end;
+       d.increment(ec))
+    if (d->is_regular_file() && d->path().extension() == ".csl")
+      names.push_back(d->path().filename().string());
+  std::sort(names.begin(), names.end());
+  Sha256 h;
+  h.field("cerebrasstablehlo-cslc-cache-v1").field(flags).field(
+      sdkIdentity(repoParent));
+  for (auto &n : names) {
+    bool ok;
+    h.field(n).field(readFileBytes(cslDir + "/" + n, ok));
+  }
+  return h.hex();
 }
 
 /// Trim ASCII whitespace from both ends of `s`.
@@ -468,6 +629,8 @@ std::string compile(const std::string &mlirSource,
   // An SPMD group left to the link that cslc refuses: the importer has
   // further candidates (CEREBRASSTABLEHLO_SPMD_LINK_TRY), tried in turn.
   const bool userTry = std::getenv("CEREBRASSTABLEHLO_SPMD_LINK_TRY");
+  std::string contentKey, cachedDir;
+  bool cacheHit = false;
   std::string manifestPath = cslDir + "/manifest.json";
   for (int attempt = 0;; ++attempt) {
   log.clear();
@@ -553,8 +716,34 @@ std::string compile(const std::string &mlirSource,
       driverEnv += std::string(k) + "='" + v + "' ";
   }
 
-  log.clear();
+  // The same CSL, fabric and SDK compile to the same artifact: look it up
+  // by content first (the f64 twin of an f32 program, a second run).
+  const std::string cacheRoot = cslcCacheRoot(buildRoot);
+  const std::string cslcFlags = "--top layout.csl --arch wse3 --fabric-dims " +
+                                fabDims + " --fabric-offsets " + fabOffs +
+                                " --channels 1";
   tStep = nowSeconds();
+  if (!cacheRoot.empty()) {
+    contentKey = cslcKey(cslDir, cslcFlags, repoParent);
+    cachedDir = cacheRoot + "/" + contentKey;
+    if (fs::exists(cachedDir + "/out.json")) {
+      cacheHit = true;
+      cslcS += nowSeconds() - tStep;
+      if (timingEnabled()) {
+        char buf[640];
+        std::snprintf(buf, sizeof buf,
+                      "{\"ev\":\"compile\",\"t\":%.3f,\"dir\":\"%s\","
+                      "\"fabric\":\"%s\",\"attempts\":%d,"
+                      "\"translate_s\":%.3f,\"cslc_s\":%.3f,"
+                      "\"cslc_cache\":\"hit\",\"total_s\":%.3f}",
+                      tCompile, workDir.c_str(), fabDims.c_str(), attempt + 1,
+                      translateS, cslcS, nowSeconds() - tCompile);
+        timingAppend(buf);
+      }
+      break;
+    }
+  }
+  log.clear();
   rc = runSubprocess(
       {"limactl", "shell", vm, "--", "bash", "-lc",
        std::string("cd '") + repoParent + "' && " + driverEnv + "python3 '" +
@@ -582,15 +771,41 @@ std::string compile(const std::string &mlirSource,
     std::snprintf(buf, sizeof buf,
                   "{\"ev\":\"compile\",\"t\":%.3f,\"dir\":\"%s\","
                   "\"fabric\":\"%s\",\"attempts\":%d,\"translate_s\":%.3f,"
-                  "\"cslc_s\":%.3f,\"total_s\":%.3f}",
+                  "\"cslc_s\":%.3f,\"cslc_cache\":\"%s\",\"total_s\":%.3f}",
                   tCompile, workDir.c_str(), fabDims.c_str(), attempt + 1,
-                  translateS, cslcS, nowSeconds() - tCompile);
+                  translateS, cslcS, contentKey.empty() ? "off" : "miss",
+                  nowSeconds() - tCompile);
     timingAppend(buf);
   }
   break;
   }
 
   out.artifactDir = cslDir + "/out";
+  out.contentKey = contentKey;
+  if (!cachedDir.empty()) {
+    // Publish a fresh artifact: move it into the cache under a temporary
+    // name, then rename it to its key (atomic; a concurrent compile of the
+    // same CSL may win the rename, and its artifact is the same).
+    if (!cacheHit) {
+      std::error_code ec;
+      fs::create_directories(fs::path(cachedDir).parent_path(), ec);
+      std::string tmp = cachedDir + ".tmp_" + std::to_string(::getpid()) +
+                        "_" + fs::path(workDir).filename().string();
+      fs::rename(cslDir + "/out", tmp, ec);
+      if (!ec) {
+        fs::rename(tmp, cachedDir, ec);
+        if (ec) {
+          std::error_code ec2;
+          if (fs::exists(cachedDir + "/out.json"))
+            fs::remove_all(tmp, ec2);
+          else
+            fs::rename(tmp, cslDir + "/out", ec2);
+        }
+      }
+    }
+    if (fs::exists(cachedDir + "/out.json"))
+      out.artifactDir = cachedDir;
+  }
   out.manifestPath = manifestPath;
   out.cslDir = cslDir;
   if (auto e = parseManifest(manifestPath, out); !e.empty()) return e;
@@ -660,6 +875,131 @@ std::string compile(const std::string &mlirSource,
   return "";
 }
 
+/// CEREBRASSTABLEHLO_EXEC_MEMO: "run" (default) reuses an identical
+/// execute's outputs within this process, "disk" also across runs (under
+/// the cslc cache's memo/ directory), "off" never.
+static std::string execMemoMode() {
+  std::string m = getEnvOr("CEREBRASSTABLEHLO_EXEC_MEMO", "run");
+  if (m == "0") return "off";
+  return m == "off" || m == "disk" ? m : "run";
+}
+
+static std::mutex memoMu;
+static std::map<std::string, std::vector<std::pair<std::string, std::string>>>
+    memoTable;
+static size_t memoBytes = 0;
+static const size_t kMemoMaxBytes = size_t(512) << 20;
+
+static std::string memoDiskDir(const Artifact &art, const std::string &key) {
+  return fs::path(art.artifactDir).parent_path().string() + "/memo/" + key;
+}
+
+/// Write a memoized execute's output files into `outputDir`; false when
+/// there is none.
+static bool memoLookup(const std::string &mode, const Artifact &art,
+                       const std::string &key, const std::string &outputDir) {
+  std::vector<std::pair<std::string, std::string>> files;
+  {
+    std::lock_guard<std::mutex> lock(memoMu);
+    auto it = memoTable.find(key);
+    if (it != memoTable.end()) files = it->second;
+  }
+  if (files.empty() && mode == "disk") {
+    std::string dir = memoDiskDir(art, key);
+    if (!fs::exists(dir + "/complete")) return false;
+    for (const auto &o : art.outputs) {
+      bool ok;
+      std::string bytes = readFileBytes(dir + "/" + o.name + ".bin", ok);
+      if (!ok) return false;
+      files.emplace_back(o.name + ".bin", std::move(bytes));
+    }
+  }
+  if (files.empty()) return false;
+  for (auto &f : files) {
+    std::ofstream out(outputDir + "/" + f.first, std::ios::binary);
+    out.write(f.second.data(), (std::streamsize)f.second.size());
+    if (!out) return false;
+  }
+  return true;
+}
+
+/// Remember this execute's output files under `key`.
+static void memoStore(const std::string &mode, const Artifact &art,
+                      const std::string &key, const std::string &outputDir) {
+  std::vector<std::pair<std::string, std::string>> files;
+  size_t total = 0;
+  for (const auto &o : art.outputs) {
+    bool ok;
+    std::string bytes = readFileBytes(outputDir + "/" + o.name + ".bin", ok);
+    if (!ok) return;
+    total += bytes.size();
+    files.emplace_back(o.name + ".bin", std::move(bytes));
+  }
+  if (mode == "disk") {
+    std::string dir = memoDiskDir(art, key);
+    std::string tmp = dir + ".tmp_" + std::to_string(::getpid());
+    std::error_code ec;
+    fs::create_directories(tmp, ec);
+    for (auto &f : files) {
+      std::ofstream out(tmp + "/" + f.first, std::ios::binary);
+      out.write(f.second.data(), (std::streamsize)f.second.size());
+    }
+    std::ofstream(tmp + "/complete") << "1\n";
+    fs::rename(tmp, dir, ec);
+    if (ec) fs::remove_all(tmp, ec);
+  }
+  std::lock_guard<std::mutex> lock(memoMu);
+  if (memoBytes + total > kMemoMaxBytes) return;
+  memoBytes += total;
+  memoTable.emplace(key, std::move(files));
+}
+
+/// Read each output back from `outputDir` (shapes from the manifest) and
+/// convert it to the host dtype.
+static std::string readOutputs(const Artifact &art, const std::string &outputDir,
+                        std::vector<std::vector<uint8_t>> &outputs) {
+  outputs.resize(art.outputs.size());
+  for (size_t i = 0; i < art.outputs.size(); ++i) {
+    int64_t n = 1;
+    for (int64_t d : art.outputs[i].shape) n *= d;
+    size_t bytes = (size_t)n * 4;  // f32 only for now
+    std::ifstream f(outputDir + "/" + art.outputs[i].name + ".bin",
+                    std::ios::binary);
+    if (!f) return "simulator: missing output " + art.outputs[i].name;
+    outputs[i].resize(bytes);
+    f.read(reinterpret_cast<char *>(outputs[i].data()), bytes);
+    if ((size_t)f.gcount() != bytes)
+      return "simulator: output " + art.outputs[i].name +
+             " short read (" + std::to_string(f.gcount()) + "/" +
+             std::to_string(bytes) + ")";
+    if (i < art.jaxOutputs.size() && art.jaxOutputs[i].hostDtype == "f64") {
+      std::vector<uint8_t> wide((size_t)n * 8);
+      for (int64_t k = 0; k < n; ++k) {
+        float w;
+        std::memcpy(&w, outputs[i].data() + 4 * k, 4);
+        double d = w;
+        std::memcpy(wide.data() + 8 * k, &d, 8);
+      }
+      outputs[i] = std::move(wide);
+    }
+    if (i < art.jaxOutputs.size() &&
+        isNarrowHostDtype(art.jaxOutputs[i].hostDtype)) {
+      outputs[i] = wordsToNarrow(art.jaxOutputs[i].hostDtype, outputs[i]);
+      continue;
+    }
+    if (i < art.jaxOutputs.size() && art.jaxOutputs[i].hostDtype == "pred") {
+      std::vector<uint8_t> packed((size_t)n);
+      for (int64_t k = 0; k < n; ++k) {
+        int32_t w;
+        std::memcpy(&w, outputs[i].data() + 4 * k, 4);
+        packed[k] = w != 0;
+      }
+      outputs[i] = std::move(packed);
+    }
+  }
+  return "";
+}
+
 std::string execute(const Artifact &art,
                     const std::vector<std::vector<uint8_t>> &inputs,
                     std::vector<std::vector<uint8_t>> &outputs) {
@@ -681,10 +1021,10 @@ std::string execute(const Artifact &art,
            " mismatches expected JAX input count " +
            std::to_string(numJax);
   const double tExec = nowSeconds();
-  // Build directory: sibling of artifactDir.
-  fs::path artPath(art.artifactDir);
+  // Build directory: next to the compile's CSL (the artifact itself may
+  // live in the shared cslc cache).
   std::string workDir =
-      uniqueSubdir(artPath.parent_path().parent_path().string(), "exec");
+      uniqueSubdir(fs::path(art.cslDir).parent_path().string(), "exec");
   std::string inputDir = workDir + "/inputs";
   std::string outputDir = workDir + "/outputs";
   fs::create_directories(inputDir);
@@ -752,6 +1092,39 @@ std::string execute(const Artifact &art,
              ec.message();
   }
 
+  // The simulator is deterministic: the same artifact on the same input
+  // bytes gives the same outputs (the f64 twin of an f32 program narrows
+  // to the f32 program's inputs). Reuse them (KNOWN_ISSUES §5).
+  const std::string memoMode = execMemoMode();
+  std::string memoKey;
+  if (memoMode != "off" && !art.contentKey.empty()) {
+    Sha256 h;
+    bool ok = true;
+    h.field("cerebrasstablehlo-exec-memo-v1").field(art.contentKey);
+    h.field(readFileBytes(art.manifestPath, ok));
+    std::vector<std::string> names;
+    for (auto &d : fs::directory_iterator(inputDir))
+      names.push_back(d.path().filename().string());
+    std::sort(names.begin(), names.end());
+    for (auto &n : names) {
+      bool fileOk;
+      h.field(n).field(readFileBytes(inputDir + "/" + n, fileOk));
+      ok = ok && fileOk;
+    }
+    if (ok) memoKey = h.hex();
+  }
+  if (!memoKey.empty() && memoLookup(memoMode, art, memoKey, outputDir)) {
+    if (timingEnabled()) {
+      char buf[512];
+      std::snprintf(buf, sizeof buf,
+                    "{\"ev\":\"execute\",\"t\":%.3f,\"dir\":\"%s\","
+                    "\"memo\":\"hit\",\"total_s\":%.3f,\"py\":null}",
+                    tExec, art.cslDir.c_str(), nowSeconds() - tExec);
+      timingAppend(buf);
+    }
+    return readOutputs(art, outputDir, outputs);
+  }
+
   std::string vm = getEnvOr("CEREBRASSTABLEHLO_VM", "cs_sdk");
   std::string repoParent =
       getEnvOr("CEREBRASSTABLEHLO_REPO_PARENT", "/Users/pedro/programming");
@@ -767,65 +1140,45 @@ std::string execute(const Artifact &art,
   const std::string timingJson = workDir + "/timing.json";
   const std::string timingArg =
       timing ? "' --timing-out '" + timingJson : std::string();
+  // The simulator writes sim.log / simfab_traces / wio_flows_tmpdir.* into
+  // its working directory; two runs sharing one trampled each other (seen
+  // as SIGBUS), so each run now works in its own exec directory
+  // (--work-dir) and runs need no lock. CEREBRASSTABLEHLO_SIMULATOR_LOCK=1
+  // brings back the machine-wide lock inside the VM.
+  const char *lockEnv = std::getenv("CEREBRASSTABLEHLO_SIMULATOR_LOCK");
+  const std::string lock =
+      lockEnv && std::string(lockEnv) == "1"
+          ? "flock /tmp/cerebrasstablehlo-simulator.lock "
+          : "";
+  // Simulator worker threads: a number, "default" (the SDK's 16) or
+  // "auto" (the runner picks by fabric size: the SDK's 16 runs small
+  // fabrics ~4x slower than 1 thread; KNOWN_ISSUES §5).
+  const std::string threads =
+      getEnvOr("CEREBRASSTABLEHLO_SIMFAB_THREADS", "auto");
+  if (threads != "auto" && threads != "default")
+    for (char c : threads)
+      if (!std::isdigit((unsigned char)c))
+        return "simulator: CEREBRASSTABLEHLO_SIMFAB_THREADS must be a "
+               "number, auto or default";
   const double tStaged = nowSeconds();
   std::string log;
   int rc = runSubprocess(
       {"limactl", "shell", vm, "--", "bash", "-lc",
-       // The simulator writes sim.log / simfab_traces / wio_flows_tmpdir.*
-       // into its working directory (the shared repo parent), so two
-       // concurrent runs trample each other (seen as SIGBUS). Serialize
-       // simulator runs machine-wide with a lock inside the VM.
-       std::string("cd '") + repoParent +
-           "' && flock /tmp/cerebrasstablehlo-simulator.lock cs_python '" +
+       std::string("cd '") + repoParent + "' && " + lock + "cs_python '" +
            runner +
            "' --artifact '" + art.artifactDir + "' --manifest '" +
            art.manifestPath + "' --input-dir '" + inputDir +
-           "' --output-dir '" + outputDir + timingArg + "'"},
+           "' --output-dir '" + outputDir + "' --work-dir '" + workDir +
+           "' --simfab-threads '" + threads + timingArg + "'"},
       log);
   const double tRan = nowSeconds();
   if (rc != 0)
     return "simulator: run failed (exit " + std::to_string(rc) + "):\n" + log;
+  if (!memoKey.empty())
+    memoStore(memoMode, art, memoKey, outputDir);
 
-  // Read each output back. Shape comes from manifest.
-  outputs.resize(art.outputs.size());
-  for (size_t i = 0; i < art.outputs.size(); ++i) {
-    int64_t n = 1;
-    for (int64_t d : art.outputs[i].shape) n *= d;
-    size_t bytes = (size_t)n * 4;  // f32 only for now
-    std::ifstream f(outputDir + "/" + art.outputs[i].name + ".bin",
-                    std::ios::binary);
-    if (!f) return "simulator: missing output " + art.outputs[i].name;
-    outputs[i].resize(bytes);
-    f.read(reinterpret_cast<char *>(outputs[i].data()), bytes);
-    if ((size_t)f.gcount() != bytes)
-      return "simulator: output " + art.outputs[i].name +
-             " short read (" + std::to_string(f.gcount()) + "/" +
-             std::to_string(bytes) + ")";
-    if (i < art.jaxOutputs.size() && art.jaxOutputs[i].hostDtype == "f64") {
-      std::vector<uint8_t> wide((size_t)n * 8);
-      for (int64_t k = 0; k < n; ++k) {
-        float w;
-        std::memcpy(&w, outputs[i].data() + 4 * k, 4);
-        double d = w;
-        std::memcpy(wide.data() + 8 * k, &d, 8);
-      }
-      outputs[i] = std::move(wide);
-    }
-    if (i < art.jaxOutputs.size() &&
-        isNarrowHostDtype(art.jaxOutputs[i].hostDtype)) {
-      outputs[i] = wordsToNarrow(art.jaxOutputs[i].hostDtype, outputs[i]);
-      continue;
-    }
-    if (i < art.jaxOutputs.size() && art.jaxOutputs[i].hostDtype == "pred") {
-      std::vector<uint8_t> packed((size_t)n);
-      for (int64_t k = 0; k < n; ++k) {
-        int32_t w;
-        std::memcpy(&w, outputs[i].data() + 4 * k, 4);
-        packed[k] = w != 0;
-      }
-      outputs[i] = std::move(packed);
-    }
-  }
+  if (auto e = readOutputs(art, outputDir, outputs); !e.empty())
+    return e;
   if (timing) {
     std::string py = "null";
     if (std::ifstream tf{timingJson}) {

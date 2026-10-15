@@ -75,6 +75,9 @@ struct Artifact {
   /// Directory containing `constants/in<idx>.bin` files (= the CSL
   /// output dir written by cerebrasstablehlo-translate).
   std::string cslDir;
+  /// Content key of the compiled artifact (cslc cache, KNOWN_ISSUES §5);
+  /// empty with the cache off.
+  std::string contentKey;
 };
 
 /// Compile a StableHLO MLIR module to a cslc artifact.

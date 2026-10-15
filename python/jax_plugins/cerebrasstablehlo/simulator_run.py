@@ -42,15 +42,30 @@ def main() -> int:
     p.add_argument("--timing-out", default=None,
                    help="write this run's phase times (JSON) here; the "
                         "plugin sets it under CEREBRASSTABLEHLO_TIMING_LOG")
+    p.add_argument("--work-dir", default=None,
+                   help="run the simulator here (it writes sim.log, "
+                        "simfab_traces/, wio_flows_tmpdir.* into its working "
+                        "directory); one per run lets runs go in parallel")
+    p.add_argument("--simfab-threads", default="auto",
+                   help="simulator worker threads, or 'auto' (default): 1 "
+                        "on small fabrics, 4 on large ones (KNOWN_ISSUES §5)")
     args = p.parse_args()
     timing = Phases() if args.timing_out else None
+    threads = simfab_threads(args.simfab_threads, manifest_path=args.manifest)
+    if threads:
+        os.environ["CEREBRASHLO_SIMFAB_THREADS"] = str(threads)
 
     manifest = json.loads(Path(args.manifest).read_text())
 
     # Apptainer-bound location for the cerebrashlo Python package. The
     # caller is expected to `cd` to the common parent of CerebrasHLO and
     # CerebrasStableHLO so this relative path resolves.
-    sys.path.insert(0, "CerebrasHLO/runtime")
+    sys.path.insert(0, os.path.abspath("CerebrasHLO/runtime"))
+    if args.work_dir:
+        for k in ("artifact", "input_dir", "output_dir", "timing_out"):
+            if getattr(args, k):
+                setattr(args, k, os.path.abspath(getattr(args, k)))
+        os.chdir(args.work_dir)
     from cerebrashlo.sdk_runtime import CerebrasRuntime
     if timing: timing.mark("import_sdk")
 
@@ -119,6 +134,26 @@ def main() -> int:
         timing.mark("stop")
         timing.write(args.timing_out)
     return 0
+
+
+# Simulator worker threads by fabric size. Measured on the 4-vCPU VM
+# (KNOWN_ISSUES §5): a 17-tile program simulates in 3.6 s with 1 thread
+# and 14-16 s with 2, 4 or 16; a 160-tile one in 538 s with 1, 264 s with 4
+# and 268 s with 16.
+SMALL_FABRIC_TILES = 64
+
+
+def simfab_threads(arg, manifest_path):
+    """The thread count to ask the simulator for (None: the SDK default)."""
+    if arg in (None, "", "default"):
+        return None
+    if arg != "auto":
+        return int(arg)
+    try:
+        w, h = json.loads(Path(manifest_path).read_text())["fabric_dims"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return 1 if w * h <= SMALL_FABRIC_TILES else 4
 
 
 class Phases:

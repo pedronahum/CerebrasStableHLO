@@ -12,7 +12,8 @@ Summarizes the plugin's timing log (CEREBRASSTABLEHLO_TIMING_LOG, KNOWN_ISSUES
              host<->device memcpy and launch wall not covered by them,
 and lists the slowest programs. --wall: the class's total wall time, to show
 what the JVM / Gradle side took (wall - everything logged). Repeated compiles
-of the same program text are counted (a compile cache would remove them)."""
+of the same program text are counted; cslc cache hits and execute memo hits
+(KNOWN_ISSUES §5, ROADMAP step 2) are counted separately."""
 import argparse, collections, hashlib, json, os
 
 
@@ -51,6 +52,10 @@ def main():
     s['translate'] = sum(e['translate_s'] for e in comp)
     s['cslc'] = sum(e['cslc_s'] for e in comp)
     per_prog = collections.defaultdict(lambda: collections.Counter())
+    memo_hits = [e for e in exe if e.get('memo') == 'hit']
+    s['memo'] = sum(e['total_s'] for e in memo_hits)
+    exe = [e for e in exe if e.get('memo') != 'hit']
+    cache_hits = sum(1 for e in comp if e.get('cslc_cache') == 'hit')
     for e in exe:
         p = e.get('py') or {}
         sim = p.get('sim_s', 0.0)
@@ -76,9 +81,11 @@ def main():
     dup = sum(n - 1 for h, n in hashes.items() if h)
     compile_s = s['convert'] + s['translate'] + s['cslc']
     simulate_s = s['sim'] + s['io_not_sim']
-    logged = compile_s + s['exec_total']
+    logged = compile_s + s['exec_total'] + s['memo']
     print(f"programs compiled: {len(comp)} ({dup} repeats of an earlier "
-          f"program text), executes: {len(exe)}, conversions: {len(conv)}")
+          f"program text; {cache_hits} cslc cache hits), executes: "
+          f"{len(exe) + len(memo_hits)} ({len(memo_hits)} memo hits, "
+          f"{s['memo']:.1f} s), conversions: {len(conv)}")
     print(f"compile  {compile_s:9.1f} s  (convert {s['convert']:.1f}, translate "
           f"{s['translate']:.1f}, cslc {s['cslc']:.1f}; "
           f"{s['cslc'] / max(1, len(comp)):.1f} s per cslc)")
