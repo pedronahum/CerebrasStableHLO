@@ -127,12 +127,42 @@ option `--stablehlo-to-fabric="lowering=..."`.
 | control flow | `while` `if` `case` | rolled loops on the PE, static or data-dependent trip count; any condition and body the rest of this table covers, nested loops and branches, outer values read from regions; pass-through (loop-invariant) slots read their init in place; a case index outside [0, N) runs the last branch |
 
 Not yet: ops outside this table (e.g. `fft`, `rng` ops, `custom_call`,
-`chlo.bessel_i1e`) are typed errors naming the op. A result that does not
-fit one PE (its buffers, code and runtime past the 47 KB a PE links with;
-DESIGN.md §3.4, "PE memory bounds") is a typed error too, from the
-importer or, under the simulator backend, from cslc's link (no cross-PE
-splitting yet). Tensors of more than 2^15 - 1 elements are fine as long
-as they are never stored (views and splats; such PEs use i32 indices).
+`chlo.bessel_i1e`) are typed errors naming the op. Tensors of more than
+2^15 - 1 elements are fine as long as they are never stored on one PE
+(views and splats; such PEs use i32 indices).
+
+### Results that do not fit one PE: SPMD groups (DESIGN.md §3.5)
+
+A result whose PE would need more than the 47 KB a PE links with runs on a
+group of P PEs (P = 2 … 384, the smallest whose ranks fit), each holding a
+block of every big value. Results whose cones share a split value or a
+loop share one group. Results that fit one PE are compiled exactly as
+before (checked byte for byte over the corpus).
+
+| area | split across the group | otherwise |
+|---|---|---|
+| elementwise, iota, convert, select, compare | local in the operands' blocks; cheap ops of replicated values are recomputed where read | — |
+| broadcast_in_dim, transpose, reshape | views of the block; a reshape that splits / merges a blocked dimension with whole blocks | redistributed through the group |
+| slice, pad, concatenate, reverse | local when split dimensions stay in place | moved block by block |
+| reduce | over unsplit dimensions locally; over a split one: partials combined (max / min / and / or with any init, add / multiply / xor with their identity) | gathered whole when small enough, else a typed error |
+| dot_general | batch, free and contracted dimensions split; partial products combined; or one operand streamed past the other a block per round | — |
+| gather, dynamic_slice | windows pulled from the blocks as they go round; a dynamic_slice as a box move by its start | — |
+| scatter, dynamic_update_slice | each rank applies the updates landing in its block | — |
+| sort, cholesky | along batch dimensions | operand gathered whole when small enough, else a typed error |
+| triangular_solve | batch dimensions; left / lower / op(a) = a also with rows split (blocked forward substitution) | as sort |
+| while, if, case | carried values keep one placement; conditions are replicated | — |
+
+Limits: a group's ranks must each fit (lower bound over 47 KB on every
+group size up to 384: typed error naming the size; bounds measured with
+cslc, `tools/pe_size/calibrate_spmd.py`). Under the simulator backend a
+group whose bounds straddle the limit is left to cslc's link, and the
+plugin tries the next candidate when a link runs out of memory. A `sort` (or other op
+needing an operand whole) whose operand is bigger than the replication
+threshold is a typed error ("needs its operand ... whole on every rank").
+Simulation time grows with P: a rotation has up to P rounds, each
+crossing the whole group (about 70 cycles per rank per round), unless
+source and destination share leading digits, when every segment of ranks
+sharing them runs its own rounds at once.
 
 ### tlaloc device suite on the simulator
 

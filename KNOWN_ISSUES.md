@@ -7,9 +7,9 @@ plugin, on the host interpreter and on the WSE simulator
 evidence is, why it happens and what a fix looks like. COVERAGE.md says what
 is supported; DESIGN.md §3.4 says how the generic lowering works.
 
-Snapshot: 2026-10-13, after the memory and code-size stage. §2–§4, §6–§10
-are resolved (kept below for the record); §1 (scale) is what remains, with
-§5 and §11. Re-measure before relying on the numbers.
+Snapshot: 2026-10-14, after the SPMD-groups stage. §2–§4, §6–§10 are
+resolved (kept below for the record); §1 (scale) is partly resolved, and
+§5 and §11 remain. Re-measure before relying on the numbers.
 
 ## How to measure
 
@@ -27,6 +27,8 @@ under `$TLALOC_LANE_WORK` (default `~/.cache/tlaloc-cerebras-lane`).
 | `test/pe_quirks_simulator_test.py` | The PE arithmetic quirks and the cslc behaviours the generic prelude works around (§7), on one-PE CSL probes in `test/pe_probes/`. |
 | `tools/pe_size/helper_probes.py` | Measures each prelude helper's PE bytes with cslc and regenerates `PeHelperSizes.inc` (§6). Re-run after changing the prelude. |
 | `tools/pe_size/calibrate.py` | Compiles every corpus program with cslc and checks each PE's real footprint lies inside the importer's bounds (§6). |
+| `tools/pe_size/calibrate_spmd.py` | The same for SPMD group regions: corpus programs on their natural groups and small ones forced onto groups, each rank's ELF matched to its region (§1, §6). |
+| `test/spmd_simulator_test.py`, `test/spmd_gated_delta_simulator_test.py` | SPMD groups against XLA:CPU on the simulator: every distributed path on forced small groups, and tlaloc's GatedDeltaOps small block on 6, 24 and 48 ranks (§1). |
 
 Also: `test/stablehlo_text_compare.py <file> [seed]` runs any pretty-printed
 StableHLO on XLA:CPU and on the plugin; `CEREBRASSTABLEHLO_GENERIC_DUMP=<file>`
@@ -52,32 +54,87 @@ measured so far is a wrong result. The 11 remaining failures are all §1
 BlockwisePagedAttention 2, GatedDeltaOps 2, MoeExperts 3, Qwen35MoeParity 2,
 CausalLmTraining 2. The 2 extra skips (vs Metal) are the dispatch-rate tests.
 
-## 1. Scale: one result's computation runs on one PE
+## 1. Scale: one result's computation runs on one PE — partly resolved
 
-**The biggest structural limit.** The generic lowering
-(`lib/Dialect/StablehloImport/Transforms/GenericLowering.cpp`) gives each
-result of a program its own PE in the composer's snake grid, with no routes
-between PEs, and that PE computes the result's whole cone with scalar loops.
+**Was the biggest structural limit:** the generic lowering gave each result
+its own PE, which computed the whole cone with scalar loops; a PE links
+only when its code, constants and data end by 47 KB (§6).
 
-- **Limits:** a PE links when its code, constants and data end by 47 KB
-  (the task table takes the last 1 KB); §6 says how the importer checks
-  it. Tensors over 2^15 − 1 elements get i32 indices (88407e6)
-  but only views and splats of them fit: every corpus program that hit
-  the old 2^15 cap needs 575 KB to 10 MB of buffers on one PE.
-- **Fails today** (about 18 corpus programs):
-  - BlockwisePagedAttention: 400×16×2×8 and 300×16×2×8 KV caches.
-  - MoeExperts: 16×64×64 expert weights.
-  - GatedDeltaOps: states of 3×400×48, 4×64×160, and a 5×6×32×16 conv state (60 KB).
-  - CausalLm and Qwen-shaped programs.
-- **Also costs performance:** work shared by several results is recomputed on
-  each result's PE.
-- **Fix:** split a cone, and the data a loop reads, across a rectangle of
-  PEs. CerebrasHLO's composer already routes between `@fused` rectangles
-  (commit 3562602 on `full-model-milestone`); the lowering doesn't use it yet.
-  The hard part is gathers and dynamic slices whose indices are known only at
-  run time (paged attention, KV-cache writes). They need either replicated
-  tables or a fabric request/response. Widening the counters to `i32` lifts
-  the 32767-element cap but not the memory one.
+- **Done (this stage):** a result that does not fit one PE runs on an
+  **SPMD group** of P PEs (DESIGN.md §3.5). CerebrasStableHLO e14fd56,
+  b14f61c, cc873af, ff8bf92, 61fd09c, 0d99d25, b748db9, 50421b4;
+  CerebrasHLO edd900a, 3231688, 01f5c7f.
+  - Every value of the group's region is replicated or block-distributed
+    over the ranks; ops run locally where their placement allows, and data
+    moves through the composer's group primitives: redistributions,
+    partial reductions and contractions, streamed dot operands, window
+    pulls for runtime-indexed gather / dynamic_slice, owner writes for
+    scatter / dynamic_update_slice, blocked forward substitution for a
+    row-split triangular_solve.
+  - Rotations whose source and destination share leading digits run in
+    independent segments (`grp_bcast_seg`, a new backward chain), every
+    segment at once.
+  - Results whose cones share a split value or a loop share one group
+    (the kernel's further results leave through their own arrays).
+  - Ranks learn their number at run time, so cslc compiles a handful of
+    distinct PE programs per group (seconds, not hours, for 384 ranks).
+  - Group memory bounds are measured with cslc
+    (`tools/pe_size/calibrate_spmd.py`, 36 group regions, ALL OK). Under
+    the simulator's link check the group candidates are tried in order of
+    their upper bound, the plugin retrying the next when cslc runs out of
+    PE memory.
+  - Results that fit one PE are compiled exactly as before: the
+    translator's output is byte-identical on all 255 corpus programs the
+    pre-stage importer accepted.
+- **Measured:**
+  - Corpus: 256 → 270 of 281 with the default bounds, 277 under the
+    simulator's link check (the extra seven are left to cslc: GatedDeltaOps'
+    64- and 200-token programs link and run, see below; whether the four
+    Qwen35MoeParity programs and one CausalLmTraining program link is not
+    measured).
+  - GatedDeltaOps' 64-token program (4 results, a 4x6-head chunked
+    recurrence; its loop on a 384-rank group) matches XLA:CPU on the
+    simulator with tlaloc-shaped inputs (max |diff| 2.6e-7) in 52 min
+    (importer of 0d99d25); the 200-token program (four chunks; groups of
+    24 and 384 ranks, importer of 50421b4) in 3 h 06 min (max |diff|
+    2.7e-7). A blockwise paged-attention program (two
+    400x16x2x8 caches, 384-entry block table) on 128 ranks matches exactly
+    in 10.5 min.
+  - `test/spmd_simulator_test.py` (forced groups of 4 and 6 ranks, tensors
+    over 8 words split) and `test/spmd_gated_delta_simulator_test.py`
+    (tlaloc's GatedDeltaOps small block on 6, 24 and 48 ranks) check every
+    distributed path against XLA:CPU.
+  - tlaloc on the simulator (importer of 50421b4, plugin's link check):
+    PjrtGatedDeltaOpsTest 4 passed, 0 failed, 0 skipped in one Gradle call
+    of 4 h 10 min (2 scale failures before); PjrtBlockwisePagedAttentionTest
+    4 passed, 0 failed, 1 skipped (its timing test, as on Metal) in one call
+    of 11 h 01 min (2 scale failures before). MoeExperts, Qwen35MoeParity
+    and CausalLmTraining were not re-run. The stage's independent check has
+    not run yet.
+- **Fails today** (corpus, with the default bounds): MoeExperts (3; a 64x64
+  product replicated per rank and the routing sort: 76–99 KB per rank on
+  384 ranks), Qwen35MoeParity (4) and CausalLmTraining (2) — all typed
+  errors naming the per-rank need — and GatedDeltaOps' two big programs,
+  which only the link check accepts.
+- **Costs simulation time:** a rotation runs up to P rounds; a round's
+  `grp_bcast` crosses the whole group, relayed in software by every rank of
+  the forward chain. Measured: 48 ranks, 480 rounds of 32 words plus a
+  little compute took 1.58M cycles (about 3300 cycles a round, ~70 per
+  rank). Segments cut GatedDeltaOps' 64-token program from 1 h 49 min to
+  52 min; its 200-token one had 12711 whole-group rounds a pass before
+  segments (an execute was stopped after 4 h 26 min) and 3495 after.
+  - A hardware bus any rank can inject into is not possible: cslc rejects
+    a color with two input directions on wse3 ("expected at most 1 input
+    direction(s)").
+  - **Next:** a pipelined all-gather (every rank's block flowing down the
+    chain back to back, relays posted once as async moves, each rank
+    consuming blocks in a fixed order), so a rotation costs about P·n + 2P
+    cycles instead of P full-group latencies. If the last rank's broadcast
+    can stall on ranks still blocked in their own sends, the chain
+    deadlocks; the sends must not block the ranks' main thread.
+- **Code size is now the binding limit** on the biggest groups: a 384-rank
+  rank of GatedDeltaOps' 200-token program holds 16 KB of data and about
+  30 KB of code. Smaller replication thresholds trade data for code.
 
 ## 2. f64 (about 90 programs) — resolved
 
@@ -189,6 +246,13 @@ PE with more than 40 KB of buffers however small its code.
   620-byte margin at its tightest point), so a new kind of program could
   exceed it; outside the simulator backend that ends in cslc's own link
   error. Re-run calibrate.py after changing the lowering.
+- **SPMD groups (this stage):** the one-PE envelope (24 bytes a line) was
+  below the real footprint of two group regions (by 406 and 1010 bytes):
+  group code carries more index arithmetic per line. Group ranks now have
+  their own envelope, 6400 + 32 bytes a line, fitted with
+  `tools/pe_size/calibrate_spmd.py` on 36 group regions (ALL OK; 726 bytes
+  of margin at the tightest point). Re-run it after changing the group
+  lowering or primitives.
 
 ## 7. `sh_z` workarounds and PE quirks — resolved
 
@@ -282,7 +346,14 @@ on in-range, negative, past-the-end and extreme values
 - **cslc hangs:** a `cslc-driver` in the VM occasionally sits in
   `futex_wait` with no CPU (three times in the element-types stage, once
   in the 4.5-hour suite run of the memory stage). Killing that process
-  fails the one compile; rerun the test.
+  fails the one compile; rerun the test. Once more in the SPMD stage (a compile
+  orphaned by a test killed on a timeout, found after 42 minutes).
+- **Simulator runs share a working directory:** the plugin runs the
+  simulator in the repo parent, where it writes `sim.log`,
+  `simfab_traces` and `wio_flows_tmpdir.*`; a lock serializes the
+  plugin's runs. A simulator started by hand in the same directory
+  (outside the lock) can trample a running one; run hand-made
+  simulations elsewhere or not at all while a suite runs.
 
 ## 11. Transcendental accuracy on the PE
 

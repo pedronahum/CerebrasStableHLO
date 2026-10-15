@@ -489,7 +489,8 @@ first replicates it along that digit.
 primitives. `grp_bcast(src, s, dst, n)` puts rank s's n words on every
 rank (down the forward chain, each rank relaying it, to the last rank,
 then back up the broadcast color: pipelined in n, with a latency that
-grows linearly with P). A **rotation** runs one round per source block (one rank per
+grows linearly with P; measured about 70 cycles per rank per round on 48
+ranks). A **rotation** runs one round per source block (one rank per
 replication class) and in each round every rank keeps the part of the
 incoming block its result needs:
 
@@ -524,6 +525,18 @@ incoming block its result needs:
   contracted block adds a partial sum, in round order on every rank). It is
   chosen when it holds less than the gathered operand or the partial
   results would (f32 only); no rank holds more of S than one block.
+- *Segments*: when the source and destination placements share leading
+  digits (the same dimension and block, not moved by a shift or a runtime
+  start, or replicating in both), a rank's sources are the ranks sharing
+  its values of those digits: a run of `seg` consecutive ranks (the place
+  of the last shared digit). Such a rotation runs every segment's rounds
+  at once with `grp_bcast_seg`, which broadcasts down the forward chain
+  and up a backward chain inside the segment only: seg rounds over chains
+  of seg ranks instead of P rounds over the whole group. sh_rot
+  (redistributions, combines), streamed dot operands (matching batch
+  digits), dynamic_update_slice owner writes and the row-split
+  triangular_solve use it; on GatedDeltaOps' 64-token program (384 ranks)
+  that halved the simulation (1 h 49 min to 52 min).
 - *Window pulls*: gather and dynamic_slice from a split operand. Each rank
   computes, per batch position of its block of the result, the window's
   global start (clamped as the spec says) and copies the part of the window
@@ -565,20 +578,24 @@ one memcpy per row of the group's PEs.
 each fit (the §3.4 bounds plus the group primitives and `sh_rot`): every
 rank holds the same code, rotations cost rounds × P latency, and simulator
 time grows with the PE count. For each P it first replicates values of up
-to 1024 words, then, if the ranks do not fit, up to 256 and 64 words (more
-values split, more rotations, less memory per rank). Under the link check (the simulator backend,
-§3.4) a group whose lower bound fits but whose upper bound does not is
-kept when no group fits for sure (the one with the lowest upper bound) and
-cslc's link decides. Results that fit stay single PEs. Results that need a
-group and whose cones share a big value (one split across the ranks) or a loop /
-branch form a cluster that one group computes, each result leaving through
-its own array (the kernel's further results, named in `csl_outs`, with
-their placements in `spmd_outs`): a chunked recurrence that returns its
-outputs and its final state then runs the loop once, not once per result.
-A cluster with no group that fits falls back to one group per result.
-Groups reuse the same colors on disjoint stretches of the snake; the
-composer's rectangle grows to hold every rank (it is not limited to
-`--fabric-dims`).
+to 1024 words, then, if the ranks do not fit, up to 256, 128 and 64 words
+(more values split, more rotations, less memory per rank). Under the link
+check (the simulator backend, §3.4), when no group fits for sure, the
+candidates whose lower bound fits are ordered by upper bound and the first
+is kept, cslc's link deciding; when cslc runs out of PE memory the plugin
+retranslates with the next (`CEREBRASSTABLEHLO_SPMD_LINK_TRY`). A rank's
+upper bound is its data, helpers, 6400 bytes and 32 bytes per statement
+line — group code carries more index arithmetic per line than one-PE code —
+fitted with cslc on 36 group regions (`tools/pe_size/calibrate_spmd.py`).
+Results that fit stay single PEs. Results that need a group and whose cones
+share a big value (one split across the ranks) or a loop / branch form a
+cluster that one group computes, each result leaving through its own array
+(the kernel's further results, named in `csl_outs`, with their placements
+in `spmd_outs`): a chunked recurrence that returns its outputs and its
+final state then runs the loop once, not once per result. A cluster with no
+group that fits falls back to one group per result. Groups reuse the same
+colors on disjoint stretches of the snake; the composer's rectangle grows
+to hold every rank (it is not limited to `--fabric-dims`).
 
 **Correctness rules.** Every op either runs where it is local, or moves
 operands with a rotation that copies or combines whole elements (each
