@@ -29,7 +29,7 @@ faster makes everything after it cheaper.
 | 4 | Vector DSD operations instead of scalar loops in the generic lowering | 2–4 days | Every regression suite green, measured speed-up |
 | 5 | The last three classes: MoeExperts (77–97 KB per rank on 384 ranks; stop replicating the 64x64 product, distribute the routing sort), Qwen35MoeParity, CausalLmTraining; corpus 281/281 | 2–4 days | All three pass on the simulator |
 | 6 | Full suite on the simulator and the host interpreter, all regression suites, docs (KNOWN_ISSUES, COVERAGE, DESIGN, tlaloc README / GETTING_STARTED / CAPABILITIES) | ~1 day | Numbers recorded, pushed |
-| 7 | Reliability: retry `cslc-driver` when it hangs in `futex_wait` (about once an hour) | hours | Long runs survive a hang |
+| 7 | Reliability: retry `cslc-driver` when it hangs in `futex_wait` (about once an hour) — done 2026-10-15 (KNOWN_ISSUES §10, "cslc hangs") | hours | Long runs survive a hang |
 
 Total: about 1–2 weeks elapsed, mostly simulator time, with the Mac on.
 

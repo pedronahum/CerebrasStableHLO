@@ -404,6 +404,23 @@ on in-range, negative, past-the-end and extreme values
   fails the one compile; rerun the test. Once more in the SPMD stage (a compile
   orphaned by a test killed on a timeout, found after 42 minutes), and once
   in the SPMD review (30 minutes, killed; the check passed when re-run).
+  **Handled since ROADMAP step 7 (2026-10-15):** `cslc_driver.py`
+  (CerebrasHLO 8f907aa) runs `cslc` in its own session, watches the CPU
+  time of the whole process tree (the Apptainer container included), and
+  when it has not moved for 180 s (or the compile has run 2 hours) kills the
+  tree and compiles again, at most twice more. Every kill is logged on
+  stderr and in `~/.cache/cerebrashlo/cslc_retries.log`. The plugin's
+  compile path uses the driver and passes `CSLC_DRIVER_IDLE_TIMEOUT`,
+  `CSLC_DRIVER_TIMEOUT`, `CSLC_DRIVER_RETRIES` and `CSLC_DRIVER_RETRY_LOG`
+  through to the VM; `pe_quirks_simulator_test.py` and the `tools/pe_size`
+  scripts run `cslc` under `cslc_driver.py watch`. Measured: the longest
+  CPU stall in a real compile (30x23 fabric, 12 s) is under the 0.5 s
+  sampling step, against hangs of 30+ minutes; a forced hang (a fake `cslc`
+  in `futex_wait`) is killed and retried with no process left behind
+  (`CerebrasHLO/runtime/test/cslc_driver_watchdog_test.sh`, 8/8). Not yet
+  seen against a real hang: check the retry log after long runs. Still
+  open: a test killed on its own timeout can orphan the driver in the VM;
+  the watchdog now ends a hung orphan, but a working one runs to the end.
 - **Simulator runs share a working directory:** the plugin runs the
   simulator in the repo parent, where it writes `sim.log`,
   `simfab_traces` and `wio_flows_tmpdir.*`; a lock serializes the
