@@ -1,6 +1,6 @@
 # CerebrasStableHLO — Design Document
 
-**Status:** Draft v0.1 — scaffolding only, no implementation yet
+**Status:** S0–S4 done; generic lowering and SPMD groups (§3.4, §3.5) since. README.md has the measured status.
 **Last updated:** 2026-05-22
 **Repository:** `/Users/pedro/programming/CerebrasStableHLO` (standalone, sibling to `CerebrasHLO/` and `MetalHLO/`)
 
