@@ -188,8 +188,7 @@ func.func public @main(%a: tensor<11000xf32>) -> tensor<f32> {
   return %s : tensor<f32>
 }""", big)
     check("sum of 11000 elements (43 KB of buffers)", got[0], want[0], 1e-4)
-    try:
-        wafer.client.compile_and_load("""
+    over = """
 func.func public @main(%a: tensor<11000xf32>) -> tensor<f32> {
   %h = stablehlo.constant dense<1.5> : tensor<11000xf32>
   %w = stablehlo.power %a, %h : tensor<11000xf32>
@@ -199,7 +198,11 @@ func.func public @main(%a: tensor<11000xf32>) -> tensor<f32> {
   %z = stablehlo.constant dense<0.0> : tensor<f32>
   %s = stablehlo.reduce(%p init: %z) applies stablehlo.add across dimensions = [0] : (tensor<11000xf32>, tensor<f32>) -> tensor<f32>
   return %s : tensor<f32>
-}""", [wafer])
+}"""
+    # With SPMD groups off, the result's one PE does not fit: a typed error.
+    os.environ["CEREBRASSTABLEHLO_SPMD_MAX_RANKS"] = "1"
+    try:
+        wafer.client.compile_and_load(over, [wafer])
         print("  BAD a program over PE memory compiled")
         failures += 1
     except Exception as e:  # noqa: BLE001
@@ -209,6 +212,11 @@ func.func public @main(%a: tensor<11000xf32>) -> tensor<f32> {
         if not ok:
             print(f"      {str(e)[:300]}")
             failures += 1
+    finally:
+        del os.environ["CEREBRASSTABLEHLO_SPMD_MAX_RANKS"]
+    # With groups (the default) it runs on an SPMD group (DESIGN.md §3.5).
+    got, want = raw(over, np.abs(big))
+    check("the same program on an SPMD group", got[0], want[0], 1e-3)
 
     print("\n--- wide indices (tensors over 2^15 - 1 elements, never stored) ---")
     # Each reads about 41000 elements: the simulator runs ~50k loop
