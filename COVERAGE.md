@@ -143,7 +143,7 @@ before (checked byte for byte over the corpus).
 |---|---|---|
 | elementwise, iota, convert, select, compare | local in the operands' blocks; cheap ops of replicated values are recomputed where read | — |
 | broadcast_in_dim, transpose, reshape | views of the block; a reshape that splits / merges a blocked dimension with whole blocks | redistributed through the group |
-| slice, pad, concatenate, reverse | local when split dimensions stay in place | moved block by block |
+| slice, pad, concatenate, reverse | local when split dimensions stay in place | moved block by block; a strided slice or a reverse along a split dimension gathers the operand whole (as sort); interior padding of a split operand only within the replication threshold, else a typed error |
 | reduce | over unsplit dimensions locally; over a split one: partials combined (max / min / and / or with any init, add / multiply / xor with their identity) | gathered whole when small enough, else a typed error |
 | dot_general | batch, free and contracted dimensions split; partial products combined; or one operand streamed past the other a block per round | — |
 | gather, dynamic_slice | windows pulled from the blocks as they go round; a dynamic_slice as a box move by its start | — |
@@ -157,8 +157,9 @@ group size up to 384: typed error naming the size; bounds measured with
 cslc, `tools/pe_size/calibrate_spmd.py`). Under the simulator backend a
 group whose bounds straddle the limit is left to cslc's link, and the
 plugin tries the next candidate when a link runs out of memory. A `sort` (or other op
-needing an operand whole) whose operand is bigger than the replication
-threshold is a typed error ("needs its operand ... whole on every rank").
+needing an operand whole) gathers it onto every rank when it holds at most
+4096 words (or the replication threshold, if larger); a bigger one is a
+typed error ("needs its operand ... whole on every rank").
 Simulation time grows with P: a rotation has up to P rounds, each
 crossing the whole group (about 70 cycles per rank per round), unless
 source and destination share leading digits, when every segment of ranks

@@ -29,7 +29,7 @@ under `$TLALOC_LANE_WORK` (default `~/.cache/tlaloc-cerebras-lane`).
 | `tools/pe_size/helper_probes.py` | Measures each prelude helper's PE bytes with cslc and regenerates `PeHelperSizes.inc` (§6). Re-run after changing the prelude. |
 | `tools/pe_size/calibrate.py` | Compiles every corpus program with cslc and checks each PE's real footprint lies inside the importer's bounds (§6). |
 | `tools/pe_size/calibrate_spmd.py` | The same for SPMD group regions: corpus programs on their natural groups and small ones forced onto groups, each rank's ELF matched to its region (§1, §6). |
-| `test/spmd_simulator_test.py`, `test/spmd_gated_delta_simulator_test.py` | SPMD groups against XLA:CPU on the simulator: every distributed path on forced small groups, and tlaloc's GatedDeltaOps small block on 6, 24 and 48 ranks (§1). |
+| `test/spmd_simulator_test.py`, `test/spmd_review_simulator_test.py`, `test/spmd_gated_delta_simulator_test.py` | SPMD groups against XLA:CPU on the simulator: every distributed path on forced small groups, the review's edge cases, and tlaloc's GatedDeltaOps small block on 6, 24 and 48 ranks (§1). |
 
 Also: `test/stablehlo_text_compare.py <file> [seed]` runs any pretty-printed
 StableHLO on XLA:CPU and on the plugin; `CEREBRASSTABLEHLO_GENERIC_DUMP=<file>`
@@ -110,8 +110,62 @@ only when its code, constants and data end by 47 KB (§6).
     of 4 h 10 min (2 scale failures before); PjrtBlockwisePagedAttentionTest
     4 passed, 0 failed, 1 skipped (its timing test, as on Metal) in one call
     of 11 h 01 min (2 scale failures before). MoeExperts, Qwen35MoeParity
-    and CausalLmTraining were not re-run. The stage's independent check has
-    not run yet.
+    and CausalLmTraining were not re-run.
+- **Review (2026-10-15, ROADMAP step 0):** the stage's independent check.
+  - Read: the group primitives (CerebrasHLO `grp_bcast`, `grp_send_next` /
+    `grp_recv_prev`, `grp_bcast_seg`, their colors and queues), `sh_rot`,
+    the chain combine, the partial-reduce identities, window pulls, owner
+    writes, streamed dots, the row-split triangular_solve, reshape
+    placements, the group search and the plugin's link retry, and the
+    host's block split / assembly. No race found: on every link a sender
+    sends exactly in the calls where its receiver reads, in program order;
+    the backward chain never crosses a segment, and a segment's first rank
+    never reads the forward chain inside `grp_bcast_seg`, so a whole-group
+    call that arrives early waits in its queue. Round skips depend only on
+    values every rank shares. Narrow integers accumulate in the word and
+    wrap once at the end (exact modular arithmetic).
+  - Tested: `test/spmd_review_simulator_test.py`, 45 edge cases against
+    XLA:CPU on forced groups of 4 and 6 ranks (combines of every element
+    type, non-combining reduces, clamped / clipped / filled runtime
+    windows, repeated scatter indices, moves of split dimensions, partial
+    last blocks, loops conditioned on split data): all pass after the fix
+    below (a full run of 44 plus one check re-run alone: its cslc-driver
+    hung in `futex_wait` for 30 minutes and was killed, §10).
+  - Fixed (a8d2554): a reverse along every split dimension and a strided
+    slice along a split dimension of an operand over the replication
+    threshold were typed errors; they now gather like sort (up to 4096
+    words). Importer output is byte-identical on the 277 programs the link
+    check accepted before.
+  - Fixed: `test/memory_simulator_test.py` still expected a program over
+    one PE's memory to be a typed error; since this stage it runs on a
+    group. It now checks the error with groups off
+    (`CEREBRASSTABLEHLO_SPMD_MAX_RANKS=1`) and the group result against
+    XLA:CPU.
+  - Docs corrected: COVERAGE said a sort's operand over the replication
+    threshold is an error (the limit is 4096 words) and that reverse moves
+    block by block; DESIGN said the row-split triangular_solve needs a unit
+    diagonal (either works).
+  - Re-measured: `regress.sh` 45 min 47 s, every suite passes but
+    memory_simulator's stale check (fixed above); lit 35/35; corpus 270 of
+    281, 277 under the link check; `calibrate_spmd.py` 36 group regions
+    ALL OK (cslc results reused from its cache, the importer unchanged
+    since).
+  - **Open:** `CEREBRASSTABLEHLO_SPMD_LINK_TRY=k` applies to every group
+    of a program that is left to the link. When a program has two such
+    groups (GatedDeltaOps' 200-token program: 24 and 384 ranks) a retry
+    moves both to their k-th candidate, and a group with fewer candidates
+    makes the whole import fail ("none of the N group sizes left to
+    cslc's link fits"); per-group indices (which group cslc refused) would
+    make the retries independent.
+  - **Open:** a group rank's upper bound leaves out `sh_rot`'s code (1600
+    bytes, counted for one-PE regions only); the fitted 6400-byte base
+    covers it (median slack 4.6 KB over the 36 regions), but a refit
+    after the helper grows should check it.
+  - **For the pipelined all-gather (step 3):** `grp_bcast_seg` stores a
+    round's block before passing it on (each rank's `@mov32` into memory
+    completes before its send), so a round costs about seg · n cycles, not
+    n + seg; `grp_bcast`'s relays are fabric to fabric, but its last rank
+    stores the block before the broadcast back (about 2n + 2P).
 - **Fails today** (corpus, with the default bounds): MoeExperts (3; a 64x64
   product replicated per rank and the routing sort: 76–99 KB per rank on
   384 ranks), Qwen35MoeParity (4) and CausalLmTraining (2) — all typed
@@ -348,7 +402,8 @@ on in-range, negative, past-the-end and extreme values
   `futex_wait` with no CPU (three times in the element-types stage, once
   in the 4.5-hour suite run of the memory stage). Killing that process
   fails the one compile; rerun the test. Once more in the SPMD stage (a compile
-  orphaned by a test killed on a timeout, found after 42 minutes).
+  orphaned by a test killed on a timeout, found after 42 minutes), and once
+  in the SPMD review (30 minutes, killed; the check passed when re-run).
 - **Simulator runs share a working directory:** the plugin runs the
   simulator in the repo parent, where it writes `sim.log`,
   `simfab_traces` and `wio_flows_tmpdir.*`; a lock serializes the

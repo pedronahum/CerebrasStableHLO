@@ -476,14 +476,19 @@ and reverse along whole dimensions; reduce and dot_general over unsplit
 dimensions; gather and dynamic_slice from a value split only along
 dimensions the window takes whole; dynamic_update_slice whose update covers
 the split dimensions; sort, cholesky and triangular_solve split along batch
-dimensions. A left-side, lower, unit-diagonal triangular_solve whose rows
-are split too (whole row blocks) runs as blocked forward substitution: for
+dimensions. A left-side, lower triangular_solve (op(a) = a, unit diagonal
+or not) whose rows are split too (whole row blocks) runs as blocked forward substitution: for
 each row block in turn its ranks solve their diagonal block and broadcast
 the solved rows (one grp_bcast each), and the ranks below in the same
 batch block subtract their contribution; no rank holds a whole matrix.
 A split dimension of extent 1 (a slice of a split dimension)
 holds data on its first block's ranks only, so a broadcast or reshape of it
-first replicates it along that digit.
+first replicates it along that digit. An op that needs a split dimension
+whole (a sort along it, cholesky / triangular_solve over its matrix
+dimensions, a strided slice or a reverse along it) keeps the split
+dimensions it can and gathers the others (the operand at most 4096 words,
+or the replication threshold if larger; else a typed error), runs locally
+and cuts its result back to its blocks.
 
 **Moving data.** Everything else moves blocks through the composer's group
 primitives. `grp_bcast(src, s, dst, n)` puts rank s's n words on every

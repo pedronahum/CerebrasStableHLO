@@ -11,8 +11,9 @@ regularly. The evidence behind each item is in [KNOWN_ISSUES.md](KNOWN_ISSUES.md
   last full run (2026-10-13). Since then GatedDeltaOps (4/4, 4 h 10 min) and
   BlockwisePagedAttention (4 pass, 1 skip, 11 h) pass on SPMD groups.
   MoeExperts, Qwen35MoeParity and CausalLmTraining still fail.
-- The SPMD-groups stage (DESIGN.md §3.5) is implemented but its independent
-  review has not run, and the full suite has not been re-run since.
+- The SPMD-groups stage (DESIGN.md §3.5) is implemented and reviewed
+  (2026-10-15, KNOWN_ISSUES §1: one coverage fix, two open items); the full
+  suite has not been re-run since.
 
 ## Order of work
 
@@ -21,7 +22,7 @@ faster makes everything after it cheaper.
 
 | # | Step | Estimate | Done when |
 |---|---|---|---|
-| 0 | Review the SPMD-groups stage (independent check that never ran) | 2–4 h | Findings fixed or recorded |
+| 0 | Review the SPMD-groups stage (independent check that never ran) — done 2026-10-15 | 2–4 h | Findings fixed or recorded |
 | 1 | Measure: split each slow class's time into compile, launch and simulated cycles | 2–4 h | A table in KNOWN_ISSUES §5 |
 | 2 | Per-execute cost: a long-lived simulator server in the VM (load each artifact once, requests over a socket), drop the global simulator lock and run in parallel, confirm compiled artifacts are cached across Gradle runs, size the fabric to what is used | ~1 day | Linalg, Vmap and BoundedTraining each well under 10 min |
 | 3 | Pipelined all-gather for SPMD groups (KNOWN_ISSUES §1, "Next"): blocks flow down the chain back to back, sends must not block a rank's main thread | 1–2 days | GatedDeltaOps and BlockwisePagedAttention in minutes, not hours |
