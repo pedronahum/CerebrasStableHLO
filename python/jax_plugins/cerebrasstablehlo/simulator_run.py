@@ -13,8 +13,14 @@ linking numpy. The manifest is the source of truth for shape/dtype/pe.
 """
 from __future__ import annotations
 
+import time
+
+_T_MAIN = time.time()  # before numpy: its import counts as startup
+
 import argparse
 import json
+import os
+import re
 import sys
 from pathlib import Path
 
@@ -33,7 +39,11 @@ def main() -> int:
                    help="dir where one <name>.bin per manifest output "
                         "is written")
     p.add_argument("--cmaddr", default=None)
+    p.add_argument("--timing-out", default=None,
+                   help="write this run's phase times (JSON) here; the "
+                        "plugin sets it under CEREBRASSTABLEHLO_TIMING_LOG")
     args = p.parse_args()
+    timing = Phases() if args.timing_out else None
 
     manifest = json.loads(Path(args.manifest).read_text())
 
@@ -42,6 +52,7 @@ def main() -> int:
     # CerebrasStableHLO so this relative path resolves.
     sys.path.insert(0, "CerebrasHLO/runtime")
     from cerebrashlo.sdk_runtime import CerebrasRuntime
+    if timing: timing.mark("import_sdk")
 
     def pe(spec):
         return tuple(spec.get("pe", [0, 0]))
@@ -76,8 +87,10 @@ def main() -> int:
                   file=sys.stderr)
             return 2
         inputs.append((spec, arr.copy()))
+    if timing: timing.mark("read_inputs")
 
     with CerebrasRuntime(args.artifact, cmaddr=args.cmaddr) as rt:
+        if timing: timing.mark("load")
         for spec, arr in inputs:
             if "spmd" in spec:
                 # One memcpy per row segment of the group's PEs (every rank
@@ -89,7 +102,9 @@ def main() -> int:
             elems = int(np.prod(spec["shape"]))
             x, y = pe(spec)
             rt.h2d(spec["name"], arr, 1, 1, elems, x=x, y=y)
+        if timing: timing.mark("h2d")
         rt.launch(manifest["launch"])
+        if timing: timing.mark("launch")
         for spec in manifest["outputs"]:
             if "spmd" in spec:
                 arr = spmd_gather(rt, spec)
@@ -99,7 +114,73 @@ def main() -> int:
                 arr = rt.d2h(spec["name"], 1, 1, elems,
                              dtype=np.float32, x=x, y=y)
             (output_dir / f"{spec['name']}.bin").write_bytes(arr.tobytes())
+        if timing: timing.mark("d2h")
+    if timing:
+        timing.mark("stop")
+        timing.write(args.timing_out)
     return 0
+
+
+class Phases:
+    """Wall time of each phase of one run (KNOWN_ISSUES §5), plus the
+    simulator's own report from sim.log (simulated cycles and the seconds
+    it spent simulating them). Phases: startup (process start to main,
+    Apptainer + Python), imports (numpy, ...), import_sdk, read_inputs, load (SdkRuntime
+    construct + load + run: the simulator starts), h2d, launch, d2h, stop."""
+
+    def __init__(self):
+        self.t = {"py_t0": round(_T_MAIN, 3)}
+        start = _process_start()
+        if start is not None:
+            self.t["startup"] = round(_T_MAIN - start, 3)
+        self.last = _T_MAIN
+        self.mark("imports")
+
+    def mark(self, name):
+        now = time.time()
+        self.t[name] = round(now - self.last, 3)
+        self.last = now
+
+    def write(self, path):
+        self.t["py_s"] = round(self.last - _T_MAIN, 3)
+        self.t["py_t1"] = round(self.last, 3)
+        self.t.update(_sim_log_stats(Path("sim.log")))
+        Path(path).write_text(json.dumps(self.t))
+
+
+def _process_start():
+    """Start time (epoch seconds) of this process, from /proc (relative to
+    uptime: /proc/stat's btime is whole seconds); None off Linux."""
+    try:
+        now = time.time()
+        stat = Path("/proc/self/stat").read_text()
+        ticks = int(stat.rsplit(")", 1)[1].split()[19])
+        uptime = float(Path("/proc/uptime").read_text().split()[0])
+        return now - (uptime - ticks / os.sysconf("SC_CLK_TCK"))
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _sim_log_stats(path):
+    """The simulator's summary in sim.log (written to the working
+    directory; runs are serialized by the plugin's lock, so it is ours)."""
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return {}
+    out = {}
+    m = re.search(r"Simulation used ([\d.]+) seconds, init-time=([\d.]+), "
+                  r"total-time=([\d.]+), cycles=(\d+)", text)
+    if m:
+        out.update(sim_s=float(m[1]), sim_init_s=float(m[2]),
+                   sim_total_s=float(m[3]), cycles=int(m[4]))
+    m = re.search(r"tiles=(\d+), simulated_tiles=(\d+)", text)
+    if m:
+        out.update(tiles=int(m[1]), simulated_tiles=int(m[2]))
+    m = re.search(r"dimX=(\d+), dimY=(\d+)", text)
+    if m:
+        out["fabric"] = f"{m[1]},{m[2]}"
+    return out
 
 
 # ---- SPMD groups (CerebrasStableHLO DESIGN.md §3.5) ----------------------

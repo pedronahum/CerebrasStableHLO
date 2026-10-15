@@ -2,6 +2,9 @@
 #include "Simulator.h"
 
 #include <atomic>
+#include <chrono>
+#include <fcntl.h>
+#include <mutex>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +27,28 @@ namespace simulator {
 bool backendEnabled() {
   const char *e = std::getenv("CEREBRASSTABLEHLO_BACKEND");
   return e && std::string(e) == "simulator";
+}
+
+bool timingEnabled() {
+  const char *e = std::getenv("CEREBRASSTABLEHLO_TIMING_LOG");
+  return e && *e;
+}
+
+double nowSeconds() {
+  using namespace std::chrono;
+  return duration<double>(system_clock::now().time_since_epoch()).count();
+}
+
+void timingAppend(const std::string &jsonLine) {
+  const char *path = std::getenv("CEREBRASSTABLEHLO_TIMING_LOG");
+  if (!path || !*path) return;
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  int fd = ::open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+  if (fd < 0) return;
+  std::string line = jsonLine + "\n";
+  (void)!::write(fd, line.data(), line.size());
+  ::close(fd);
 }
 
 namespace {
@@ -421,6 +446,8 @@ std::string compile(const std::string &mlirSource,
   }
   std::string cslDir = workDir + "/csl";
   std::string log;
+  const double tCompile = nowSeconds();
+  double translateS = 0, cslcS = 0;
 
   // Step 2: cerebrasstablehlo-translate -> CSL files.
   std::string translateBin =
@@ -446,6 +473,7 @@ std::string compile(const std::string &mlirSource,
   log.clear();
   runSubprocess({"rm", "-rf", cslDir}, log);
   log.clear();
+  double tStep = nowSeconds();
   int rc = runSubprocess({"env", peCheck,
                           "CEREBRASSTABLEHLO_SPMD_LINK_TRY=" +
                               (userTry ? std::string(std::getenv(
@@ -454,6 +482,7 @@ std::string compile(const std::string &mlirSource,
                           translateBin, mlirPath, "-o", cslDir,
                           "--fabric-dims", fabricDims},
                          log);
+  translateS += nowSeconds() - tStep;
   if (rc != 0)
     return "simulator: cerebrasstablehlo-translate failed (exit " +
            std::to_string(rc) + "):\n" + log;
@@ -525,6 +554,7 @@ std::string compile(const std::string &mlirSource,
   }
 
   log.clear();
+  tStep = nowSeconds();
   rc = runSubprocess(
       {"limactl", "shell", vm, "--", "bash", "-lc",
        std::string("cd '") + repoParent + "' && " + driverEnv + "python3 '" +
@@ -533,6 +563,7 @@ std::string compile(const std::string &mlirSource,
            "--out out --arch wse3 --fabric-dims '" + fabDims +
            "' --fabric-offsets '" + fabOffs + "' --channels 1"},
       log);
+  cslcS += nowSeconds() - tStep;
   if (rc != 0) {
     // A PE that does not fit is a typed error, not a link failure to dig
     // out of the log.
@@ -545,6 +576,16 @@ std::string compile(const std::string &mlirSource,
              log.substr(oom, log.find('\n', oom) - oom) + ")\n" + memNotes;
     return "simulator: cslc_driver failed (exit " + std::to_string(rc) +
            "):\n" + log;
+  }
+  if (timingEnabled()) {
+    char buf[512];
+    std::snprintf(buf, sizeof buf,
+                  "{\"ev\":\"compile\",\"t\":%.3f,\"dir\":\"%s\","
+                  "\"fabric\":\"%s\",\"attempts\":%d,\"translate_s\":%.3f,"
+                  "\"cslc_s\":%.3f,\"total_s\":%.3f}",
+                  tCompile, workDir.c_str(), fabDims.c_str(), attempt + 1,
+                  translateS, cslcS, nowSeconds() - tCompile);
+    timingAppend(buf);
   }
   break;
   }
@@ -639,6 +680,7 @@ std::string execute(const Artifact &art,
            std::to_string(inputs.size()) +
            " mismatches expected JAX input count " +
            std::to_string(numJax);
+  const double tExec = nowSeconds();
   // Build directory: sibling of artifactDir.
   fs::path artPath(art.artifactDir);
   std::string workDir =
@@ -719,6 +761,13 @@ std::string execute(const Artifact &art,
                repoParent + "/CerebrasStableHLO/python/jax_plugins/"
                             "cerebrasstablehlo/simulator_run.py");
 
+  // With timing on, the runner writes its own phase times next to the
+  // outputs; they are merged into this execute's timing line below.
+  const bool timing = timingEnabled();
+  const std::string timingJson = workDir + "/timing.json";
+  const std::string timingArg =
+      timing ? "' --timing-out '" + timingJson : std::string();
+  const double tStaged = nowSeconds();
   std::string log;
   int rc = runSubprocess(
       {"limactl", "shell", vm, "--", "bash", "-lc",
@@ -731,8 +780,9 @@ std::string execute(const Artifact &art,
            runner +
            "' --artifact '" + art.artifactDir + "' --manifest '" +
            art.manifestPath + "' --input-dir '" + inputDir +
-           "' --output-dir '" + outputDir + "'"},
+           "' --output-dir '" + outputDir + timingArg + "'"},
       log);
+  const double tRan = nowSeconds();
   if (rc != 0)
     return "simulator: run failed (exit " + std::to_string(rc) + "):\n" + log;
 
@@ -775,6 +825,23 @@ std::string execute(const Artifact &art,
       }
       outputs[i] = std::move(packed);
     }
+  }
+  if (timing) {
+    std::string py = "null";
+    if (std::ifstream tf{timingJson}) {
+      std::stringstream ts;
+      ts << tf.rdbuf();
+      py = trim(ts.str());
+      if (py.empty()) py = "null";
+    }
+    char buf[640];
+    std::snprintf(buf, sizeof buf,
+                  "{\"ev\":\"execute\",\"t\":%.3f,\"dir\":\"%s\","
+                  "\"stage_s\":%.3f,\"vm_t0\":%.3f,\"vm_t1\":%.3f,"
+                  "\"vm_s\":%.3f,\"read_s\":%.3f,\"total_s\":%.3f,\"py\":",
+                  tExec, art.cslDir.c_str(), tStaged - tExec, tStaged, tRan,
+                  tRan - tStaged, nowSeconds() - tRan, nowSeconds() - tExec);
+    timingAppend(buf + py + "}");
   }
   return "";
 }

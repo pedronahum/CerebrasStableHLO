@@ -26,6 +26,15 @@ namespace simulator {
 /// True when the env var `CEREBRASSTABLEHLO_BACKEND` selects the simulator.
 bool backendEnabled();
 
+/// Timing instrumentation (KNOWN_ISSUES §5): when CEREBRASSTABLEHLO_TIMING_LOG
+/// names a file, every simulator compile / execute (and the plugin's
+/// bytecode-to-text conversion) appends one JSON line to it. Off otherwise.
+bool timingEnabled();
+/// Seconds since the epoch (wall clock, sub-millisecond).
+double nowSeconds();
+/// Appends `jsonLine` plus a newline to the timing log (no-op when off).
+void timingAppend(const std::string &jsonLine);
+
 /// Metadata about one host-visible buffer (input or output) extracted
 /// from the artifact's manifest.json. The Execute path uses this to map
 /// PJRT_Buffer slots to the named symbols cslc emitted.

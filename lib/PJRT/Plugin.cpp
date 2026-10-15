@@ -4341,8 +4341,28 @@ bool looksLikePrettyStablehlo(llvm::StringRef text) {
   return text.contains("= stablehlo.") || text.contains("= chlo.");
 }
 
+std::string runBytecodeToTextUntimed(const char *bytecode, size_t n,
+                                     std::string &err);
+
+// The helper is a fresh Python process per program; with
+// CEREBRASSTABLEHLO_TIMING_LOG set its wall time is logged (KNOWN_ISSUES §5).
 std::string runBytecodeToText(const char *bytecode, size_t n,
                               std::string &err) {
+  const double t0 = cerebrasstablehlo::simulator::nowSeconds();
+  std::string text = runBytecodeToTextUntimed(bytecode, n, err);
+  if (cerebrasstablehlo::simulator::timingEnabled()) {
+    char buf[160];
+    std::snprintf(buf, sizeof buf,
+                  "{\"ev\":\"convert\",\"t\":%.3f,\"bytes\":%zu,"
+                  "\"total_s\":%.3f}",
+                  t0, n, cerebrasstablehlo::simulator::nowSeconds() - t0);
+    cerebrasstablehlo::simulator::timingAppend(buf);
+  }
+  return text;
+}
+
+std::string runBytecodeToTextUntimed(const char *bytecode, size_t n,
+                                     std::string &err) {
   std::string pyPath = helperPython();
   std::string scriptPath = helperScript();
   const char *py = pyPath.empty() ? nullptr : pyPath.c_str();
