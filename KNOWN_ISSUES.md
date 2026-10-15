@@ -10,6 +10,7 @@ is supported; DESIGN.md §3.4 says how the generic lowering works.
 Snapshot: 2026-10-14, after the SPMD-groups stage. §2–§4, §6–§10 are
 resolved (kept below for the record); §1 (scale) is partly resolved, and
 §5 and §11 remain. Re-measure before relying on the numbers.
+The order of the remaining work is in [ROADMAP.md](ROADMAP.md).
 
 ## How to measure
 

@@ -202,4 +202,5 @@ bounds the importer uses.
   (§3), SPMD groups (§3.5), the PJRT plugin (§4).
 - [COVERAGE.md](COVERAGE.md): what is supported.
 - [KNOWN_ISSUES.md](KNOWN_ISSUES.md): what is not yet, and how to measure it.
+- [ROADMAP.md](ROADMAP.md): the plan to make Cerebras a first-class tlaloc target.
 - [SCOPING.md](SCOPING.md): the initial investigation.
