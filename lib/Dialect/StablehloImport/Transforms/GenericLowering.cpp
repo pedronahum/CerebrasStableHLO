@@ -6030,36 +6030,40 @@ fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16, seg
                   for (@range(i16, cnt[5] + sh_z)) |a5| {
                     const x = d4 + a5 * dst_st[5];
                     const y = stg[s4 + a5 * stg_st[5]];
-                    const o = dst[x];
-                    var v: u32 = y;
-                    if (comb == 1) {
-                      v = @bitcast(u32, @bitcast(f32, o) + @bitcast(f32, y));
-                    } else if (comb == 2) {
-                      v = @bitcast(u32, @bitcast(i32, o) + @bitcast(i32, y));
-                    } else if (comb == 3) {
-                      v = @bitcast(u32, @bitcast(f32, o) * @bitcast(f32, y));
-                    } else if (comb == 4) {
-                      v = @bitcast(u32, @bitcast(i32, o) * @bitcast(i32, y));
-                    } else if (comb == 5) {
-                      v = @bitcast(u32, sh_maxf(@bitcast(f32, o), @bitcast(f32, y)));
-                    } else if (comb == 6) {
-                      v = @bitcast(u32, sh_minf(@bitcast(f32, o), @bitcast(f32, y)));
-                    } else if (comb == 7) {
-                      if (@bitcast(i32, o) > @bitcast(i32, y)) { v = o; }
-                    } else if (comb == 8) {
-                      if (@bitcast(i32, o) < @bitcast(i32, y)) { v = o; }
-                    } else if (comb == 9) {
-                      if (o > y) { v = o; }
-                    } else if (comb == 10) {
-                      if (o < y) { v = o; }
-                    } else if (comb == 11) {
-                      v = o & y;
-                    } else if (comb == 12) {
-                      v = o | y;
-                    } else if (comb == 13) {
-                      v = o ^ y;
+                    if (comb == 0) {
+                      dst[x | sh_z] = y;
+                    } else {
+                      const o = dst[x];
+                      var v: u32 = y;
+                      if (comb == 1) {
+                        v = @bitcast(u32, @bitcast(f32, o) + @bitcast(f32, y));
+                      } else if (comb == 2) {
+                        v = @bitcast(u32, @bitcast(i32, o) + @bitcast(i32, y));
+                      } else if (comb == 3) {
+                        v = @bitcast(u32, @bitcast(f32, o) * @bitcast(f32, y));
+                      } else if (comb == 4) {
+                        v = @bitcast(u32, @bitcast(i32, o) * @bitcast(i32, y));
+                      } else if (comb == 5) {
+                        v = @bitcast(u32, sh_maxf(@bitcast(f32, o), @bitcast(f32, y)));
+                      } else if (comb == 6) {
+                        v = @bitcast(u32, sh_minf(@bitcast(f32, o), @bitcast(f32, y)));
+                      } else if (comb == 7) {
+                        if (@bitcast(i32, o) > @bitcast(i32, y)) { v = o; }
+                      } else if (comb == 8) {
+                        if (@bitcast(i32, o) < @bitcast(i32, y)) { v = o; }
+                      } else if (comb == 9) {
+                        if (o > y) { v = o; }
+                      } else if (comb == 10) {
+                        if (o < y) { v = o; }
+                      } else if (comb == 11) {
+                        v = o & y;
+                      } else if (comb == 12) {
+                        v = o | y;
+                      } else if (comb == 13) {
+                        v = o ^ y;
+                      }
+                      dst[x | sh_z] = v;
                     }
-                    dst[x | sh_z] = v;
                   }
                 }
               }
