@@ -225,6 +225,17 @@ only when its code, constants and data end by 47 KB (§6).
       default) cut the GatedDelta block from 1089601 to 813943 cycles on
       24 ranks and 2097673 to 1508660 on 48 (6 ranks: 121413 → 119977);
       outputs unchanged (max |diff| 1.27e-7 vs XLA:CPU, as before).
+    - tlaloc, after the odometer: PjrtGatedDeltaOpsTest's 64-token method
+      (`groupedHeadsOverSixtyFourTokens...`, one Gradle call, through the
+      simulator server) ran its two executes in 3172 s (6533702 cycles,
+      the 384-rank program) and 190 s (1320527 cycles), 56.5 min in all,
+      with a second simulation competing for the VM; Gradle then failed
+      with `java.io.EOFException` because a second Gradle build (one
+      BlockwisePagedAttention method, started in parallel in the same
+      checkout) shared its test-results directory, so the pass is not
+      confirmed. That BlockwisePagedAttention method's first execute
+      (25x18 fabric) had not finished after 54 min and was stopped. Not
+      minutes: the 384-rank program is still about 6.5M cycles.
     - So the chain latency the pipeline removes is small (about 5 cycles
       a rank a round on 24 ranks); a round is dominated by every rank's
       bookkeeping and copy. Next for rotations: skip the rounds a rank
