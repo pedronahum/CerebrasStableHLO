@@ -5,6 +5,11 @@
 # TLALOC_LANE_TIMING=1: also write the plugin's timing log to <outdir>/<TestClass>.timing.jsonl
 # and print its summary (timing.py; KNOWN_ISSUES §5). Each class's wall time goes to
 # <outdir>/<TestClass>.wall either way. TLALOC_LANE_TIMEOUT (default 1500 s) bounds a class.
+# TLALOC_LANE_PREWARM=1: first compile the class's corpus programs ($WORK/corpus_full/<Class>)
+# into the cslc cache, TLALOC_LANE_PREWARM_JOBS (default 8) at a time (prewarm.sh); its wall
+# time goes to <outdir>/<TestClass>.prewarm and is part of <TestClass>.wall.
+# Executes go through the simulator server when CEREBRASSTABLEHLO_SIM_SERVER is set
+# (tools/sim_server.sh start).
 source "$(dirname "$0")/env.sh"
 out=$(mkdir -p "$1" && cd "$1" && pwd); shift
 cd "$TLALOC"
@@ -13,6 +18,11 @@ for c in "$@"; do
   rm -f "runtime-pjrt/build/test-results/jvmTest/TEST-io.tlaloc.runtime.pjrt.$c.xml"
   tlog=; [ "${TLALOC_LANE_TIMING:-0}" = 1 ] && tlog="$out/$c.timing.jsonl" && rm -f "$tlog"
   t0=$(date +%s)
+  if [ "${TLALOC_LANE_PREWARM:-0}" = 1 ] && [ -d "$WORK/corpus_full/io.tlaloc.runtime.pjrt.$c" ]; then
+    CEREBRASSTABLEHLO_TIMING_LOG= "$HERE/prewarm.sh" -j "${TLALOC_LANE_PREWARM_JOBS:-8}" \
+      "$WORK/corpus_full/io.tlaloc.runtime.pjrt.$c" > "$out/$c.prewarm.log" 2>&1
+    echo $(( $(date +%s) - t0 )) > "$out/$c.prewarm"
+  fi
   CEREBRASSTABLEHLO_TIMING_LOG=$tlog CEREBRASSTABLEHLO_BACKEND=simulator TLALOC_TEST_PJRT_TARGET=cerebras \
     timeout "${TLALOC_LANE_TIMEOUT:-1500}" \
     ./gradlew :runtime-pjrt:jvmTest --tests "io.tlaloc.runtime.pjrt.$c" --rerun --console=plain -q > "$out/$c.log" 2>&1
@@ -23,7 +33,7 @@ python3 "$HERE/results.py" "$out"
 if [ "${TLALOC_LANE_TIMING:-0}" = 1 ]; then
   for c in "$@"; do
     [ -s "$out/$c.timing.jsonl" ] || continue
-    echo "== $c ($(cat "$out/$c.wall") s wall)"
+    echo "== $c ($(cat "$out/$c.wall") s wall$([ -f "$out/$c.prewarm" ] && echo ", of which prewarm $(cat "$out/$c.prewarm") s"))"
     python3 "$HERE/timing.py" --wall "$(cat "$out/$c.wall")" "$out/$c.timing.jsonl"
   done
 fi

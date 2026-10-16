@@ -139,10 +139,12 @@ def main(argv=None, t0=None) -> int:
     return 0
 
 
-# Simulator worker threads by fabric size. Measured on the 4-vCPU VM
-# (KNOWN_ISSUES §5): a 17-tile program simulates in 3.6 s with 1 thread
-# and 14-16 s with 2, 4 or 16; a 160-tile one in 538 s with 1, 264 s with 4
-# and 268 s with 16.
+# Simulator worker threads by fabric size (KNOWN_ISSUES §5). On a 4-vCPU VM
+# a 17-tile program simulated in 3.6 s with 1 thread and 14-16 s with 2, 4
+# or the SDK's 16 (more threads than free cores spin); a 160-tile one in
+# 538 s with 1, 264 s with 4 and 268 s with 16. On 12 vCPUs the 17-tile one
+# takes 3.6 s with 1, 4 or 16 and a 94-tile one 97 s with 4, 8 or 12 (145 s
+# with 1). One thread for small fabrics leaves the cores to parallel runs.
 SMALL_FABRIC_TILES = 64
 
 
