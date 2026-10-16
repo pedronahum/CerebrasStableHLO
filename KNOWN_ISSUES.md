@@ -9,7 +9,8 @@ is supported; DESIGN.md §3.4 says how the generic lowering works.
 
 Snapshot: 2026-10-14, after the SPMD-groups stage. §2–§4, §6–§10 are
 resolved (kept below for the record); §1 (scale) is partly resolved, and
-§5 and §11 remain. Re-measure before relying on the numbers.
+§5 (simulator time; per-execute cost done 2026-10-16, simulated cycles
+remain) and §11 remain. Re-measure before relying on the numbers.
 The order of the remaining work is in [ROADMAP.md](ROADMAP.md).
 
 ## How to measure
@@ -22,7 +23,9 @@ under `$TLALOC_LANE_WORK` (default `~/.cache/tlaloc-cerebras-lane`).
 |---|---|
 | `dump_corpus.sh` | Runs tlaloc's suite on Metal with `METALHLO_DUMP_MLIR` and keeps every program it sends, per test class (281 programs from 67 classes). A copy is already in the work directory. |
 | `coverage.sh <out.txt>` | Pretty → generic text, then `cerebrasstablehlo-translate` on every program: OK / total and a first-error histogram. |
-| `sim_classes.sh <dir> <Class>...` | tlaloc test classes on the simulator, one Gradle call each, then `results.py`. With `TLALOC_LANE_TIMING=1` also a timing log per class and its `timing.py` summary (§5). |
+| `sim_classes.sh <dir> <Class>...` | tlaloc test classes on the simulator, one Gradle call each, then `results.py`. With `TLALOC_LANE_TIMING=1` also a timing log per class and its `timing.py` summary (§5); with `TLALOC_LANE_PREWARM=1` the class's corpus is compiled in parallel first. |
+| `../sim_server.sh start\|stop\|status` | The long-lived simulator runner in the VM; the plugin uses it with `CEREBRASSTABLEHLO_SIM_SERVER=47110` (§5). |
+| `prewarm.sh [-j N] <corpus dir>...` | Compiles the corpus programs of the given classes into the cslc cache, N at a time (`build/bin/cerebrasstablehlo-sim-compile`, the plugin's own compile); `sim_classes.sh` does it first with `TLALOC_LANE_PREWARM=1` (§5). |
 | `timing.py <log.jsonl>...` | Splits a `CEREBRASSTABLEHLO_TIMING_LOG` log into compile / launch / simulate and lists the slowest programs (§5). |
 | `results.py <dir>` | Per-class pass/fail/skip of JUnit XMLs, and each failure's first typed error. |
 | `regress.sh <dir>` | This repo's Python suites, host then simulator. |
@@ -300,7 +303,7 @@ not fit a 40-minute subset (GatedDeltaOps' 64-token program alone took
   cslc-driver, cslc-backend and the linker for the program and the memcpy
   infrastructure; 11.6 s for the SPMD fabrics). Translate is 0.01–0.02 s,
   the bytecode-to-text helper 0.23 s.
-  - **No cache across runs:** every compile goes to a new
+  - **No cache across runs** (fixed in step 2, below): every compile goes to a new
     `build/sim/compile_<pid>_<n>` directory, so `cslc_driver.py`'s cache
     (keyed by the CSL sources and flags, per output directory) never hits.
     A second run of a class compiles everything again.
@@ -319,7 +322,7 @@ not fit a 40-minute subset (GatedDeltaOps' 64-token program alone took
   execute time, 765 s in qr / eigh alone), Linalg 16 of 71 (89 s). A memo
   of (CSL, fabric, input bytes) → outputs would skip them; the simulator
   is deterministic.
-- **The global simulator lock** serializes executes machine-wide: in a
+- **The global simulator lock** (removed in step 2, below) serializes executes machine-wide: in a
   run that overlapped another test (discarded from the table), each of
   Vmap's matmul-method executes waited 61 s on average, counted as launch.
 - **For step 2:** at these numbers a simulator server alone cannot bring
@@ -337,6 +340,93 @@ not fit a 40-minute subset (GatedDeltaOps' 64-token program alone took
   timed out at 120 s.
 - Earlier figures (2026-10-13): BoundedTraining 900–1070 s, Linalg about
   900 s, Vmap's qr / eigh method about 2150 s.
+
+### Step 2: per-execute cost (2026-10-16)
+
+What changed (CerebrasStableHLO 476f9ba, 8526c55, 5e55144; CerebrasHLO
+dae3a81; README "Simulator speed"):
+
+- **Content-addressed cslc cache.** The artifact is kept under
+  `build/cslc_cache/<key>`, the key a SHA-256 of every `.csl` source, the
+  cslc flags and the SDK image (name, size, mtime).
+  `CEREBRASSTABLEHLO_CSLC_CACHE=<dir>|off`. The f64 twin of a program hits
+  its f32 program's artifact, and a second run compiles nothing. The
+  bytecode-to-text helper's output is cached the same way (`text/`).
+- **Execute memo.** The same artifact on the same input bytes (and
+  manifest) reuses the outputs: `CEREBRASSTABLEHLO_EXEC_MEMO=run`
+  (default, within one process), `disk` (also across runs), `off`.
+- **Simulator threads.** The SDK's default is 16 worker threads. On the
+  4-vCPU VM that ran a 17-tile program in 15.7 s against 3.6 s with one
+  thread (2 or 4 threads: 14.3 s); a 24-tile one 15.9 s against 5.7 s.
+  A 94-tile one took 92 s with 4 threads, 145 s with 1; a 160-tile one
+  264 s with 4, 268 s with 16, 538 s with 1. On 12 vCPUs the thread count
+  stops mattering for small fabrics (3.6 s with 1, 4 or 16) and 4, 8 and
+  12 threads tie on 94 tiles (97 s): the simulator uses about two cores
+  however many threads it gets, and more threads than free cores spin.
+  `simulator_run.py --simfab-threads auto` (the default,
+  `CEREBRASSTABLEHLO_SIMFAB_THREADS`) gives fabrics of up to 64 tiles one
+  thread and larger ones 4. Outputs were bit-identical across thread
+  counts; simulated cycles vary by a few hundred.
+- **No global lock.** Each run works in its own exec directory
+  (`--work-dir`; sim.log and the simulator's temp files land there), so
+  runs no longer share a working directory and the machine-wide `flock` is
+  gone (`CEREBRASSTABLEHLO_SIMULATOR_LOCK=1` restores it).
+- **Simulator server.** `tools/sim_server.sh start` runs
+  `simulator_server.py` under `cs_python` in the VM: numpy and the SDK are
+  imported once, each request forks a child that runs one execute. With
+  `CEREBRASSTABLEHLO_SIM_SERVER=47110` the plugin sends executes there over
+  Lima's forwarded port and falls back to `limactl shell` when nothing
+  answers. Launch: 0.85 s → 0.08 s per execute. Restart it after changing
+  `simulator_run.py` or the CerebrasHLO runtime.
+- **Prewarm.** The corpus programs translate to exactly the CSL the tests
+  send (Linalg: 69 of 69 cache hits), so `tools/tlaloc_lane/prewarm.sh -j
+  8` (`build/bin/cerebrasstablehlo-sim-compile`, the plugin's own compile)
+  fills the cache in parallel before a class runs; `sim_classes.sh` does it
+  with `TLALOC_LANE_PREWARM=1`. Under 8 parallel compiles each cslc takes
+  ~12 s instead of ~6.5 s, so Linalg's 66 compiles take 106 s instead of
+  ~340 s.
+- **VM:** `cs_sdk` now has 12 vCPUs and 16 GiB (`limactl edit cs_sdk --cpus
+  12 --memory 16`; it had 4 / 4 GiB). A single run is no faster; parallel
+  compiles and simulations are.
+
+Measured, one Gradle call per class (Vmap: its 10 methods, one call each,
+summed), all tests passing in every run (Linalg 8 pass 3 skip,
+BoundedTraining 1 pass, Vmap 10 pass). Logs in
+`~/.cache/tlaloc-cerebras-lane/step2_timing/`.
+
+| Class | Step 1 | Cold, 4 vCPU, no server | Cold, server | Cold, server + prewarm | Warm, server |
+|---|---|---|---|---|---|
+| PjrtLinalgTest | 842 s | 456 s | 427 s | 191 s (106 prewarm) | 70 s |
+| PjrtBoundedTrainingTest | 828 s | 420 s | 368 s | 209 s (43 prewarm) | 160 s |
+| PjrtVmapTest, 10 methods | 2232 s | 528 s | 516 s | 428 s (66 prewarm) | 353 s |
+
+Cold = empty cslc cache; warm = second run on the same cache (cslc and
+text caches hit; the execute memo is per process, so every distinct
+execute is simulated again). The 4-vCPU column ran with a stray 1-thread
+simulation of an earlier experiment alongside (found afterwards), so it is
+a little pessimistic; the other columns ran alone on 12 vCPUs.
+
+Where the time goes now (warm, server):
+
+- **Simulation is nearly everything:** Linalg 62 of 70 s (5.0M cycles),
+  BoundedTraining 151 of 160 s (12.0M cycles, 80 executes, none repeated),
+  Vmap 342 of 353 s, of which one program is 243 s: batched qr / eigh,
+  13.6M cycles on 24 tiles, run once (its f64 twin is a memo hit). The
+  simulator now runs these one-PE programs at ~80k cycles/s (qr / eigh
+  56k), four times step 1's 20k. Fewer cycles (step 4: vector DSDs) is
+  what remains.
+- **Cold, without prewarm,** cslc is still ~6.5 s a program (Linalg 342 s
+  for 51 distinct programs, BoundedTraining 202 s for 31): most of it is
+  cslc itself under Rosetta (5.1–5.9 s when run inside the container
+  directly, 6.0 s through the wrapper), so a cslc server would save ~1 s a
+  program at most; prewarm hides it instead.
+- Launch is 0.08–0.09 s per execute with the server (5–7 s a class).
+
+Left: cslc per program (prewarm only parallelizes it), the qr / eigh
+program's 13.6M cycles, BoundedTraining's 12M (both step 4). The cslc
+cache, `build/sim` (per-run compile and exec directories) and the memo
+are never cleaned; delete `build/cslc_cache` after changing the SDK image
+by hand if its name, size and mtime stay the same.
 
 ## 6. Code-size estimate is fitted, not measured — resolved
 

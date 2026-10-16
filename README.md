@@ -140,6 +140,18 @@ PE fits to `cslc`'s link), `CEREBRASSTABLEHLO_GENERIC_DUMP=<file>` (write
 the generated CSL), `CEREBRASSTABLEHLO_PLUGIN_PATH` (plugin location for
 the JAX entry point).
 
+Simulator speed (KNOWN_ISSUES §5): compiled artifacts are kept by content
+in `build/cslc_cache` (`CEREBRASSTABLEHLO_CSLC_CACHE=<dir>` or `off`), so
+the same CSL is compiled once per machine; an execute of the same artifact
+on the same inputs reuses its outputs (`CEREBRASSTABLEHLO_EXEC_MEMO=run`,
+the default, within a process; `disk` across runs; `off`). The simulator
+gets one worker thread on small fabrics (`CEREBRASSTABLEHLO_SIMFAB_THREADS=
+auto|default|<n>`). `tools/sim_server.sh start` starts a long-lived runner
+in the VM; with `CEREBRASSTABLEHLO_SIM_SERVER=47110` each execute goes to
+it instead of starting `limactl`, Apptainer, Python and the SDK (0.85 s →
+0.08 s per execute). Runs no longer share a lock; each works in its own
+directory (`CEREBRASSTABLEHLO_SIMULATOR_LOCK=1` brings the lock back).
+
 ## Requirements
 
 - macOS on Apple silicon, Homebrew LLVM / MLIR 22 (the same toolchain as
