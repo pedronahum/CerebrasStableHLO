@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -69,6 +70,7 @@ def main(argv=None, t0=None) -> int:
             if getattr(args, k):
                 setattr(args, k, os.path.abspath(getattr(args, k)))
         os.chdir(args.work_dir)
+        args.artifact = private_artifact(args.artifact, args.work_dir)
     from cerebrashlo.sdk_runtime import CerebrasRuntime
     if timing: timing.mark("import_sdk")
 
@@ -137,6 +139,25 @@ def main(argv=None, t0=None) -> int:
         timing.mark("stop")
         timing.write(args.timing_out)
     return 0
+
+
+def private_artifact(src, work_dir):
+    """A view of the artifact directory `src` that this run may write.
+    Loading an artifact rewrites its generated/*.elf (MEMCPY_XY_ROUTES,
+    coord, default), so two runs of one artifact at once (the shared cslc
+    cache, parallel runs) fail ("Unable to map .../generated/default.elf").
+    Everything else is linked; generated/ is copied."""
+    dst = os.path.join(work_dir, "artifact")
+    os.makedirs(dst, exist_ok=True)
+    for name in os.listdir(src):
+        s, d = os.path.join(src, name), os.path.join(dst, name)
+        if os.path.lexists(d):
+            continue
+        if name == "generated":
+            shutil.copytree(s, d)
+        else:
+            os.symlink(s, d)
+    return dst
 
 
 # Simulator worker threads by fabric size (KNOWN_ISSUES §5). On a 4-vCPU VM

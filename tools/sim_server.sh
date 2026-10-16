@@ -12,30 +12,38 @@ port=${2:-${CEREBRASSTABLEHLO_SIM_SERVER:-47110}}
 vm=${CEREBRASSTABLEHLO_VM:-cs_sdk}
 parent=${CEREBRASSTABLEHLO_REPO_PARENT:-$(cd "$(dirname "$0")/../.." && pwd)}
 log=/tmp/cerebrasstablehlo-sim-server-$port.log
-pat="simulator_server.py --port $port"
+pat="[s]imulator_server.py --port $port"  # [s]: pgrep must not match its own shell
+running() { limactl shell "$vm" -- pgrep -f "$pat" >/dev/null 2>&1; }
 case $cmd in
   start)
-    if (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; then
+    if running; then
       echo "already running on port $port"; exit 0
     fi
     # setsid -f: the server leaves the ssh session, so limactl returns.
     limactl shell "$vm" -- bash -lc "cd '$parent' && setsid -f cs_python \
       CerebrasStableHLO/python/jax_plugins/cerebrasstablehlo/simulator_server.py \
       --port $port > $log 2>&1 < /dev/null"
+    # Lima's forwarder on the Mac may accept before (or after) the server
+    # listens: check inside the VM.
     for _ in $(seq 1 60); do
-      if (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; then
+      if limactl shell "$vm" -- bash -c "(exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null"; then
         echo "listening on 127.0.0.1:$port (log in the VM: $log)"; exit 0
       fi
       sleep 0.5
     done
     echo "server did not come up; its log:"; limactl shell "$vm" -- cat "$log"; exit 1 ;;
   stop)
-    limactl shell "$vm" -- pkill -f "$pat" && echo stopped || echo "not running" ;;
-  status)
-    if (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; then
-      echo "listening on 127.0.0.1:$port"
+    if limactl shell "$vm" -- pkill -f "$pat"; then
+      for _ in $(seq 1 20); do running || break; sleep 0.5; done
+      echo stopped
     else
-      echo "not listening on 127.0.0.1:$port"; exit 1
+      echo "not running"
+    fi ;;
+  status)
+    if running; then
+      echo "running on port $port"
+    else
+      echo "not running on port $port"; exit 1
     fi ;;
   *) echo "usage: $0 start|stop|status [port]"; exit 2 ;;
 esac

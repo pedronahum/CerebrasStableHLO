@@ -322,7 +322,7 @@ not fit a 40-minute subset (GatedDeltaOps' 64-token program alone took
   execute time, 765 s in qr / eigh alone), Linalg 16 of 71 (89 s). A memo
   of (CSL, fabric, input bytes) → outputs would skip them; the simulator
   is deterministic.
-- **The global simulator lock** (removed in step 2, below) serializes executes machine-wide: in a
+- **The global simulator lock** (kept in step 2 only for runs that do not go through the server, below) serializes executes machine-wide: in a
   run that overlapped another test (discarded from the table), each of
   Vmap's matmul-method executes waited 61 s on average, counted as launch.
 - **For step 2:** at these numbers a simulator server alone cannot bring
@@ -367,10 +367,18 @@ dae3a81; README "Simulator speed"):
   `CEREBRASSTABLEHLO_SIMFAB_THREADS`) gives fabrics of up to 64 tiles one
   thread and larger ones 4. Outputs were bit-identical across thread
   counts; simulated cycles vary by a few hundred.
-- **No global lock.** Each run works in its own exec directory
-  (`--work-dir`; sim.log and the simulator's temp files land there), so
-  runs no longer share a working directory and the machine-wide `flock` is
-  gone (`CEREBRASSTABLEHLO_SIMULATOR_LOCK=1` restores it).
+- **Parallel runs.** Each run works in its own exec directory
+  (`--work-dir`; sim.log and the simulator's temp files land there) with
+  its own copy of the artifact's `generated/`: loading an artifact
+  rewrites `generated/*.elf`, so two runs of one cached artifact at once
+  failed ("Unable to map .../generated/default.elf"; 1 of 6 concurrent
+  runs, 0 of 16 with the copy). Runs through the server (below) need no
+  lock: 6 copies of `pjrt_jax_simulator_test.py` at once all pass with
+  outputs identical to a lone run. Runs through `limactl shell` keep the
+  machine-wide `flock`: separate `cs_python` processes started at once
+  trip Rosetta ("assertion failed: Failed to create temporary file
+  (ThreadContextFcntl.cpp:85)", exit 133; 3 of 4 concurrent test
+  processes failed once). `CEREBRASSTABLEHLO_SIMULATOR_LOCK=0` drops it.
 - **Simulator server.** `tools/sim_server.sh start` runs
   `simulator_server.py` under `cs_python` in the VM: numpy and the SDK are
   imported once, each request forks a child that runs one execute. With

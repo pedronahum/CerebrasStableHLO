@@ -149,8 +149,11 @@ gets one worker thread on small fabrics (`CEREBRASSTABLEHLO_SIMFAB_THREADS=
 auto|default|<n>`). `tools/sim_server.sh start` starts a long-lived runner
 in the VM; with `CEREBRASSTABLEHLO_SIM_SERVER=47110` each execute goes to
 it instead of starting `limactl`, Apptainer, Python and the SDK (0.85 s →
-0.08 s per execute). Runs no longer share a lock; each works in its own
-directory (`CEREBRASSTABLEHLO_SIMULATOR_LOCK=1` brings the lock back).
+0.08 s per execute). Each run works in its own directory with its own
+copy of the artifact's `generated/`; runs through the server go in
+parallel, while runs through `limactl` keep the machine-wide lock
+(Rosetta trips on `cs_python` processes started at once;
+`CEREBRASSTABLEHLO_SIMULATOR_LOCK=0` drops it).
 
 ## Requirements
 

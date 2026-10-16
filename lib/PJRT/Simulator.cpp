@@ -1237,15 +1237,19 @@ std::string execute(const Artifact &art,
   const std::string timingArg =
       timing ? "' --timing-out '" + timingJson : std::string();
   // The simulator writes sim.log / simfab_traces / wio_flows_tmpdir.* into
-  // its working directory; two runs sharing one trampled each other (seen
-  // as SIGBUS), so each run now works in its own exec directory
-  // (--work-dir) and runs need no lock. CEREBRASSTABLEHLO_SIMULATOR_LOCK=1
-  // brings back the machine-wide lock inside the VM.
+  // its working directory and rewrites the artifact's generated/*.elf when
+  // it loads; two runs sharing either trampled each other (SIGBUS, "Unable
+  // to map default.elf"). Each run now works in its own exec directory
+  // with its own copy of generated/ (--work-dir). Runs through the server
+  // go in parallel. Separate `cs_python` processes started at once still
+  // trip Rosetta now and then ("Failed to create temporary file",
+  // ThreadContextFcntl.cpp, exit 133), so those keep the machine-wide lock
+  // inside the VM unless CEREBRASSTABLEHLO_SIMULATOR_LOCK=0.
   const char *lockEnv = std::getenv("CEREBRASSTABLEHLO_SIMULATOR_LOCK");
   const std::string lock =
-      lockEnv && std::string(lockEnv) == "1"
-          ? "flock /tmp/cerebrasstablehlo-simulator.lock "
-          : "";
+      lockEnv && std::string(lockEnv) == "0"
+          ? ""
+          : "flock /tmp/cerebrasstablehlo-simulator.lock ";
   // Simulator worker threads: a number, "default" (the SDK's 16) or
   // "auto" (the runner picks by fabric size: the SDK's 16 runs small
   // fabrics ~4x slower than 1 thread; KNOWN_ISSUES §5).
@@ -1263,7 +1267,7 @@ std::string execute(const Artifact &art,
   // listening: it saves the ~0.85 s of limactl / Apptainer / Python / SDK
   // start-up per execute. No answer: one `limactl shell` as before.
   const char *server = std::getenv("CEREBRASSTABLEHLO_SIM_SERVER");
-  if (server && *server && lock.empty() &&
+  if (server && *server &&
       !std::getenv("CEREBRASSTABLEHLO_SIMULATOR_RUN")) {
     std::vector<std::string> argv = {
         "--artifact",   art.artifactDir, "--manifest",   art.manifestPath,
