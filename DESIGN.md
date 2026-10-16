@@ -542,6 +542,13 @@ incoming block its result needs:
   digits), dynamic_update_slice owner writes and the row-split
   triangular_solve use it; on GatedDeltaOps' 64-token program (384 ranks)
   that halved the simulation (1 h 49 min to 52 min).
+- *Round arithmetic*: sh_rot advances the round's source digits as an
+  odometer instead of dividing the rank number by each digit's place
+  (the PE divides in software, with runtime divisors that was most of a
+  round's cost). `CEREBRASSTABLEHLO_SPMD_PIPE_WORDS=<words>` runs
+  rotations whose block is at most that many words as one pipelined
+  all-gather (async sends through a FIFO, KNOWN_ISSUES §1 "Step 3"); it
+  is off by default: not faster where measured, and one known hang.
 - *Window pulls*: gather and dynamic_slice from a split operand. Each rank
   computes, per batch position of its block of the result, the window's
   global start (clamped as the spec says) and copies the part of the window

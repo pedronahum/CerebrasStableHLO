@@ -161,8 +161,8 @@ only when its code, constants and data end by 47 KB (§6).
     makes the whole import fail ("none of the N group sizes left to
     cslc's link fits"); per-group indices (which group cslc refused) would
     make the retries independent.
-  - **Open:** a group rank's upper bound leaves out `sh_rot`'s code (1600
-    bytes, counted for one-PE regions only); the fitted 6400-byte base
+  - **Open:** a group rank's upper bound leaves out `sh_rot`'s code (now
+    estimated at 2400 bytes, counted for one-PE regions only); the fitted 6400-byte base
     covers it (median slack 4.6 KB over the 36 regions), but a refit
     after the helper grows should check it.
   - **For the pipelined all-gather (step 3):** `grp_bcast_seg` stores a
@@ -185,12 +185,52 @@ only when its code, constants and data end by 47 KB (§6).
   - A hardware bus any rank can inject into is not possible: cslc rejects
     a color with two input directions on wse3 ("expected at most 1 input
     direction(s)").
-  - **Next:** a pipelined all-gather (every rank's block flowing down the
-    chain back to back, relays posted once as async moves, each rank
-    consuming blocks in a fixed order), so a rotation costs about P·n + 2P
-    cycles instead of P full-group latencies. If the last rank's broadcast
-    can stall on ranks still blocked in their own sends, the chain
-    deadlocks; the sends must not block the ranks' main thread.
+  - **Step 3 (2026-10-16): pipelined all-gather — built, off by default.**
+    `sh_rot` can run a rotation's rounds as one all-gather
+    (`sh_ag_start` / `sh_ag_next`, CerebrasStableHLO 0e7dbde): every rank
+    posts once an async send from a FIFO down the forward chain, pushes
+    its own block into the FIFO and posts an async relay of the blocks of
+    the ranks before it into the same FIFO (so its own block goes first
+    and no rank's main thread waits on a send); the chain's last rank
+    passes each block back (gc2 for the whole group, the backward chain,
+    stored and passed on, for a segment); every rank consumes the blocks
+    highest source first.
+    - Mechanism notes: posting a second async op on a busy microthread
+      stalls the caller (with sends ordered that way the chain
+      deadlocked); `@block` on an input queue does not hold back an
+      async op reading it (the relay overtook the own block); `.unblock`
+      takes task ids and input queues, not microthread ids. The FIFO
+      (filled by a synchronous push of the own block, then by the async
+      relay) is what orders the two without a stall; it costs one block of
+      memory per rank.
+    - Correct: `spmd_simulator` 39/39 and `spmd_review_simulator` 45/45
+      with it on (`CEREBRASSTABLEHLO_SPMD_PIPE_WORDS=256`); standalone
+      chain tests (6 and 24 ranks in a row, two adjacent 12-rank groups on
+      a snake, 1- to 64-word blocks, skipped and idle sources, mixed with
+      plain rounds and segments) all exact.
+    - **Not faster**, and one hang: GatedDelta small block forced onto 6
+      ranks 121413 → 151650 cycles; on 24 ranks with only segmented
+      rotations pipelined 1089601 → 1118589; a 24-rank P=24 microbenchmark
+      of 240 rounds of 64 words 697899 (plain) → 666603 cycles. With
+      whole-group rotations pipelined the 24-rank GatedDelta program does
+      not finish (stopped after 40 min; plain: 97 s). Bisecting by call
+      (`CEREBRASSTABLEHLO_SPMD_PIPE_CALLS=a-b`, seven runs in parallel):
+      calls 9–15 alone finish (1116987 and 1116351 cycles vs 1103231 with
+      none), calls 0–8 and 16–19 had not finished after 12 min when
+      stopped; the cause is not found.
+    - What a round really cost was the digit arithmetic: `sh_rot`
+      recomputed `(s / place) % cnt` per digit and dimension with runtime
+      divisors (software division on the PE), twice a round on every rank.
+      An odometer (digits advanced per round, no division; 0e7dbde, on by
+      default) cut the GatedDelta block from 1089601 to 813943 cycles on
+      24 ranks and 2097673 to 1508660 on 48 (6 ranks: 121413 → 119977);
+      outputs unchanged (max |diff| 1.27e-7 vs XLA:CPU, as before).
+    - So the chain latency the pipeline removes is small (about 5 cycles
+      a rank a round on 24 ranks); a round is dominated by every rank's
+      bookkeeping and copy. Next for rotations: skip the rounds a rank
+      does not need without the lockstep (a rank whose destination block
+      misses a round's source still runs the round), and vector moves
+      (step 4) for the consume.
 - **Code size is now the binding limit** on the biggest groups: a 384-rank
   rank of GatedDeltaOps' 200-token program holds 16 KB of data and about
   30 KB of code. Smaller replication thresholds trade data for code.
