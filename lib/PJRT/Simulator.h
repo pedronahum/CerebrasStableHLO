@@ -86,6 +86,13 @@ struct Artifact {
 /// `buildRoot` is a writable directory under the repo (we pick a per-
 /// invocation subdir from it). Path must be visible inside the Lima VM.
 /// On success, populates `out`. On failure, returns a non-empty error.
+/// The cslc cache's directory for `buildRoot` ("" when the cache is off;
+/// CEREBRASSTABLEHLO_CSLC_CACHE).
+std::string cacheRoot(const std::string &buildRoot);
+
+/// SHA-256 of the length-prefixed `parts`, as hex.
+std::string contentHash(const std::vector<std::string> &parts);
+
 std::string compile(const std::string &mlirSource,
                     const std::string &buildRoot, Artifact &out);
 

@@ -5,6 +5,8 @@
 #include <atomic>
 #include <chrono>
 #include <fcntl.h>
+#include <netdb.h>
+#include <sys/socket.h>
 #include <mutex>
 #include <cmath>
 #include <cstdio>
@@ -595,6 +597,16 @@ std::vector<uint8_t> wordsToNarrow(const std::string &dt,
 
 } // namespace
 
+std::string cacheRoot(const std::string &buildRoot) {
+  return cslcCacheRoot(buildRoot);
+}
+
+std::string contentHash(const std::vector<std::string> &parts) {
+  Sha256 h;
+  for (const auto &p : parts) h.field(p);
+  return h.hex();
+}
+
 std::string compile(const std::string &mlirSource,
                     const std::string &buildRoot, Artifact &out) {
   // Step 1: write MLIR text to a temp file in the build root.
@@ -954,6 +966,90 @@ static void memoStore(const std::string &mode, const Artifact &art,
   memoTable.emplace(key, std::move(files));
 }
 
+/// runOnServer's result when no server answered (the caller falls back).
+static const int kServerUnavailable = -1000;
+
+static std::string jsonQuote(const std::string &v) {
+  std::string o = "\"";
+  for (unsigned char c : v) {
+    if (c == '"' || c == '\\') { o += '\\'; o += (char)c; }
+    else if (c < 0x20) {
+      char b[8];
+      std::snprintf(b, sizeof b, "\\u%04x", c);
+      o += b;
+    } else o += (char)c;
+  }
+  return o + "\"";
+}
+
+/// Send one run to the simulator server at `where` ("<port>" or
+/// "<host>:<port>", see python/.../simulator_server.py) and wait for its
+/// answer: the run's exit code, its output in `log` when it failed.
+static int runOnServer(const std::string &where,
+                       const std::vector<std::string> &argv, std::string &log) {
+  std::string host = "127.0.0.1", port = where;
+  if (size_t c = where.rfind(':'); c != std::string::npos) {
+    host = where.substr(0, c);
+    port = where.substr(c + 1);
+  }
+  addrinfo hints{}, *res = nullptr;
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res)
+    return kServerUnavailable;
+  int fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+  if (fd < 0 || ::connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+    if (fd >= 0) ::close(fd);
+    freeaddrinfo(res);
+    return kServerUnavailable;
+  }
+  freeaddrinfo(res);
+#ifdef SO_NOSIGPIPE
+  int one = 1;
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+  std::string req = "{\"argv\": [";
+  for (size_t i = 0; i < argv.size(); ++i)
+    req += (i ? ", " : "") + jsonQuote(argv[i]);
+  req += "]}\n";
+  for (size_t off = 0; off < req.size();) {
+    ssize_t n = ::send(fd, req.data() + off, req.size() - off, 0);
+    if (n <= 0) { ::close(fd); return kServerUnavailable; }
+    off += (size_t)n;
+  }
+  std::string reply;
+  char buf[4096];
+  ssize_t n;
+  while ((n = ::recv(fd, buf, sizeof buf, 0)) > 0) {
+    reply.append(buf, (size_t)n);
+    if (reply.find('\n') != std::string::npos) break;
+  }
+  ::close(fd);
+  // Lima's port forwarder accepts even with nothing behind it: an empty
+  // answer means no server.
+  size_t p = reply.find("\"rc\":");
+  if (p == std::string::npos) return kServerUnavailable;
+  int rc = std::atoi(reply.c_str() + p + 5);
+  if (rc != 0) {
+    size_t l = reply.find("\"log\":");
+    if (l != std::string::npos) {
+      size_t q = reply.find('"', l + 6);
+      for (size_t i = q + 1; q != std::string::npos && i < reply.size(); ++i) {
+        char c = reply[i];
+        if (c == '"') break;
+        if (c == '\\' && i + 1 < reply.size()) {
+          char e = reply[++i];
+          log += e == 'n' ? '\n' : e == 't' ? '\t' : e == 'u' ? '?' : e;
+          if (e == 'u') i += 4;
+        } else {
+          log += c;
+        }
+      }
+    }
+  }
+  return rc;
+}
+
 /// Read each output back from `outputDir` (shapes from the manifest) and
 /// convert it to the host dtype.
 static std::string readOutputs(const Artifact &art, const std::string &outputDir,
@@ -1162,15 +1258,35 @@ std::string execute(const Artifact &art,
                "number, auto or default";
   const double tStaged = nowSeconds();
   std::string log;
-  int rc = runSubprocess(
-      {"limactl", "shell", vm, "--", "bash", "-lc",
-       std::string("cd '") + repoParent + "' && " + lock + "cs_python '" +
-           runner +
-           "' --artifact '" + art.artifactDir + "' --manifest '" +
-           art.manifestPath + "' --input-dir '" + inputDir +
-           "' --output-dir '" + outputDir + "' --work-dir '" + workDir +
-           "' --simfab-threads '" + threads + timingArg + "'"},
-      log);
+  int rc = -1;
+  // The long-lived runner in the VM (tools/sim_server.sh), when one is
+  // listening: it saves the ~0.85 s of limactl / Apptainer / Python / SDK
+  // start-up per execute. No answer: one `limactl shell` as before.
+  const char *server = std::getenv("CEREBRASSTABLEHLO_SIM_SERVER");
+  if (server && *server && lock.empty() &&
+      !std::getenv("CEREBRASSTABLEHLO_SIMULATOR_RUN")) {
+    std::vector<std::string> argv = {
+        "--artifact",   art.artifactDir, "--manifest",   art.manifestPath,
+        "--input-dir",  inputDir,        "--output-dir", outputDir,
+        "--work-dir",   workDir,         "--simfab-threads", threads};
+    if (timing) {
+      argv.push_back("--timing-out");
+      argv.push_back(timingJson);
+    }
+    rc = runOnServer(server, argv, log);
+  }
+  if (rc == kServerUnavailable || rc == -1) {
+    log.clear();
+    rc = runSubprocess(
+        {"limactl", "shell", vm, "--", "bash", "-lc",
+         std::string("cd '") + repoParent + "' && " + lock + "cs_python '" +
+             runner +
+             "' --artifact '" + art.artifactDir + "' --manifest '" +
+             art.manifestPath + "' --input-dir '" + inputDir +
+             "' --output-dir '" + outputDir + "' --work-dir '" + workDir +
+             "' --simfab-threads '" + threads + timingArg + "'"},
+        log);
+  }
   const double tRan = nowSeconds();
   if (rc != 0)
     return "simulator: run failed (exit " + std::to_string(rc) + "):\n" + log;

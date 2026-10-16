@@ -27,7 +27,10 @@ from pathlib import Path
 import numpy as np
 
 
-def main() -> int:
+def main(argv=None, t0=None) -> int:
+    """One run. `argv`: the command line (default sys.argv[1:]); `t0`: when
+    the run started (default this process's start of main), for the phase
+    times. simulator_server.py calls it in a forked child per request."""
     p = argparse.ArgumentParser()
     p.add_argument("--artifact", required=True,
                    help="cslc output directory (contains bin/, out.json, …)")
@@ -49,8 +52,8 @@ def main() -> int:
     p.add_argument("--simfab-threads", default="auto",
                    help="simulator worker threads, or 'auto' (default): 1 "
                         "on small fabrics, 4 on large ones (KNOWN_ISSUES §5)")
-    args = p.parse_args()
-    timing = Phases() if args.timing_out else None
+    args = p.parse_args(argv)
+    timing = Phases(t0) if args.timing_out else None
     threads = simfab_threads(args.simfab_threads, manifest_path=args.manifest)
     if threads:
         os.environ["CEREBRASHLO_SIMFAB_THREADS"] = str(threads)
@@ -163,12 +166,13 @@ class Phases:
     Apptainer + Python), imports (numpy, ...), import_sdk, read_inputs, load (SdkRuntime
     construct + load + run: the simulator starts), h2d, launch, d2h, stop."""
 
-    def __init__(self):
-        self.t = {"py_t0": round(_T_MAIN, 3)}
-        start = _process_start()
+    def __init__(self, t0=None):
+        self.t0 = _T_MAIN if t0 is None else t0
+        self.t = {"py_t0": round(self.t0, 3)}
+        start = _process_start() if t0 is None else None
         if start is not None:
-            self.t["startup"] = round(_T_MAIN - start, 3)
-        self.last = _T_MAIN
+            self.t["startup"] = round(self.t0 - start, 3)
+        self.last = self.t0
         self.mark("imports")
 
     def mark(self, name):
@@ -177,7 +181,7 @@ class Phases:
         self.last = now
 
     def write(self, path):
-        self.t["py_s"] = round(self.last - _T_MAIN, 3)
+        self.t["py_s"] = round(self.last - self.t0, 3)
         self.t["py_t1"] = round(self.last, 3)
         self.t.update(_sim_log_stats(Path("sim.log")))
         Path(path).write_text(json.dumps(self.t))

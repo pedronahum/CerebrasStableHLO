@@ -41,7 +41,10 @@
 #include <cstring>
 #include <csignal>
 #include <execinfo.h>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <sstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -4346,16 +4349,62 @@ std::string runBytecodeToTextUntimed(const char *bytecode, size_t n,
 
 // The helper is a fresh Python process per program; with
 // CEREBRASSTABLEHLO_TIMING_LOG set its wall time is logged (KNOWN_ISSUES §5).
+// Under the simulator backend the text is kept in the cslc cache's text/
+// directory, keyed by the bytecode and the helper script: a second run of
+// a program skips the 0.23 s helper process (KNOWN_ISSUES §5).
+std::string bytecodeTextCachePath(const char *bytecode, size_t n) {
+  namespace sim = cerebrasstablehlo::simulator;
+  if (!sim::backendEnabled()) return "";
+  const char *br = std::getenv("CEREBRASSTABLEHLO_BUILD_ROOT");
+  std::string root = sim::cacheRoot(
+      br ? br : "/Users/pedro/programming/CerebrasStableHLO/build");
+  std::string script = helperScript();
+  if (root.empty() || script.empty()) return "";
+  std::ifstream sf(script, std::ios::binary);
+  std::stringstream ss;
+  ss << sf.rdbuf();
+  return root + "/text/" +
+         sim::contentHash({"cerebrasstablehlo-text-cache-v1",
+                           std::string(bytecode, n), ss.str()}) +
+         ".mlir";
+}
+
 std::string runBytecodeToText(const char *bytecode, size_t n,
                               std::string &err) {
   const double t0 = cerebrasstablehlo::simulator::nowSeconds();
-  std::string text = runBytecodeToTextUntimed(bytecode, n, err);
+  const std::string cachePath = bytecodeTextCachePath(bytecode, n);
+  std::string text;
+  bool hit = false;
+  if (!cachePath.empty()) {
+    std::ifstream cf(cachePath, std::ios::binary);
+    if (cf) {
+      std::stringstream cs;
+      cs << cf.rdbuf();
+      text = cs.str();
+      hit = !text.empty();
+    }
+  }
+  if (!hit) {
+    text = runBytecodeToTextUntimed(bytecode, n, err);
+    if (!text.empty() && !cachePath.empty()) {
+      std::error_code ec;
+      std::filesystem::create_directories(
+          std::filesystem::path(cachePath).parent_path(), ec);
+      std::string tmp = cachePath + ".tmp_" + std::to_string(::getpid());
+      {
+        std::ofstream of(tmp, std::ios::binary);
+        of << text;
+      }
+      std::filesystem::rename(tmp, cachePath, ec);
+    }
+  }
   if (cerebrasstablehlo::simulator::timingEnabled()) {
     char buf[160];
     std::snprintf(buf, sizeof buf,
                   "{\"ev\":\"convert\",\"t\":%.3f,\"bytes\":%zu,"
-                  "\"total_s\":%.3f}",
-                  t0, n, cerebrasstablehlo::simulator::nowSeconds() - t0);
+                  "\"cache\":\"%s\",\"total_s\":%.3f}",
+                  t0, n, hit ? "hit" : "miss",
+                  cerebrasstablehlo::simulator::nowSeconds() - t0);
     cerebrasstablehlo::simulator::timingAppend(buf);
   }
   return text;
