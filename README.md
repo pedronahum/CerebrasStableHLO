@@ -56,8 +56,9 @@ tlaloc rows are from October 2026.
 | `jax.grad` (RMSNorm, MLP and others) | 10 / 10 on the simulator |
 | Flax probe (Linen and NNX: Dense, MLP, LayerNorm, RMSNorm, MHA, a tiny transformer block) | 9 / 9 |
 | Tiny GPT (2 layers) | end-to-end on the simulator |
-| tlaloc corpus (281 StableHLO programs) accepted by the importer | 271 |
+| tlaloc corpus (281 StableHLO programs) accepted by the importer | 270 (277 with `CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link`) |
 | tlaloc device suite on the simulator | 134 pass, 68 skip, 11 fail at the last full run; since then GatedDeltaOps (4 / 4) and BlockwisePagedAttention (4 pass, 1 skip) pass, which leaves MoeExperts, Qwen35MoeParity and CausalLmTraining |
+| Simulator time, tlaloc Linalg / BoundedTraining / Vmap (KNOWN_ISSUES §5) | 842 / 828 / 2232 s before the speed work; 191 / 209 / 428 s on a cold cache with `prewarm.sh`, 70 / 160 / 353 s warm |
 | lit | 31 / 31 |
 
 Every failure is a typed compile error naming the op or the limit; none

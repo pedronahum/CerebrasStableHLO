@@ -6,7 +6,7 @@ regularly. The evidence behind each item is in [KNOWN_ISSUES.md](KNOWN_ISSUES.md
 
 ## Where things stand
 
-- Importer: 271 of tlaloc's 281 StableHLO programs.
+- Importer: 270 of tlaloc's 281 StableHLO programs (277 under the link check).
 - tlaloc device suite on the simulator: 134 pass, 68 skip, 11 fail at the
   last full run (2026-10-13). Since then GatedDeltaOps (4/4, 4 h 10 min) and
   BlockwisePagedAttention (4 pass, 1 skip, 11 h) pass on SPMD groups.
