@@ -430,6 +430,13 @@ Where the time goes now (warm, server):
   program at most; prewarm hides it instead.
 - Launch is 0.08–0.09 s per execute with the server (5–7 s a class).
 
+Correctness: `regress.sh` with the final code (no server, so through
+`limactl`): every suite passes, 3,072 s, results identical to step 0's
+logs (pjrt_jax_simulator re-run alone: a concurrent experiment broke
+it, see "Parallel runs"). A last run of the three classes through the
+server with e50f101 (warm): Linalg 70 s, BoundedTraining 160 s, Vmap
+349 s, all passing.
+
 Left: cslc per program (prewarm only parallelizes it), the qr / eigh
 program's 13.6M cycles, BoundedTraining's 12M (both step 4). The cslc
 cache, `build/sim` (per-run compile and exec directories) and the memo
