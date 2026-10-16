@@ -454,6 +454,16 @@ static const bool gNoSeg = [] {
   const char *e = std::getenv("CEREBRASSTABLEHLO_SPMD_SEGMENTS");
   return e && std::string(e) == "0";
 }();
+/// Words up to which a rotation's block goes through the pipelined
+/// all-gather (sh_ag_*; its FIFO costs that many words per rank);
+/// CEREBRASSTABLEHLO_SPMD_PIPE_WORDS overrides it, 0 turns it off.
+static int64_t pipeMaxWords() {
+  static int64_t v = [] {
+    const char *e = std::getenv("CEREBRASSTABLEHLO_SPMD_PIPE_WORDS");
+    return e ? std::max<int64_t>(0, std::atoll(e)) : (int64_t)0;
+  }();
+  return v;
+}
 /// The index type, its unsigned twin, and the exported zero of that type.
 const char *ixT() { return gWideIdx ? "i32" : "i16"; }
 const char *uxT() { return gWideIdx ? "u32" : "u16"; }
@@ -2644,6 +2654,9 @@ private:
   /// The rotations' staging buffer (one round's block; rotations never
   /// overlap, so one buffer serves them all), and typed views of it.
   int64_t stgWords = 0;
+  /// The pipelined rotations' FIFO (xgq: the biggest block they send).
+  int64_t fifoWords = 0;
+  int rotCalls = 0;
   PV staging(const TT &t) {
     stgWords = std::max(stgWords, t.n * elemWords(t.et));
     PV v;
@@ -2656,7 +2669,7 @@ private:
 
 public:
   /// PE code bytes beyond the per-line estimate: the sh_rot helper.
-  int64_t extraCodeBytes() const { return needRot ? 1600 : 0; }
+  int64_t extraCodeBytes() const { return needRot ? 2400 : 0; }
 
 private:
   struct Bind {
@@ -5757,8 +5770,145 @@ void PeGen::rotate(const PV &src, const Plc &sp0, const std::vector<int64_t> &se
 /// staging stride, the destination's global extent). A round whose block
 /// lands nowhere in the destination is skipped by every rank. `comb`: 0
 /// copy, else the combine of rotateCall's table.
+///
+/// pipe: the rounds are one pipelined all-gather instead of one broadcast
+/// each (KNOWN_ISSUES §1). Every rank of the chain [lo, shi) posts, once,
+/// an asynchronous send from its FIFO (xgq) down the forward chain, pushes
+/// its own block into the FIFO and posts an asynchronous relay of the
+/// blocks of the ranks before it (forward chain into the FIFO): blocks
+/// flow down the chain back to back, highest source first, and no rank's
+/// main thread waits on a send. The chain's last rank receives them in
+/// that order and passes each back (the group's broadcast color when the
+/// chain is the whole group, else the backward chain, stored and passed
+/// on by each rank); every rank consumes them one by one in the same
+/// order. Every op a call posts is finished when the rank has consumed
+/// the last block (its own block and every relayed one came back first).
 static const char *kRotHelper = R"CSL(
-fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16, seg: i16) void {
+// Source rank s's digits: dv[k] = (s / place_k) % cnt_k, dr[k] = s % place_k.
+fn sh_dig@@PE@@(p: [*]i16, s: i16, dv: [*]i16, dr: [*]i16) void {
+  for (@range(i16, p[3] + sh_z)) |k| {
+    dv[k] = (s / p[4 + 4 * k]) % p[4 + 4 * k + 1];
+    dr[k] = s % p[4 + 4 * k];
+  }
+}
+
+// The digits of s + 1 from those of s (no division: the PE divides in
+// software, and the rounds' digit arithmetic was most of a round's cost).
+fn sh_inc@@PE@@(p: [*]i16, dv: [*]i16, dr: [*]i16) void {
+  for (@range(i16, p[3] + sh_z)) |k| {
+    dr[k] += 1;
+    if (dr[k] == p[4 + 4 * k]) {
+      dr[k] = 0;
+      dv[k] += 1;
+      if (dv[k] == p[4 + 4 * k + 1]) { dv[k] = 0; }
+    }
+  }
+}
+
+// A round whose block lands nowhere in the destination (every rank agrees);
+// dv: the source's digits (sh_dig).
+fn sh_skip@@PE@@(p: [*]i16, dv: [*]i16, seg: i16) bool {
+  const R = p[0];
+  const nd = p[3];
+  var skip = false;
+  for (@range(i16, nd + sh_z)) |k| {
+    if (p[4 + 4 * k + 3] == -1 and (seg == 0 or p[4 + 4 * k] < seg) and
+        dv[k] != 0) {
+      skip = true;
+    }
+  }
+  for (@range(i16, R + sh_z)) |d| {
+    const b = 4 + 4 * nd + 7 * d;
+    var sl: i16 = 0;
+    var sn: i16 = p[b];
+    for (@range(i16, nd + sh_z)) |k| {
+      if (p[4 + 4 * k + 3] == d) {
+        sl = dv[k] * p[4 + 4 * k + 2];
+        sn = p[b] - sl;
+        if (sn > p[4 + 4 * k + 2]) { sn = p[4 + 4 * k + 2]; }
+      }
+    }
+    const tl = sl + p[b + 1];
+    if (tl + sn <= 0 or tl >= p[b + 6] or sn <= 0) { skip = true; }
+  }
+  return skip;
+}
+
+//<pipe>
+// The forward half of the pipelined all-gather over the chain [.., e]:
+// this rank's block (own) and the nb blocks of the ranks before it go
+// down the chain through the FIFO, its own first; no wait on a send.
+fn sh_ag_start@@PE@@(src: [*]u32, n: i16, e: i16, own: bool, nb: i16) void {
+  if (grp_rank >= e) { return; }
+  var tot = nb * n;
+  if (own) { tot += n; }
+  if (tot == 0) { return; }
+  var fout = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = g_oq_e });
+  fout = @set_dsd_length(fout, @bitcast(u16, tot));
+  @mov32(fout, xgq@@PE@@, .{ .async = true, .ut_id = @get_ut_id(6) });
+  if (own) {
+    var msrc = @get_dsd(mem1d_dsd, .{ .base_address = &g_dummy, .extent = 1 });
+    msrc = @set_dsd_base_addr(msrc, src);
+    msrc = @set_dsd_length(msrc, @bitcast(u16, n));
+    @mov32(xgq@@PE@@, msrc);
+  }
+  if (nb > 0) {
+    var fin = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = g_iq_e });
+    fin = @set_dsd_length(fin, @bitcast(u16, nb * n));
+    @mov32(xgq@@PE@@, fin, .{ .async = true, .ut_id = @get_ut_id(5) });
+  }
+}
+
+// The all-gather's next block (source s) into dst on every rank of the
+// chain [lo, e]: e takes it from the forward chain (its own from src) and
+// sends it back, on the group's broadcast color (useb: the chain is the
+// whole group) or down the backward chain, each rank storing and passing
+// it on.
+fn sh_ag_next@@PE@@(src: [*]u32, s: i16, dst: [*]u32, n: i16, lo: i16, e: i16, useb: bool) void {
+  var mdst = @get_dsd(mem1d_dsd, .{ .base_address = &g_dummy, .extent = 1 });
+  mdst = @set_dsd_base_addr(mdst, dst);
+  mdst = @set_dsd_length(mdst, @bitcast(u16, n));
+  if (grp_rank == e) {
+    if (s == e) {
+      var msrc = @get_dsd(mem1d_dsd, .{ .base_address = &g_dummy, .extent = 1 });
+      msrc = @set_dsd_base_addr(msrc, src);
+      msrc = @set_dsd_length(msrc, @bitcast(u16, n));
+      @mov32(mdst, msrc);
+    } else {
+      var fin = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = g_iq_e });
+      fin = @set_dsd_length(fin, @bitcast(u16, n));
+      @mov32(mdst, fin);
+    }
+    if (lo < e) {
+      if (useb) {
+        var bout = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = g_oq_b });
+        bout = @set_dsd_length(bout, @bitcast(u16, n));
+        @mov32(bout, mdst);
+      } else {
+        var wout = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = g_oq_w });
+        wout = @set_dsd_length(wout, @bitcast(u16, n));
+        @mov32(wout, mdst);
+      }
+    }
+  } else if (useb) {
+    var bin = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = g_iq_b });
+    bin = @set_dsd_length(bin, @bitcast(u16, n));
+    @mov32(mdst, bin);
+  } else {
+    var win = @get_dsd(fabin_dsd, .{ .extent = 1, .input_queue = g_iq_w });
+    win = @set_dsd_length(win, @bitcast(u16, n));
+    @mov32(mdst, win);
+    if (grp_rank > lo) {
+      var wout = @get_dsd(fabout_dsd, .{ .extent = 1, .output_queue = g_oq_w });
+      wout = @set_dsd_length(wout, @bitcast(u16, n));
+      @mov32(wout, mdst);
+    }
+  }
+}
+
+//<nopipe>
+//</pipe>
+fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16, seg: i16, pipe0: bool) void {
   const R = p[0];
   const nd = p[3];
   var cnt = @zeros([6]i16);
@@ -5775,35 +5925,61 @@ fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16, seg
     shi = sh_seg@@PE@@(lo, seg, grp_size);
     hi = sh_seg@@PE@@(lo, shi - lo, p[1]);
   }
-  for (@range(i16, hi - lo + sh_z)) |j| {
-    const s = lo + j;
-    var skip = false;
-    for (@range(i16, nd + sh_z)) |k| {
-      if (p[4 + 4 * k + 3] == -1 and (seg == 0 or p[4 + 4 * k] < seg) and
-          (s / p[4 + 4 * k]) % p[4 + 4 * k + 1] != 0) {
-        skip = true;
+  var dv = @zeros([8]i16);
+  var dr = @zeros([8]i16);
+  sh_dig@@PE@@(p, lo, &dv, &dr);
+//<pipe>
+  // A one-rank group holds every block (grp_bcast copies src whatever the
+  // round): those rounds keep the plain path.
+  const pipe = pipe0 and grp_size > 1 and hi <= shi;
+  // The pipelined rounds' skips, one bit per source (j: s - lo).
+  var skm = @zeros([32]u16);
+  if (pipe) {
+    var own = false;
+    var nb: i16 = 0;
+    for (@range(i16, hi - lo + sh_z)) |j| {
+      const s = lo + j;
+      if (j > 0) { sh_inc@@PE@@(p, &dv, &dr); }
+      if (sh_skip@@PE@@(p, &dv, seg)) {
+        skm[j >> 4] |= @as(u16, 1) << @bitcast(u16, j & 15);
+      } else {
+        if (s < grp_rank) { nb += 1; }
+        if (s == grp_rank) { own = true; }
       }
     }
-    for (@range(i16, R + sh_z)) |d| {
-      const b = 4 + 4 * nd + 7 * d;
-      var sl: i16 = 0;
-      var sn: i16 = p[b];
-      for (@range(i16, nd + sh_z)) |k| {
-        if (p[4 + 4 * k + 3] == d) {
-          sl = ((s / p[4 + 4 * k]) % p[4 + 4 * k + 1]) * p[4 + 4 * k + 2];
-          sn = p[b] - sl;
-          if (sn > p[4 + 4 * k + 2]) { sn = p[4 + 4 * k + 2]; }
-        }
-      }
-      const tl = sl + p[b + 1];
-      if (tl + sn <= 0 or tl >= p[b + 6] or sn <= 0) { skip = true; }
+    sh_ag_start@@PE@@(src, p[2], shi - 1, own, nb);
+  }
+  for (@range(i16, hi - lo + sh_z)) |j| {
+    var s = lo + j;
+    var skip = false;
+    if (pipe) {
+      s = hi - 1 - j;
+      const q = s - lo;
+      skip = ((skm[q >> 4] >> @bitcast(u16, q & 15)) & 1) != 0;
+      if (!skip) { sh_dig@@PE@@(p, s, &dv, &dr); }
+    } else {
+      if (j > 0) { sh_inc@@PE@@(p, &dv, &dr); }
+      skip = sh_skip@@PE@@(p, &dv, seg);
     }
     if (!skip) {
+      if (pipe) {
+        sh_ag_next@@PE@@(src, s, stg, p[2], lo, shi - 1, seg == 0);
+      } else if (seg > 0) {
+        grp_bcast_seg(src, s, stg, p[2], lo, shi);
+      } else {
+        grp_bcast(src, s, stg, p[2]);
+      }
+//<nopipe>
+  for (@range(i16, hi - lo + sh_z)) |j| {
+    const s = lo + j;
+    if (j > 0) { sh_inc@@PE@@(p, &dv, &dr); }
+    if (!sh_skip@@PE@@(p, &dv, seg)) {
       if (seg > 0) {
         grp_bcast_seg(src, s, stg, p[2], lo, shi);
       } else {
         grp_bcast(src, s, stg, p[2]);
       }
+//</pipe>
       var ok = true;
       var db: i16 = 0;
       var sb: i16 = 0;
@@ -5817,7 +5993,7 @@ fn sh_rot@@PE@@(src: [*]u32, stg: [*]u32, dst: [*]u32, p: [*]i16, comb: i16, seg
           var sn: i16 = p[b];
           for (@range(i16, nd + sh_z)) |k| {
             if (p[4 + 4 * k + 3] == d) {
-              sl = ((s / p[4 + 4 * k]) % p[4 + 4 * k + 1]) * p[4 + 4 * k + 2];
+              sl = dv[k] * p[4 + 4 * k + 2];
               sn = p[b] - sl;
               if (sn > p[4 + 4 * k + 2]) { sn = p[4 + 4 * k + 2]; }
             }
@@ -5951,7 +6127,7 @@ bool PeGen::rotateCall(const PV &src, const Plc &sp0,
   dp.norm();
   size_t rank = sext.size();
   bool rounds = !sp.dg.empty();
-  if (!rounds || rank > 6 || elemWords(src.t.et) != 1 ||
+  if (!rounds || rank > 6 || sp.dg.size() > 8 || elemWords(src.t.et) != 1 ||
       elemWords(dst.t.et) != 1 || gWideIdx)
     return false;
   PV stg = staging(src.t);
@@ -6011,10 +6187,33 @@ bool PeGen::rotateCall(const PV &src, const Plc &sp0,
   for (size_t d = 0; d < rank; ++d)
     moving[d] = shift[d] != 0 || (d < rtShift.size() && !rtShift[d].empty());
   int64_t seg = segPrefix(sp, dp, moving);
+  // Pipelined rounds (sh_ag_*) when the block fits the FIFO and a chain's
+  // stream fits one fabric DSD's length.
+  // CEREBRASSTABLEHLO_SPMD_PIPE_KINDS (bits; default 3): 1 pipelines the
+  // whole-group rotations, 2 the segmented ones.
+  static const int pipeKinds = [] {
+    const char *e = std::getenv("CEREBRASSTABLEHLO_SPMD_PIPE_KINDS");
+    return e ? std::atoi(e) : 3;
+  }();
+  bool pipe = src.t.n <= pipeMaxWords() && grp * src.t.n <= 32000 &&
+              grp <= 512 && (pipeKinds & (seg > 0 ? 2 : 1));
+  {
+    // Debugging aid: CEREBRASSTABLEHLO_SPMD_PIPE_CALLS=a-b pipelines only
+    // the region's rotateCalls a..b-1 (in emission order).
+    static const char *e = std::getenv("CEREBRASSTABLEHLO_SPMD_PIPE_CALLS");
+    int idx = rotCalls++;
+    if (e) {
+      int a = 0, b = 0;
+      if (std::sscanf(e, "%d-%d", &a, &b) == 2 && (idx < a || idx >= b))
+        pipe = false;
+    }
+  }
+  if (pipe)
+    fifoWords = std::max(fifoWords, src.t.n);
   code += ind + "sh_rot@@PE@@(@ptrcast([*]u32, " + ptrOf(src) +
           "), @ptrcast([*]u32, " + ptrOf(stg) + "), @ptrcast([*]u32, " +
           ptrOf(dst) + "), &" + arr + ", " + std::to_string(kind) + ", " +
-          std::to_string(seg) + ");\n";
+          std::to_string(seg) + ", " + (pipe ? "true" : "false") + ");\n";
   needRot = true;
   return true;
 }
@@ -9453,8 +9652,19 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err,
 
   code = hdr + symInit + code;
   decls = symDecls + decls;
-  if (needRot)
-    decls += kRotHelper;
+  if (needRot) {
+    // Without pipelined rotations the helper drops their code: each
+    // //<pipe> A //<nopipe> B //</pipe> keeps B, else A.
+    std::string h = kRotHelper;
+    for (size_t a; (a = h.find("//<pipe>\n")) != std::string::npos;) {
+      size_t m = h.find("//<nopipe>\n", a), e = h.find("//</pipe>\n", m);
+      size_t ma = a + 9, mb = m + 11;
+      h = h.substr(0, a) +
+          (fifoWords > 0 ? h.substr(ma, m - ma) : h.substr(mb, e - mb)) +
+          h.substr(e + 10);
+    }
+    decls += h;
+  }
   if (needSeg || needRot)
     decls += "// min(lo + n, cap), at least lo: a segment's end.\n"
              "fn sh_seg@@PE@@(lo: i16, n: i16, cap: i16) i16 {\n"
@@ -9463,6 +9673,12 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err,
              "  if (e < lo) { e = lo; }\n"
              "  return e;\n"
              "}\n";
+  if (fifoWords > 0) {
+    decls += "var xgqb@@PE@@ = @zeros([if (pe_id == @@PE@@) " +
+                      std::to_string(fifoWords) + " else 1]u32);\n"
+             "const xgq@@PE@@ = @allocate_fifo(xgqb@@PE@@);\n";
+    dataBytes += fifoWords * 4;
+  }
   if (stgWords) {
     decls += "var xgsb@@PE@@ = @zeros([if (pe_id == @@PE@@) " +
              std::to_string(stgWords) + " else 1]u32);\n";
