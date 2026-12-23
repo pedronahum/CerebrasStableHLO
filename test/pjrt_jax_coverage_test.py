@@ -393,6 +393,12 @@ def main() -> int:
     wb = jnp.array(rng.standard_normal((3, 4, 1)).astype(np.float32))
     per_ex = jax.vmap(per_ex_loss)(xb, wb)
     check("vmap_multi_in_axes", per_ex.shape, (3,))
+    # Value check (P0-8): shape-only passed even when the batched compute
+    # was wrong; compare against a per-example numpy reference.
+    xb_np, wb_np = np.asarray(xb), np.asarray(wb)
+    vmap_ref = np.array([np.sum((xb_np[i] @ wb_np[i]) ** 2) for i in range(3)],
+                        dtype=np.float32)
+    check("vmap_multi_in_axes_values", per_ex, vmap_ref)
 
     print()
     if _FAILED:
