@@ -77,7 +77,7 @@ def main() -> int:
             failures += 1
             return
         ok = len(got) == len(want)
-        for g, w in zip(got, want):
+        for g, w in zip(got, want, strict=True):
             if g.shape != w.shape or g.dtype != w.dtype:
                 ok = False
             elif g.dtype.kind == "f":
@@ -86,7 +86,7 @@ def main() -> int:
                 ok &= bool(np.array_equal(g, w))
         print(f"  {'OK ' if ok else 'BAD'} {name} ({ranks} ranks)")
         if not ok:
-            for g, w in zip(got, want):
+            for g, w in zip(got, want, strict=True):
                 if g.shape != w.shape:
                     print(f"      shape {g.shape} vs {w.shape}")
                     continue

@@ -111,7 +111,7 @@ def main() -> int:
             f32(4, 2, 4, 3), f32(6, 2, 2, 2), f32(2, 5, 4, 2), f32(3, 2, 2, 3),
             f32(2, 3, 7), f32(2, 3, 3), f32(1, 2, 3, 4, 3), f32(2, 2, 2, 2, 2))
     got, want = both(convs, *args)
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         check(f"conv #{k} {np.shape(w)}", g, w, 1e-5)
 
     def iconv(x, w):
@@ -135,7 +135,7 @@ func.func public @main(%x: tensor<2x3x2x4xf32>, %w: tensor<3x2x3x2xf32>,
 }"""
     got, want = raw(rev, f32(2, 3, 2, 4), f32(3, 2, 3, 2), f32(1, 3, 6, 6),
                     f32(3, 2, 2, 2))
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         check(f"conv window_reversal #{k}", g, w, 1e-5)
 
     # --- reduce_window ------------------------------------------------------
@@ -165,7 +165,7 @@ func.func public @main(%x: tensor<2x3x2x4xf32>, %w: tensor<3x2x3x2xf32>,
     y = f32(5, 7)
     xi = rng.integers(-50, 50, (5, 4)).astype(np.int32)
     got, want = both(pools, x, xi, y)
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         check(f"reduce_window #{k} {np.shape(w)}", g, w, 1e-6)
 
     def argmax_window(v):
@@ -180,7 +180,7 @@ func.func public @main(%x: tensor<2x3x2x4xf32>, %w: tensor<3x2x3x2xf32>,
                                  body, (1, 3), (1, 2), ((0, 0), (1, 1)))
 
     got, want = both(argmax_window, f32(3, 8))
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         check(f"two-operand reduce_window #{k}", g, w, 0.0)
 
     print(f"\n{'ALL OK' if failures == 0 else f'{failures} FAILED'}")

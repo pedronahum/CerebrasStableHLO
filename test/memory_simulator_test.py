@@ -166,7 +166,7 @@ func.func public @main(%x: tensor<6xf32>) -> tensor<6xf32> {""" + loop_head + ""
     }
     for name, (text, args) in progs.items():
         got, want = raw(text, *args)
-        for k, (g, w) in enumerate(zip(got, want)):
+        for k, (g, w) in enumerate(zip(got, want, strict=True)):
             check(f"{name} [{k}]", g, w)
 
     print("\n--- elementwise into a dying host input ---")

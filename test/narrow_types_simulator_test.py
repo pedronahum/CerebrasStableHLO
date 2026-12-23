@@ -138,7 +138,7 @@ def main() -> int:
     got, want = both(arith, a, b, c)
     names = ["a*b+a", "a/(|b|+1)", "sqrt", "exp", "tanh", "max", "dot->f32",
              "dot bf16", "sum", "widen*3"]
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         check(f"bf16 {names[k]}", g, w, ulps=None if k in (5, 9) else 2,
               rtol=1e-6 if k == 6 else None)
 
@@ -146,7 +146,7 @@ def main() -> int:
     x8 = (rng.standard_normal(16) * 20).astype(f8)
     y8 = (rng.standard_normal(16) * 20).astype(f8)
     got, want = both(lambda x, y: (x + y, x * y, x - y), x8, y8)
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         check(f"f8E4M3FN arithmetic #{k} (NaN past 448)", g, w)
 
     # --- i8 / ui8 -----------------------------------------------------------
@@ -168,7 +168,7 @@ def main() -> int:
                 (a.astype(np.int32) * 1000).astype(np.int8))
 
     got, want = both(ints, i8a, i8b, u8a, u8b, sh)
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         check(f"int8 #{k} {np.asarray(w).dtype}", g, w)
 
     fl = np.array([1.7, -1.7, 127.4, 127.6, 128.0, 300.0, -129.0, -1000.0,
@@ -176,7 +176,7 @@ def main() -> int:
                   np.float32)
     got, want = both(lambda x: (x.astype(np.int8), x.astype(np.uint8),
                                 x.astype(bf16).astype(np.int8)), fl)
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         check(f"float -> int8 saturating #{k}", g, w)
 
     # --- bitcasts -----------------------------------------------------------

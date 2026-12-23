@@ -303,8 +303,8 @@ def main() -> int:
             continue
         ok = all(g.shape == w.shape and
                  np.allclose(g, w, rtol=1e-4, atol=1e-5)
-                 for g, w in zip(got, want))
-        d = max(float(np.max(np.abs(g - w))) for g, w in zip(got, want))
+                 for g, w in zip(got, want, strict=True))
+        d = max(float(np.max(np.abs(g - w))) for g, w in zip(got, want, strict=True))
         print(f"  {'OK ' if ok else 'BAD'} {ranks} ranks: max|diff| {d:.3g}")
         failures += not ok
     print("ALL OK" if failures == 0 else f"{failures} BAD")

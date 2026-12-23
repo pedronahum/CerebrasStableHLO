@@ -83,7 +83,7 @@ def main() -> int:
     got, want = run(gathers, table, ids, cube, pairs, itab)
     names = ["rows", "take clip", "take fill", "take axis 1", "2-d starts",
              "take_along_axis", "i32 rows", "i1 rows"]
-    for n, g, w in zip(names, got, want):
+    for n, g, w in zip(names, got, want, strict=True):
         check(n, g, w)
 
     # --- scatter ---------------------------------------------------------
@@ -112,7 +112,7 @@ def main() -> int:
     got, want = run(scatters, base, ids, upd, small, cube, pairs)
     names = ["add duplicates", "add drop OOB", "set", "max", "2-d add",
              "i32 histogram", "in place vs live alias"]
-    for n, g, w in zip(names, got, want):
+    for n, g, w in zip(names, got, want, strict=True):
         check(n, g, w, ulps=0.0 if n in ("set", "max", "i32 histogram") else 4.0)
 
     # --- dynamic_slice / dynamic_update_slice -----------------------------
@@ -134,7 +134,7 @@ def main() -> int:
     got, want = run(dyn, cube, starts, table)
     names = ["ds", "ds clamped", "ds 2-d", "dus", "dus clamped", "dus row",
              "dynamic index"]
-    for n, g, w in zip(names, got, want):
+    for n, g, w in zip(names, got, want, strict=True):
         check(n, g, w)
 
     # --- while (loop state on the PE) ---------------------------------------
@@ -167,7 +167,7 @@ def main() -> int:
     got, want = run(loops, cube, starts, table)
     names = ["ds/dus loop", "permuted state", "nested loops", "while value",
              "while count", "roll loop"]
-    for n, g, w in zip(names, got, want):
+    for n, g, w in zip(names, got, want, strict=True):
         check(n, g, w, ulps=0.0 if n in ("ds/dus loop", "while count") else 8.0)
 
     print(f"\n{'ALL OK' if failures == 0 else f'{failures} FAILED'}")

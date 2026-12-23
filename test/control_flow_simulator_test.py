@@ -67,7 +67,7 @@ def main() -> int:
 
     def check_all(names, got, want, ulps):
         assert len(names) == len(got), (len(names), len(got))
-        for n, g, w in zip(names, got, want):
+        for n, g, w in zip(names, got, want, strict=True):
             check(n, g, w, ulps.get(n, 0.0))
 
     rng = np.random.default_rng(3)
@@ -257,7 +257,7 @@ def main() -> int:
     got, want = run(factor, g)
     # Pivot choices must agree exactly; the factors to rounding.
     for nm_, gg, ww, tol in zip(["lu", "lu perm", "qr r", "qr q"], got, want,
-                                [1e-5, 0, 1e-5, 1e-5]):
+                                [1e-5, 0, 1e-5, 1e-5], strict=True):
         if tol == 0:
             check(nm_, gg, ww)
             continue
@@ -361,7 +361,7 @@ func.func public @main(%x: tensor<3x3xf32>) -> tensor<3x3xf32> {""" + loop_head 
     print("\n--- hand-written while loops ---")
     for name, text in progs.items():
         got, want = raw(text, *inputs[name])
-        for k, (g, w) in enumerate(zip(got, want)):
+        for k, (g, w) in enumerate(zip(got, want, strict=True)):
             check(f"{name} #{k}", g, w, 4.0)
 
     print(f"\n{'ALL OK' if failures == 0 else f'{failures} FAILED'}")

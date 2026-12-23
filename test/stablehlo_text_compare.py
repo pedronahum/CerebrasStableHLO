@@ -71,7 +71,7 @@ def main() -> int:
         print(f"BAD: output count differs: cerebrasstablehlo {len(got)} vs cpu {len(want)}")
         return 1
     bad = 0
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         if g.dtype.kind == 'f':
             d = float(np.max(np.abs(g.astype(np.float64) - w))) if g.size else 0.0
             r = d / max(float(np.max(np.abs(w))), 1e-30) if g.size else 0.0

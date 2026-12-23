@@ -33,10 +33,17 @@ def main() -> int:
     cpu = jax.devices("cpu")[0]
 
     def run(fn, *args):
+        nonlocal failures
         got = jax.jit(fn, device=wafer)(*args)
         want = jax.jit(fn, device=cpu)(*[jax.device_put(np.asarray(a), cpu)
                                          for a in args])
-        return ([np.asarray(g) for g in got], [np.asarray(w) for w in want])
+        g = [np.asarray(x) for x in got]
+        w = [np.asarray(x) for x in want]
+        if len(g) != len(w):
+            # A dropped/added output must not be hidden by a truncating zip.
+            print(f"  BAD output count: wafer {len(g)} vs cpu {len(w)}")
+            failures += 1
+        return g, w
 
     failures = 0
 
@@ -80,7 +87,7 @@ def main() -> int:
     names = ["max", "min", "add", "mul", "div", "neg", "abs", "sign",
              "floor", "ceil", "isfinite", "ne", "lt", "eq", "where", "rem",
              "clip", "atan2"]
-    for n, g, w in zip(names, got, want):
+    for n, g, w in zip(names, got, want, strict=True):
         check(n, g, w, ulps=4.0 if n == "atan2" else 0.0)
 
     xm = np.array([-3.0, -0.7, -1e-4, 0.0, 1e-6, 0.3, 0.9, 1.7, 5.0, 12.0],
@@ -98,7 +105,7 @@ def main() -> int:
     got, want = run(f32_math, xm)
     names = ["exp", "log", "sqrt", "rsqrt", "sin", "cos", "tan", "tanh",
              "logistic", "expm1", "log1p", "pow", "atan"]
-    for n, g, w in zip(names, got, want):
+    for n, g, w in zip(names, got, want, strict=True):
         check(n, g, w, ulps=8.0)
 
     # --- i32 / i1 ------------------------------------------------------
@@ -119,7 +126,7 @@ def main() -> int:
     names = ["add", "sub", "mul", "div", "rem", "max", "neg", "abs", "sign",
              "and", "or", "xor", "not", "shl", "shrl", "shra", "lt",
              "bool and", "bool or/not", "i32->f32"]
-    for n, g, w in zip(names, got, want):
+    for n, g, w in zip(names, got, want, strict=True):
         check(n, g, w)
 
     fc = np.array([2.9, -2.9, np.nan, 3e9, -3e9, np.inf, -0.0, 0.5],
@@ -133,7 +140,7 @@ def main() -> int:
     print("\n--- converts ---")
     got, want = run(converts, fc)
     for n, g, w in zip(["f32->i32", "f32->pred", "pred->f32", "bitcast"],
-                       got, want):
+                       got, want, strict=True):
         check(n, g, w)
 
     # --- shapes, reductions, contractions --------------------------------
@@ -157,7 +164,7 @@ def main() -> int:
     names = ["sum axes(0,2)", "max axis 1", "argmax", "any", "all",
              "batched dot", "transpose", "strided slice", "pad interior",
              "concatenate", "reverse", "iota", "rank-0 scalar"]
-    for n, g, w in zip(names, got, want):
+    for n, g, w in zip(names, got, want, strict=True):
         # (No a*s+b here: XLA:CPU contracts it into an FMA, the PE rounds
         # twice, and the two legitimately differ.)
         tol = {"sum axes(0,2)": 16.0, "batched dot": 16.0}.get(n, 0.0)

@@ -108,7 +108,7 @@ func.func public @main(%a: tensor<4x4xf32>, %b: tensor<2x3x3xf32>,
                              np.array([[-1.0]], np.float32)),
     }.items():
         got, want = raw(chol, *args)
-        for k, (g, w) in enumerate(zip(got, want)):
+        for k, (g, w) in enumerate(zip(got, want, strict=True)):
             check(f"cholesky {name} #{k}", g, w, 2e-6)
     # The unread triangle may hold anything.
     lo = """
@@ -119,7 +119,7 @@ func.func public @main(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>)
   return %0, %1 : tensor<4x4xf32>, tensor<4x4xf32>
 }"""
     got, want = raw(lo, poison(a, True, False), poison(a, False, False))
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         check(f"cholesky unread triangle NaN #{k}", g, w, 2e-6)
 
     # --- triangular_solve ---------------------------------------------------
@@ -149,7 +149,7 @@ func.func public @main(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>)
                 "\n  return " + ", ".join(v for v, _ in rets) + " : " +
                 ", ".join(t for _, t in rets) + "\n}")
         got, want = raw(text, *args)
-        for (ls, lo_, tr, u), g, w in zip(half, got, want):
+        for (ls, lo_, tr, u), g, w in zip(half, got, want, strict=True):
             check(f"left={ls} lower={lo_} {tr} unit={u}", g, w, 1e-5)
 
     # --- sort ---------------------------------------------------------------
@@ -172,7 +172,7 @@ func.func public @main(%a: tensor<4x4xf32>, %b: tensor<4x4xf32>)
     got = jax.jit(sorts, device=wafer)(x, keys, vals)
     want = jax.jit(sorts, device=cpu)(*[jax.device_put(v, cpu)
                                         for v in (x, keys, vals)])
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         g, w = np.asarray(g), np.asarray(w)
         ok = g.shape == w.shape and np.array_equal(
             g.view(np.uint32) if g.dtype == np.float32 else g,
@@ -194,7 +194,7 @@ func.func public @main(%x: tensor<3x8xf32>, %i: tensor<3x8xi32>)
     xs = rng.integers(-2, 3, (3, 8)).astype(np.float32)
     ids = np.tile(np.arange(8, dtype=np.int32), (3, 1))
     got, want = raw(desc, xs, ids)
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         check(f"descending FLOAT comparator with ties #{k}", g, w, 0.0)
 
     # --- f64 computed in f32 ------------------------------------------------
@@ -221,7 +221,7 @@ func.func public @main(%a: tensor<3x3xf64>, %b: tensor<3x2xf64>)
     a64 = spd(3).astype(np.float64)
     b64 = rng.standard_normal((3, 2))
     got, want = raw(f64prog, a64, b64)
-    for k, (g, w) in enumerate(zip(got, want)):
+    for k, (g, w) in enumerate(zip(got, want, strict=True)):
         check(f"f64 chain #{k}", g, w, 1e-5)
 
     big = """

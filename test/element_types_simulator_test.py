@@ -97,7 +97,7 @@ def main() -> int:
 
     def run(fn, names, *args, ulps=None):
         got, want = both(fn, *args)
-        for k, (g, w) in enumerate(zip(got, want)):
+        for k, (g, w) in enumerate(zip(got, want, strict=True)):
             check(names[k], g, w, ulps=ulps(k) if callable(ulps) else ulps)
 
     rng = np.random.default_rng(5)

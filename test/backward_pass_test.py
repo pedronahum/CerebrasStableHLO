@@ -72,11 +72,15 @@ def check(name: str, fn, *args, tol: float = 1e-4) -> None:
         failed += 1
         return
 
-    got_leaves, _ = jax.tree.flatten(got)
-    want_leaves, _ = jax.tree.flatten(want)
+    got_leaves, got_treedef = jax.tree.flatten(got)
+    want_leaves, want_treedef = jax.tree.flatten(want)
+    if got_treedef != want_treedef:
+        print(f"  FAIL  {name:42s}  treedef differs: {got_treedef} vs {want_treedef}")
+        failed += 1
+        return
     diffs = [
         float(np.abs(np.asarray(g) - np.asarray(w)).max())
-        for g, w in zip(got_leaves, want_leaves)
+        for g, w in zip(got_leaves, want_leaves, strict=True)
     ]
     max_diff = max(diffs)
     ok = max_diff < tol
