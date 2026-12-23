@@ -133,8 +133,10 @@ def code_bytes(elf: Path) -> int:
 
 def main() -> int:
     if shutil.which("limactl") is None:
-        print("  SKIP: no limactl (the cs_sdk VM runs cslc)")
-        return 0
+        print("  FAIL: no limactl — this suite compiles and runs CSL in the cs_sdk VM, "
+              "so nothing was checked (exit 2 = infrastructure missing, not a pass)",
+              file=sys.stderr)
+        return 2
     failures = 0
 
     def check(name, ok, detail=""):

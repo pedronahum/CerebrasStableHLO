@@ -54,7 +54,22 @@ def main() -> int:
         return [np.asarray(o) for o in outs]
 
     want = run(jax.devices("cpu")[0])
-    got = run(jax.devices()[0])
+    # Never compare against an unspecified default device: without the plugin that
+    # would be CPU-vs-CPU and every program would "pass".
+    try:
+        cdev = jax.devices("cerebrasstablehlo")[0]
+    except (RuntimeError, IndexError) as e:
+        print(f"no cerebrasstablehlo device ({e}) — refusing to compare CPU against CPU",
+              file=sys.stderr)
+        return 2
+    if cdev.platform != "cerebrasstablehlo":
+        print(f"expected platform 'cerebrasstablehlo', got '{cdev.platform}'",
+              file=sys.stderr)
+        return 2
+    got = run(cdev)
+    if len(got) != len(want):
+        print(f"BAD: output count differs: cerebrasstablehlo {len(got)} vs cpu {len(want)}")
+        return 1
     bad = 0
     for k, (g, w) in enumerate(zip(got, want)):
         if g.dtype.kind == 'f':

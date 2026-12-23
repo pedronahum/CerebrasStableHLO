@@ -51,7 +51,7 @@ except RuntimeError as e:
     sys.exit(1)
 
 
-passed = failed = 0
+passed = failed = skipped = 0
 
 
 def probe(name, model, x):
@@ -348,7 +348,8 @@ probe("Multi-output Dense + GELU",
 
 # -------------------- Flax NNX --------------------
 if nnx is None:
-    print("\n=== Flax NNX ===\n  flax.nnx not importable")
+    print("\n=== Flax NNX ===\n  SKIP: flax.nnx not importable — the NNX probes did NOT run")
+    skipped += 1
 else:
     print("\n=== Flax NNX ===")
 
@@ -392,5 +393,7 @@ else:
               jnp.zeros((4, 8), jnp.float32))
 
 
-print(f"\nflax probe: {passed} pass, {failed} fail")
-sys.exit(0 if failed == 0 else 1)
+print(f"\nflax probe: {passed} pass, {failed} fail, {skipped} skipped")
+if failed:
+    sys.exit(1)
+sys.exit(2 if skipped else 0)  # 2 = sections skipped: incomplete, not a clean pass

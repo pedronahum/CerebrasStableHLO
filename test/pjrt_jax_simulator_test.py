@@ -19,6 +19,7 @@ import numpy as np
 
 def main() -> int:
     os.environ["CEREBRASSTABLEHLO_BACKEND"] = "simulator"
+    skips = 0  # sections that did not run (missing optional dependency)
     # Import JAX AFTER the env var is set so the plugin sees it.
     import jax
     import jax.numpy as jnp
@@ -270,7 +271,8 @@ def main() -> int:
     try:
         from flax import nnx as _nnx
     except ImportError:
-        print("  (skipping — flax.nnx not importable)")
+        print("  SKIP: flax.nnx not importable — the NNX captured-constant checks did NOT run")
+        skips += 1
     else:
         cpu = jax.devices("cpu")[0]
         sim = jax.devices("cerebrasstablehlo")[0]
@@ -302,6 +304,10 @@ def main() -> int:
         finally:
             jax.config.update("jax_default_device", prev)
 
+    if skips:
+        print(f"\nINCOMPLETE: {skips} section(s) skipped (see SKIP lines above) — "
+              "exit 2, not a clean pass")
+        return 2
     print("\nALL OK — JAX → simulator end-to-end")
     return 0
 
