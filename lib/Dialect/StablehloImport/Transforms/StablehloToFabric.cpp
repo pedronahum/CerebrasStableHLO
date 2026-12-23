@@ -87,6 +87,50 @@ std::string extractRanked(mlir::Type t, std::vector<int64_t> &dims) {
   return "";
 }
 
+// Read a single-element f32 stablehlo.constant's value. Returns false if
+// `op` is not such a constant (wrong op, wrong element type, not exactly
+// one element) — matchers use this to verify absorbed constants against
+// the values the fused kernels hardcode, so a near-miss constant falls
+// through to the op-by-op / generic lowering instead of silently
+// miscompiling.
+static bool constF32Value(mlir::Operation *op, float &out) {
+  if (!op || op->getName().getStringRef() != "stablehlo.constant")
+    return false;
+  auto attr = op->getAttrOfType<mlir::DenseElementsAttr>("value");
+  if (!attr || attr.getNumElements() != 1 ||
+      !mlir::isa<mlir::FloatType>(attr.getElementType()))
+    return false;
+  out = (*attr.value_begin<llvm::APFloat>()).convertToFloat();
+  return true;
+}
+
+// True if `reduceOp`'s body is exactly one stablehlo.add over its two
+// block arguments followed by stablehlo.return — the reduction shape the
+// fused norm kernels assume. Anything else (another combiner, extra ops,
+// constants in the body) must not be absorbed into a fused kernel.
+static bool reduceBodyIsAdd(mlir::Operation *reduceOp) {
+  if (!reduceOp || reduceOp->getNumRegions() != 1) return false;
+  mlir::Region &r = reduceOp->getRegion(0);
+  if (!r.hasOneBlock()) return false;
+  mlir::Block &b = r.front();
+  if (b.getNumArguments() != 2) return false;
+  mlir::Operation *add = nullptr;
+  for (mlir::Operation &op : b) {
+    if (op.getName().getStringRef() == "stablehlo.return") continue;
+    if (add) return false;
+    add = &op;
+  }
+  if (!add || add->getName().getStringRef() != "stablehlo.add" ||
+      add->getNumOperands() != 2)
+    return false;
+  auto isArg = [&](mlir::Value v) {
+    auto ba = mlir::dyn_cast<mlir::BlockArgument>(v);
+    return ba && ba.getOwner() == &b;
+  };
+  return isArg(add->getOperand(0)) && isArg(add->getOperand(1)) &&
+         add->getOperand(0) != add->getOperand(1);
+}
+
 
 struct StablehloToFabricPass
     : public impl::StablehloToFabricBase<StablehloToFabricPass> {
@@ -529,6 +573,7 @@ struct StablehloToFabricPass
       std::string kernelName;            // "rmsnorm"
       std::string opKind;                // optional, for "activation": "relu" | ...
       std::optional<double> scalarVal;   // optional, baked into per-PE body
+      std::optional<double> epsVal;      // norm eps, forwarded as `eps` attr
       llvm::SmallVector<mlir::Value> operands;  // host inputs to the kernel
       std::vector<int64_t> resultDims;   // shape of the chain's result
       mlir::Operation *rootOp = nullptr; // the op whose result we replace
@@ -614,9 +659,23 @@ struct StablehloToFabricPass
         if (!gammaType || gammaType.getShape().size() != 1) continue;
         if (dimsAttr[0] != 1) continue;
         if (xType.getShape()[1] != gammaType.getShape()[0]) continue;
+        // The @rmsnorm kernel takes eps as an `eps` attribute (plumbed
+        // below) and bakes the divisor D from the shape; it assumes a
+        // sum-reduce with 0 init over the last axis. Verify the absorbed
+        // constants and body match — otherwise fall through so the
+        // op-by-op / generic lowering honors the program's actual values
+        // instead of silently miscomputing.
+        float epsV, nV, zeroV;
+        if (!constF32Value(epsConst, epsV)) continue;
+        if (!constF32Value(nConst, nV) ||
+            nV != (float)xType.getShape()[1])
+          continue;
+        if (!constF32Value(zeroConst, zeroV) || zeroV != 0.0f) continue;
+        if (!reduceBodyIsAdd(reduceOp)) continue;
 
         PatternMatch m;
         m.kernelName = "rmsnorm";
+        m.epsVal = (double)epsV;  // forwarded as the kernel's `eps` attr
         m.operands = {xVal, gammaArg};
         m.resultDims = {xType.getShape()[0], xType.getShape()[1]};
         m.rootOp = root;
@@ -662,12 +721,18 @@ struct StablehloToFabricPass
         if (!isOp(c, "stablehlo.constant")) return nullptr;
         return c;
       };
-      auto constApproxEq = [](mlir::Operation *c, double v) -> bool {
+      // Exact f32 equality against the constants the @gelu kernel bakes
+      // (SQRT_2_OVER_PI = 0.79788456f, GELU_C = 0.044715f, 0.5f, 1.0f —
+      // bit-identical to what JAX emits, verified). The old 1e-4 tolerance
+      // accepted near-miss constants that the kernel would compute with
+      // its own baked values — a silently wrong result. The element count
+      // is checked before dereferencing.
+      auto constExactEq = [](mlir::Operation *c, double v) -> bool {
         auto attr = c->getAttrOfType<mlir::DenseElementsAttr>("value");
-        if (!attr) return false;
+        if (!attr || attr.getNumElements() != 1) return false;
         if (!mlir::isa<mlir::FloatType>(attr.getElementType())) return false;
-        auto val = *attr.getValues<llvm::APFloat>().begin();
-        return std::fabs(val.convertToFloat() - (float)v) < 1e-4f;
+        float val = (*attr.value_begin<llvm::APFloat>()).convertToFloat();
+        return val == (float)v;
       };
 
       if (!isOp(root, "stablehlo.multiply")) return std::nullopt;
@@ -684,7 +749,7 @@ struct StablehloToFabricPass
         for (int s2 = 0; s2 < 2; ++s2) {
           mlir::Operation *halfBd =
               unwrapBdConst(mul15->getOperand(s2));
-          if (halfBd && constApproxEq(halfBd, 0.5)) {
+          if (halfBd && constExactEq(halfBd, 0.5)) {
             half = halfBd;
             addOnePlus = mul15->getOperand(1 - s2).getDefiningOp();
             break;
@@ -698,7 +763,7 @@ struct StablehloToFabricPass
         for (int s3 = 0; s3 < 2; ++s3) {
           mlir::Operation *oneBd =
               unwrapBdConst(addOnePlus->getOperand(s3));
-          if (oneBd && constApproxEq(oneBd, 1.0)) {
+          if (oneBd && constExactEq(oneBd, 1.0)) {
             one = oneBd;
             tanhOp = addOnePlus->getOperand(1 - s3).getDefiningOp();
             break;
@@ -713,7 +778,7 @@ struct StablehloToFabricPass
         mlir::Operation *addInner = nullptr;
         for (int s4 = 0; s4 < 2; ++s4) {
           mlir::Operation *bd = unwrapBdConst(mul8->getOperand(s4));
-          if (bd && constApproxEq(bd, 0.7978845608)) {
+          if (bd && constExactEq(bd, 0.7978845608)) {
             sqrtConst = bd;
             addInner = mul8->getOperand(1 - s4).getDefiningOp();
             break;
@@ -734,7 +799,7 @@ struct StablehloToFabricPass
         mlir::Operation *cube = nullptr;
         for (int s6 = 0; s6 < 2; ++s6) {
           mlir::Operation *bd = unwrapBdConst(mul4->getOperand(s6));
-          if (bd && constApproxEq(bd, 0.044715)) {
+          if (bd && constExactEq(bd, 0.044715)) {
             coefConst = bd;
             cube = mul4->getOperand(1 - s6).getDefiningOp();
             break;
@@ -1005,15 +1070,12 @@ struct StablehloToFabricPass
       if (kType.getShape()[1] != D) return std::nullopt;
       if (vType.getShape()[0] != Tk || vType.getShape()[1] != D)
         return std::nullopt;
-      // Check the scale const equals D (so the default 1/sqrt(D) is right).
+      // Check the scale const equals D exactly (so the default 1/sqrt(D)
+      // is right) — the old 1e-4 tolerance accepted near-miss scales the
+      // kernel would compute with its own baked value.
       {
-        auto valAttr =
-            dConst->getAttrOfType<mlir::DenseElementsAttr>("value");
-        if (!valAttr) return std::nullopt;
-        if (!mlir::isa<mlir::FloatType>(valAttr.getElementType()))
-          return std::nullopt;
-        auto v = *valAttr.getValues<llvm::APFloat>().begin();
-        if (std::fabs(v.convertToFloat() - (float)D) > 1e-4f)
+        float dV;
+        if (!constF32Value(dConst, dV) || dV != (float)D)
           return std::nullopt;
       }
 
@@ -1202,18 +1264,33 @@ struct StablehloToFabricPass
       if (gType.getShape()[0] != D || bType.getShape()[0] != D)
         return std::nullopt;
 
-      // D consts must equal D.
-      auto checkDConst = [&](mlir::Operation *c) -> bool {
-        auto v = c->getAttrOfType<mlir::DenseElementsAttr>("value");
-        if (!v) return false;
-        if (!mlir::isa<mlir::FloatType>(v.getElementType())) return false;
-        auto f = *v.getValues<llvm::APFloat>().begin();
-        return std::fabs(f.convertToFloat() - (float)D) < 1e-4f;
-      };
-      if (!checkDConst(dConst1) || !checkDConst(dConst2)) return std::nullopt;
+      // The @layernorm kernel bakes the divisor D from the shape and reads
+      // an `eps` attribute that nothing sets (so it defaults to 1e-5), and
+      // The @layernorm kernel takes eps as an `eps` attribute (plumbed
+      // below; it defaults to 1e-5 when absent) and bakes the divisor D
+      // from the shape. It assumes sum-reduces with 0 init over the last
+      // axis. Verify every absorbed constant and body exactly — a
+      // near-miss must fall through to the op-by-op / generic lowering,
+      // which honors the program's actual values, instead of silently
+      // miscomputing. (The old checkDConst used a 1e-4 tolerance and never
+      // looked at eps or the reduce inits.)
+      float epsV, d1V, d2V, sumInitV, sumSqInitV;
+      if (!constF32Value(epsConst, epsV))
+        return std::nullopt;
+      if (!constF32Value(dConst1, d1V) || d1V != (float)D)
+        return std::nullopt;
+      if (!constF32Value(dConst2, d2V) || d2V != (float)D)
+        return std::nullopt;
+      if (!constF32Value(reduceSumInit, sumInitV) || sumInitV != 0.0f)
+        return std::nullopt;
+      if (!constF32Value(sumSqInit, sumSqInitV) || sumSqInitV != 0.0f)
+        return std::nullopt;
+      if (!reduceBodyIsAdd(reduceSum) || !reduceBodyIsAdd(sumSq))
+        return std::nullopt;
 
       PatternMatch m;
       m.kernelName = "layernorm";
+      m.epsVal = (double)epsV;  // forwarded as the kernel's `eps` attr
       m.operands = {xVal, gammaArg, betaArg};
       m.resultDims = {N, D};
       m.rootOp = root;
@@ -1454,18 +1531,36 @@ struct StablehloToFabricPass
       if (gType.getShape()[0] != D || bType.getShape()[0] != D)
         return std::nullopt;
 
-      // Both D consts equal D.
-      auto checkD = [&](mlir::Operation *c) -> bool {
-        auto v = c->getAttrOfType<mlir::DenseElementsAttr>("value");
-        if (!v) return false;
-        if (!mlir::isa<mlir::FloatType>(v.getElementType())) return false;
-        auto f = *v.getValues<llvm::APFloat>().begin();
-        return std::fabs(f.convertToFloat() - (float)D) < 1e-4f;
-      };
-      if (!checkD(dConstMean) || !checkD(dConstSq)) return std::nullopt;
+      // The @layernorm kernel bakes the divisor D from the shape and reads
+      // an `eps` attribute that nothing sets (default 1e-5), and assumes
+      // sum-reduces with 0 init over the LAST axis. Verify every absorbed
+      // constant and body exactly — a near-miss must fall through to the
+      // op-by-op / generic lowering, which honors the program's actual
+      // values, instead of silently miscomputing. eps is plumbed to the
+      // kernel's `eps` attr below. (The old checkD used a 1e-4 tolerance
+      // and never looked at eps, the inits, or the bodies.)
+      float epsV, dMeanV, dSqV, sumXV, sumSqV, zeroV;
+      if (!constF32Value(epsConst, epsV))
+        return std::nullopt;
+      if (!constF32Value(dConstMean, dMeanV) || dMeanV != (float)D)
+        return std::nullopt;
+      if (!constF32Value(dConstSq, dSqV) || dSqV != (float)D)
+        return std::nullopt;
+      if (!constF32Value(sumXInit, sumXV) || sumXV != 0.0f)
+        return std::nullopt;
+      if (!constF32Value(sumSqInit, sumSqV) || sumSqV != 0.0f)
+        return std::nullopt;
+      if (!constF32Value(zeroConst, zeroV) || zeroV != 0.0f)
+        return std::nullopt;
+      int64_t lastDim = (int64_t)xType.getShape().size() - 1;
+      if (sumXDims[0] != lastDim || sumSqDims[0] != lastDim)
+        return std::nullopt;
+      if (!reduceBodyIsAdd(sumX) || !reduceBodyIsAdd(sumSq))
+        return std::nullopt;
 
       PatternMatch m;
       m.kernelName = "layernorm";
+      m.epsVal = (double)epsV;  // forwarded as the kernel's `eps` attr
       m.operands = {xVal, gammaArg, betaArg};
       m.resultDims.assign(xType.getShape().begin(), xType.getShape().end());
       m.rootOp = root;
@@ -1622,13 +1717,11 @@ struct StablehloToFabricPass
         if (!isOp(zeroBd, "stablehlo.broadcast_in_dim"))
           return std::nullopt;
         zeroConst = zeroBd->getOperand(0).getDefiningOp();
-        if (!isOp(zeroConst, "stablehlo.constant")) return std::nullopt;
-        auto v = zeroConst->getAttrOfType<mlir::DenseElementsAttr>("value");
-        if (!v) return std::nullopt;
-        if (!mlir::isa<mlir::FloatType>(v.getElementType()))
+        // The centering must subtract exactly 0 (the kernel does not
+        // center); a nonzero subtrahend would silently change the result.
+        float zeroV;
+        if (!constF32Value(zeroConst, zeroV) || zeroV != 0.0f)
           return std::nullopt;
-        auto f = *v.getValues<llvm::APFloat>().begin();
-        if (std::fabs(f.convertToFloat()) > 1e-7f) return std::nullopt;
       } else {
         // No centering chain — xMaybeCentered must equal xVal.
         if (xMaybeCentered != xVal) return std::nullopt;
@@ -1642,14 +1735,27 @@ struct StablehloToFabricPass
       int64_t D = xType.getShape().back();
       if (gType.getShape()[0] != D) return std::nullopt;
 
-      // D const equals D.
-      auto v = dConst->getAttrOfType<mlir::DenseElementsAttr>("value");
-      if (!v) return std::nullopt;
-      auto f = *v.getValues<llvm::APFloat>().begin();
-      if (std::fabs(f.convertToFloat() - (float)D) > 1e-4f) return std::nullopt;
+      // The @rmsnorm kernel hardcodes eps = 1e-5 and the divisor D (from
+      // the shape) and assumes a sum-reduce with 0 init over the LAST
+      // axis. Verify every absorbed constant and body exactly — a
+      // near-miss must fall through to the op-by-op / generic lowering,
+      // which honors the program's actual values, instead of silently
+      // miscomputing. eps is plumbed to the kernel's `eps` attr below.
+      // (The reduce init, body and axis were never checked; the D check
+      // used a 1e-4 tolerance.)
+      float epsV, dV, initV;
+      if (!constF32Value(epsConst, epsV))
+        return std::nullopt;
+      if (!constF32Value(dConst, dV) || dV != (float)D) return std::nullopt;
+      if (!constF32Value(sumSqInit, initV) || initV != 0.0f)
+        return std::nullopt;
+      if (sumSqDims[0] != (int64_t)xType.getShape().size() - 1)
+        return std::nullopt;
+      if (!reduceBodyIsAdd(sumSq)) return std::nullopt;
 
       PatternMatch m;
       m.kernelName = "rmsnorm";
+      m.epsVal = (double)epsV;  // forwarded as the kernel's `eps` attr
       m.operands = {xVal, gammaArg};
       m.resultDims.assign(xType.getShape().begin(), xType.getShape().end());
       m.rootOp = root;
@@ -1695,11 +1801,8 @@ struct StablehloToFabricPass
         return c;
       };
       auto checkOneConst = [&](mlir::Operation *c) -> bool {
-        auto v = c->getAttrOfType<mlir::DenseElementsAttr>("value");
-        if (!v) return false;
-        if (!mlir::isa<mlir::FloatType>(v.getElementType())) return false;
-        auto f = *v.getValues<llvm::APFloat>().begin();
-        return std::fabs(f.convertToFloat() - 1.0f) < 1e-6f;
+        float v;
+        return constF32Value(c, v) && v == 1.0f;
       };
 
       if (!isOp(root, "stablehlo.dot_general")) return std::nullopt;
@@ -1989,11 +2092,8 @@ struct StablehloToFabricPass
         if (!isOpName(bd, "stablehlo.broadcast_in_dim")) return false;
         mlir::Operation *c = bd->getOperand(0).getDefiningOp();
         if (!isOpName(c, "stablehlo.constant")) return false;
-        auto val = c->getAttrOfType<mlir::DenseElementsAttr>("value");
-        if (!val) return false;
-        if (!mlir::isa<mlir::FloatType>(val.getElementType())) return false;
-        auto f = *val.getValues<llvm::APFloat>().begin();
-        if (std::fabs(f.convertToFloat()) > 1e-7f) return false;
+        float zeroV;
+        if (!constF32Value(c, zeroV) || zeroV != 0.0f) return false;
         *bd_out = bd;
         *c_out = c;
         return true;
@@ -2037,11 +2137,8 @@ struct StablehloToFabricPass
         if (!isOpName(bd, "stablehlo.broadcast_in_dim")) return false;
         mlir::Operation *c = bd->getOperand(0).getDefiningOp();
         if (!isOpName(c, "stablehlo.constant")) return false;
-        auto val = c->getAttrOfType<mlir::DenseElementsAttr>("value");
-        if (!val) return false;
-        if (!mlir::isa<mlir::FloatType>(val.getElementType())) return false;
-        auto f = *val.getValues<llvm::APFloat>().begin();
-        if (std::fabs(f.convertToFloat() - expected) > 1e-6f) return false;
+        float got;
+        if (!constF32Value(c, got) || got != expected) return false;
         *bd_out = bd;
         *c_out = c;
         return true;
@@ -2591,17 +2688,18 @@ struct StablehloToFabricPass
       if (!isOpName(bdCmpZero, "stablehlo.broadcast_in_dim")) return std::nullopt;
       mlir::Operation *cmpZeroC = bdCmpZero->getOperand(0).getDefiningOp();
       if (!isOpName(cmpZeroC, "stablehlo.constant")) return std::nullopt;
+      // The kernel hardcodes the comparison against 0 on both sides; verify
+      // both constants are exactly 0.0 so a near-miss pattern (e.g. x > 5)
+      // falls through instead of silently miscompiling.
+      float cmpZeroV;
+      if (!constF32Value(cmpZeroC, cmpZeroV) || cmpZeroV != 0.0f)
+        return std::nullopt;
       if (!isOpName(bdFalse, "stablehlo.broadcast_in_dim")) return std::nullopt;
       mlir::Operation *falseC = bdFalse->getOperand(0).getDefiningOp();
       if (!isOpName(falseC, "stablehlo.constant")) return std::nullopt;
-      // Both constants should be 0.0; we don't strictly verify, but the
-      // CSL kernel hardcodes 0.0 on the else branch so a non-zero const
-      // here would silently miscompile. Spot-check the on_false side.
-      auto fAttr = falseC->getAttrOfType<mlir::DenseElementsAttr>("value");
-      if (fAttr && fAttr.getNumElements() == 1) {
-        double v = (*fAttr.value_begin<llvm::APFloat>()).convertToDouble();
-        if (v != 0.0) return std::nullopt;
-      }
+      float falseV;
+      if (!constF32Value(falseC, falseV) || falseV != 0.0f)
+        return std::nullopt;
       auto t = rankedF32(zV);
       if (!t) return std::nullopt;
       auto gt = rankedF32(gradV);
@@ -2638,6 +2736,17 @@ struct StablehloToFabricPass
       if (!isOpName(bdZero, "stablehlo.broadcast_in_dim")) return std::nullopt;
       mlir::Operation *zeroConst = bdZero->getOperand(0).getDefiningOp();
       if (!isOpName(zeroConst, "stablehlo.constant")) return std::nullopt;
+      // The fused kernel computes x >= 0 ? x : slope * x, so the comparison
+      // must be GE/GT against exactly 0 (JAX emits GE). Any other direction
+      // or compare constant would silently compute a different function.
+      auto dirAttr =
+          cmp->getAttrOfType<mlir::StringAttr>("comparison_direction");
+      if (!dirAttr || (dirAttr.getValue() != "GE" &&
+                       dirAttr.getValue() != "GT"))
+        return std::nullopt;
+      float zeroV;
+      if (!constF32Value(zeroConst, zeroV) || zeroV != 0.0f)
+        return std::nullopt;
       if (!isOpName(mul, "stablehlo.multiply")) return std::nullopt;
       // mul: one side is bd(slope), the other is x.
       mlir::Operation *bdSlope = nullptr;
@@ -2908,6 +3017,7 @@ struct StablehloToFabricPass
       std::string kernelName;
       std::string opKind;                // forwarded to fabric.kernel as `op_kind`
       std::optional<double> scalarVal;   // forwarded as `scalar_val` (f32 attr)
+      std::optional<double> epsVal;      // forwarded as `eps` (f32 attr)
       std::optional<int64_t> bcastMode;  // forwarded as `bcast_mode` (i64 attr)
       std::optional<llvm::SmallVector<int64_t>> transposePerm;
       std::optional<llvm::SmallVector<int64_t>> transposeInShape;
@@ -2974,6 +3084,7 @@ struct StablehloToFabricPass
         p.kernelName = m.kernelName;
         p.opKind = m.opKind;
         p.scalarVal = m.scalarVal;
+        p.epsVal = m.epsVal;
         p.resultDims = m.resultDims;
         p.kernelOperands.append(m.operands.begin(), m.operands.end());
         plan.push_back(std::move(p));
@@ -3242,40 +3353,90 @@ struct StablehloToFabricPass
       } else if (opName == "stablehlo.reduce") {
         // S4: standalone `stablehlo.reduce(x, init) { dim }` for the
         // sum/max/min kinds → `@reduce` with `reduce_kind`. Reduces the
-        // last axis of a rank-2 input to a rank-1 output. The init
-        // value must be a constant (we don't validate its value — JAX's
-        // 0.0 for sum, -inf for max, +inf for min are all assumed).
+        // last axis of a rank-≥2 input. The S1 walk's global pre-check
+        // already gates every op to static-shape f32 results (the @reduce
+        // kernel computes in f32), so what remains to verify here is what
+        // that pre-check cannot see: the kernel hardcodes the accumulation
+        // start and never receives the init operand, so the init must be
+        // the kind's identity (0.0 / -inf / +inf) and the body must be
+        // exactly one combiner over the two block arguments. Anything else
+        // is a typed error here — in `auto` mode the generic lowering then
+        // handles the program correctly — never a silently wrong result.
         if (op.getNumOperands() != 2 || op.getNumRegions() != 1) {
           op.emitError() << "--stablehlo-to-fabric: stablehlo.reduce "
                             "expects 2 operands and 1 body region";
           return mlir::failure();
         }
-        // Body must be a single binary op (add/maximum/minimum) followed
-        // by stablehlo.return.
+        // Body must be a single binary op (add/maximum/minimum) over the
+        // two block arguments, followed by stablehlo.return.
         mlir::Region &reduceBody = op.getRegion(0);
         if (!reduceBody.hasOneBlock()) {
           op.emitError() << "--stablehlo-to-fabric: reduce body must "
                             "have exactly one block";
           return mlir::failure();
         }
+        mlir::Block &body = reduceBody.front();
+        mlir::Operation *combiner = nullptr;
+        for (mlir::Operation &b : body) {
+          if (b.getName().getStringRef() == "stablehlo.return") continue;
+          if (combiner) {
+            op.emitError() << "--stablehlo-to-fabric: reduce body must be "
+                              "a single binary op followed by return";
+            return mlir::failure();
+          }
+          combiner = &b;
+        }
         std::string kind;
-        for (mlir::Operation &b : reduceBody.front()) {
-          if (b.getName().getStringRef() == "stablehlo.add")      kind = "sum";
-          else if (b.getName().getStringRef() == "stablehlo.maximum") kind = "max";
-          else if (b.getName().getStringRef() == "stablehlo.minimum") kind = "min";
+        if (combiner) {
+          llvm::StringRef cn = combiner->getName().getStringRef();
+          if (cn == "stablehlo.add")          kind = "sum";
+          else if (cn == "stablehlo.maximum") kind = "max";
+          else if (cn == "stablehlo.minimum") kind = "min";
         }
         if (kind.empty()) {
           op.emitError() << "--stablehlo-to-fabric: reduce body must be "
                             "add (sum) / maximum (max) / minimum (min)";
           return mlir::failure();
         }
-        // Init operand must be a constant we can ignore; the kernel
-        // uses the per-kind identity. Don't pass init to the kernel.
+        auto isBodyArg = [&](mlir::Value v) {
+          auto ba = mlir::dyn_cast<mlir::BlockArgument>(v);
+          return ba && ba.getOwner() == &body;
+        };
+        if (body.getNumArguments() != 2 || combiner->getNumOperands() != 2 ||
+            !isBodyArg(combiner->getOperand(0)) ||
+            !isBodyArg(combiner->getOperand(1)) ||
+            combiner->getOperand(0) == combiner->getOperand(1)) {
+          op.emitError() << "--stablehlo-to-fabric: reduce combiner must "
+                            "combine the two body block arguments";
+          return mlir::failure();
+        }
+        // Init operand must be a constant equal to the kind's identity:
+        // the kernel hardcodes the accumulation start and never receives
+        // init, so a non-identity init would silently compute wrong.
         auto initOp = op.getOperand(1).getDefiningOp();
         if (!initOp ||
             initOp->getName().getStringRef() != "stablehlo.constant") {
           op.emitError() << "--stablehlo-to-fabric: reduce init must be a "
                             "stablehlo.constant";
+          return mlir::failure();
+        }
+        auto initAttr =
+            initOp->getAttrOfType<mlir::DenseElementsAttr>("value");
+        bool identityOk = false;
+        if (initAttr && initAttr.getNumElements() == 1 &&
+            mlir::isa<mlir::FloatType>(initAttr.getElementType())) {
+          double v =
+              (*initAttr.value_begin<llvm::APFloat>()).convertToDouble();
+          if (kind == "sum")      identityOk = (v == 0.0);
+          else if (kind == "max") identityOk = std::isinf(v) && v < 0;
+          else                    identityOk = std::isinf(v) && v > 0;
+        }
+        if (!identityOk) {
+          op.emitError() << "--stablehlo-to-fabric: reduce init must be "
+                            "the "
+                         << kind
+                         << " identity (0.0 / -inf / +inf); other inits "
+                            "use the generic lowering";
           return mlir::failure();
         }
         auto dims = op.getAttrOfType<mlir::DenseI64ArrayAttr>("dimensions");
@@ -3558,6 +3719,8 @@ struct StablehloToFabricPass
         if (p.scalarVal.has_value())
           kernel->setAttr("scalar_val",
                           b.getF32FloatAttr((float)*p.scalarVal));
+        if (p.epsVal.has_value())
+          kernel->setAttr("eps", b.getF32FloatAttr((float)*p.epsVal));
         if (p.bcastMode.has_value())
           kernel->setAttr("bcast_mode", b.getI64IntegerAttr(*p.bcastMode));
         if (p.transposePerm.has_value())
