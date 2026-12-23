@@ -284,6 +284,16 @@ def main() -> int:
     key = jax.random.PRNGKey(0)
     n = jax.random.normal(key, (4,))
     check("random_normal_shape", n.shape, (4,))
+    # Regression (P0-16): ui32 mapped onto S32 and integer binops routed
+    # through double, so RNG outputs came back with the wrong (signed) dtype
+    # and duplicate values. Bit-exact value checks vs the CPU backend live in
+    # pjrt_integer_semantics_test.py; here we assert the dtype survives.
+    bits = np.asarray(jax.random.bits(key, (8,), dtype=jnp.uint32))
+    if bits.dtype != np.uint32:
+        print(f"  BAD random_bits_dtype: got {bits.dtype}, want uint32")
+        _FAILED.append("random_bits_dtype")
+    else:
+        print("  OK  random_bits_dtype")
 
     # --- 2D convolution with SAME padding (NHWC / HWIO) ---
     rng2 = np.random.default_rng(1)

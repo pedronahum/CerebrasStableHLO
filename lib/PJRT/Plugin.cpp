@@ -48,6 +48,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <sys/wait.h>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -1280,16 +1281,29 @@ PJRT_Error *pjrt_buffer_to_host_buffer(PJRT_Buffer_ToHostBuffer_Args *args) {
 
 // Convert an MLIR RankedTensorType element type into a PJRT_Buffer_Type.
 // Anything we can't map → INVALID, which the caller treats as a loud-fail.
+// Integer signedness must be preserved: `isInteger(w)` is width-only and
+// would map ui32/ui64 onto S32/S64, silently reinterpreting every unsigned
+// buffer (RNG keys, threefry state) as signed.
 PJRT_Buffer_Type mlirElementToPjrtType(mlir::Type t) {
   if (t.isF32()) return PJRT_Buffer_Type_F32;
   if (t.isF16()) return PJRT_Buffer_Type_F16;
   if (t.isBF16()) return PJRT_Buffer_Type_BF16;
   if (t.isF64()) return PJRT_Buffer_Type_F64;
-  if (t.isInteger(1)) return PJRT_Buffer_Type_PRED;
-  if (t.isInteger(8)) return PJRT_Buffer_Type_S8;
-  if (t.isInteger(16)) return PJRT_Buffer_Type_S16;
-  if (t.isInteger(32)) return PJRT_Buffer_Type_S32;
-  if (t.isInteger(64)) return PJRT_Buffer_Type_S64;
+  if (auto it = mlir::dyn_cast<mlir::IntegerType>(t)) {
+    unsigned w = it.getWidth();
+    if (w == 1) return PJRT_Buffer_Type_PRED;
+    // StableHLO spells signed integers signless (i32) and unsigned with a
+    // ui prefix (ui32); explicit siN is accepted too. Both signed spellings
+    // map to the S types.
+    bool uns = it.isUnsigned();
+    switch (w) {
+    case 8:  return uns ? PJRT_Buffer_Type_U8  : PJRT_Buffer_Type_S8;
+    case 16: return uns ? PJRT_Buffer_Type_U16 : PJRT_Buffer_Type_S16;
+    case 32: return uns ? PJRT_Buffer_Type_U32 : PJRT_Buffer_Type_S32;
+    case 64: return uns ? PJRT_Buffer_Type_U64 : PJRT_Buffer_Type_S64;
+    default: return PJRT_Buffer_Type_INVALID;
+    }
+  }
   return PJRT_Buffer_Type_INVALID;
 }
 
@@ -2417,10 +2431,10 @@ std::string lowerOp(mlir::Operation &op,
     if (in_elem != result_elem)
       return "@" + funcName + ": 'stablehlo.broadcast_in_dim' operand and "
              "result must share a dtype at " + locString(&op);
-    if (!isFloatLike(in_elem) && in_elem != PJRT_Buffer_Type_PRED &&
-        in_elem != PJRT_Buffer_Type_S32 && in_elem != PJRT_Buffer_Type_S64)
+    if (!isFloatLike(in_elem) && !isIntegerLike(in_elem) &&
+        in_elem != PJRT_Buffer_Type_PRED)
       return "@" + funcName + ": 'stablehlo.broadcast_in_dim' v1 supports "
-             "F32/F64/F16/BF16/S32/S64/PRED at " + locString(&op);
+             "float/integer/PRED at " + locString(&op);
     // Read broadcast_dimensions. StableHLO uses DenseI64ArrayAttr
     // (`array<i64: ...>`). Length must equal operand rank.
     auto bdAttr = op.getAttrOfType<mlir::DenseI64ArrayAttr>(
@@ -2470,20 +2484,21 @@ std::string lowerOp(mlir::Operation &op,
       return "@" + funcName + ": 'stablehlo.convert' must preserve shape "
              "(operand " + std::to_string(in_dims.size()) + "d vs result " +
              std::to_string(result_dims.size()) + "d) at " + locString(&op);
-    // Restrict both sides to the set the generic read/write helpers handle.
+    // Restrict both sides to the set the executors handle: int↔int (incl.
+    // PRED) goes through the native bit-exact path (execConvertInt), anything
+    // involving a float through the double-routed helpers, which cover every
+    // float and integer dtype.
     auto supported = [](PJRT_Buffer_Type t) {
-      return t == PJRT_Buffer_Type_F32 || t == PJRT_Buffer_Type_F64 ||
-             t == PJRT_Buffer_Type_F16 || t == PJRT_Buffer_Type_BF16 ||
-             t == PJRT_Buffer_Type_S32 || t == PJRT_Buffer_Type_S64 ||
+      return isFloatLike(t) || isIntegerLike(t) ||
              t == PJRT_Buffer_Type_PRED;
     };
     if (!supported(in_elem))
       return "@" + funcName + ": 'stablehlo.convert' operand dtype "
-             "unsupported (v1: F32/F64/F16/BF16/S32/S64/PRED) at " +
+             "unsupported (v1: float/integer/PRED) at " +
              locString(&op);
     if (!supported(result_elem))
       return "@" + funcName + ": 'stablehlo.convert' result dtype "
-             "unsupported (v1: F32/F64/F16/BF16/S32/S64/PRED) at " +
+             "unsupported (v1: float/integer/PRED) at " +
              locString(&op);
     // No extra state on the instruction — the executor reads source dtype
     // from ssa_view[operand].element_type and writes ins.elem_type.
@@ -2744,11 +2759,9 @@ std::string lowerOp(mlir::Operation &op,
     if (op.getNumOperands() != 0)
       return "@" + funcName + ": 'stablehlo.iota' expects 0 operands, got " +
              std::to_string(op.getNumOperands()) + " at " + locString(&op);
-    if (!isFloatLike(result_elem) &&
-        result_elem != PJRT_Buffer_Type_S32 &&
-        result_elem != PJRT_Buffer_Type_S64)
-      return "@" + funcName + ": 'stablehlo.iota' v1 supports float/S32/"
-             "S64 result types (got PJRT id " +
+    if (!isFloatLike(result_elem) && !isIntegerLike(result_elem))
+      return "@" + funcName + ": 'stablehlo.iota' v1 supports float/integer "
+             "result types (got PJRT id " +
              std::to_string(result_elem) + ") at " + locString(&op);
     auto axisAttr = op.getAttrOfType<mlir::IntegerAttr>("iota_dimension");
     if (!axisAttr)
@@ -2767,11 +2780,10 @@ std::string lowerOp(mlir::Operation &op,
       return "@" + funcName + ": 'stablehlo.concatenate' expects 2+ "
              "operands, got " + std::to_string(op.getNumOperands()) + " at " +
              locString(&op);
-    if (!isFloatLike(result_elem) && result_elem != PJRT_Buffer_Type_PRED &&
-        result_elem != PJRT_Buffer_Type_S32 &&
-        result_elem != PJRT_Buffer_Type_S64)
-      return "@" + funcName + ": 'stablehlo.concatenate' v1 supports float/"
-             "PRED/S32/S64 result types at " + locString(&op);
+    if (!isFloatLike(result_elem) && !isIntegerLike(result_elem) &&
+        result_elem != PJRT_Buffer_Type_PRED)
+      return "@" + funcName + ": 'stablehlo.concatenate' v1 supports "
+             "float/integer/PRED result types at " + locString(&op);
     auto dimAttr = op.getAttrOfType<mlir::IntegerAttr>("dimension");
     if (!dimAttr)
       return "@" + funcName + ": 'stablehlo.concatenate' missing required "
@@ -2951,10 +2963,10 @@ std::string lowerOp(mlir::Operation &op,
     if (in_elem != result_elem || pv_elem != result_elem)
       return "@" + funcName + ": 'stablehlo.pad' input/padding_value/result "
              "must share one dtype at " + locString(&op);
-    if (!isFloatLike(in_elem) && in_elem != PJRT_Buffer_Type_PRED &&
-        in_elem != PJRT_Buffer_Type_S32 && in_elem != PJRT_Buffer_Type_S64)
-      return "@" + funcName + ": 'stablehlo.pad' v1 supports float/PRED/"
-             "S32/S64 at " + locString(&op);
+    if (!isFloatLike(in_elem) && !isIntegerLike(in_elem) &&
+        in_elem != PJRT_Buffer_Type_PRED)
+      return "@" + funcName + ": 'stablehlo.pad' v1 supports "
+             "float/integer/PRED at " + locString(&op);
     if (!pv_dims.empty())
       return "@" + funcName + ": 'stablehlo.pad' padding_value must be a "
              "scalar (rank 0) at " + locString(&op);
@@ -3010,10 +3022,10 @@ std::string lowerOp(mlir::Operation &op,
     if (in_elem != result_elem)
       return "@" + funcName + ": 'stablehlo.dynamic_slice' input/result "
              "must share a dtype at " + locString(&op);
-    if (!isFloatLike(in_elem) && in_elem != PJRT_Buffer_Type_PRED &&
-        in_elem != PJRT_Buffer_Type_S32 && in_elem != PJRT_Buffer_Type_S64)
+    if (!isFloatLike(in_elem) && !isIntegerLike(in_elem) &&
+        in_elem != PJRT_Buffer_Type_PRED)
       return "@" + funcName + ": 'stablehlo.dynamic_slice' v1 supports "
-             "float/PRED/S32/S64 at " + locString(&op);
+             "float/integer/PRED at " + locString(&op);
     int64_t R = (int64_t)in_dims.size();
     if (op.getNumOperands() != (unsigned)(R + 1))
       return "@" + funcName + ": 'stablehlo.dynamic_slice' expects 1 + R = " +
@@ -3075,10 +3087,10 @@ std::string lowerOp(mlir::Operation &op,
     if (in_elem != result_elem || up_elem != result_elem)
       return "@" + funcName + ": 'stablehlo.dynamic_update_slice' input/"
              "update/result must share a dtype at " + locString(&op);
-    if (!isFloatLike(in_elem) && in_elem != PJRT_Buffer_Type_PRED &&
-        in_elem != PJRT_Buffer_Type_S32 && in_elem != PJRT_Buffer_Type_S64)
+    if (!isFloatLike(in_elem) && !isIntegerLike(in_elem) &&
+        in_elem != PJRT_Buffer_Type_PRED)
       return "@" + funcName + ": 'stablehlo.dynamic_update_slice' v1 "
-             "supports float/PRED/S32/S64 at " + locString(&op);
+             "supports float/integer/PRED at " + locString(&op);
     if (in_dims != result_dims)
       return "@" + funcName + ": 'stablehlo.dynamic_update_slice' result "
              "shape must equal input shape at " + locString(&op);
@@ -3132,11 +3144,10 @@ std::string lowerOp(mlir::Operation &op,
     if (operand_elem != result_elem)
       return "@" + funcName + ": 'stablehlo.gather' operand and result must "
              "share a dtype at " + locString(&op);
-    if (!isFloatLike(operand_elem) && operand_elem != PJRT_Buffer_Type_PRED &&
-        operand_elem != PJRT_Buffer_Type_S32 &&
-        operand_elem != PJRT_Buffer_Type_S64)
-      return "@" + funcName + ": 'stablehlo.gather' v1 supports float/PRED/"
-             "S32/S64 at " + locString(&op);
+    if (!isFloatLike(operand_elem) && !isIntegerLike(operand_elem) &&
+        operand_elem != PJRT_Buffer_Type_PRED)
+      return "@" + funcName + ": 'stablehlo.gather' v1 supports "
+             "float/integer/PRED at " + locString(&op);
     if (idx_elem != PJRT_Buffer_Type_S32 && idx_elem != PJRT_Buffer_Type_S64)
       return "@" + funcName + ": 'stablehlo.gather' start_indices must be "
              "i32 or i64 at " + locString(&op);
@@ -3460,10 +3471,10 @@ std::string lowerOp(mlir::Operation &op,
     if (in_elem != result_elem || up_elem != result_elem)
       return "@" + funcName + ": 'stablehlo.scatter' input/updates/result "
              "must share one dtype at " + locString(&op);
-    if (!isFloatLike(in_elem) && in_elem != PJRT_Buffer_Type_PRED &&
-        in_elem != PJRT_Buffer_Type_S32 && in_elem != PJRT_Buffer_Type_S64)
-      return "@" + funcName + ": 'stablehlo.scatter' v1 supports float/"
-             "PRED/S32/S64 at " + locString(&op);
+    if (!isFloatLike(in_elem) && !isIntegerLike(in_elem) &&
+        in_elem != PJRT_Buffer_Type_PRED)
+      return "@" + funcName + ": 'stablehlo.scatter' v1 supports "
+             "float/integer/PRED at " + locString(&op);
     if (si_elem != PJRT_Buffer_Type_S32 && si_elem != PJRT_Buffer_Type_S64)
       return "@" + funcName + ": 'stablehlo.scatter' scatter_indices must be "
              "i32 or i64 at " + locString(&op);
@@ -4180,10 +4191,10 @@ std::string lowerOp(mlir::Operation &op,
         return "@" + funcName + ": '" + op_name.str() + "' operand: " + err +
                " at " + locString(&op);
     }
-    if (!isFloatLike(opT0) && opT0 != PJRT_Buffer_Type_S32 &&
-        opT0 != PJRT_Buffer_Type_S64 && opT0 != PJRT_Buffer_Type_PRED)
-      return "@" + funcName + ": 'stablehlo.compare' v1 supports float/"
-             "S32/S64/PRED operands (got PJRT id " +
+    if (!isFloatLike(opT0) && !isIntegerLike(opT0) &&
+        opT0 != PJRT_Buffer_Type_PRED)
+      return "@" + funcName + ": 'stablehlo.compare' v1 supports "
+             "float/integer/PRED operands (got PJRT id " +
              std::to_string(opT0) + ") at " + locString(&op);
     for (mlir::Value operand : op.getOperands()) {
       std::vector<int64_t> opDims;
@@ -5276,6 +5287,248 @@ void execConvert(const BufferImpl &src, BufferImpl &dst) {
   }
 }
 
+//===----------------------------------------------------------------------===//
+// Native typed integer kernels.
+//
+// Integer arithmetic must not route through double (execBinaryFloat and
+// friends): wrapping add/mul on ui32/ui64 — the threefry2x32 RNG is the
+// prominent user — loses all precision above 2^53, signed overflow routed
+// through double is UB, and ui64 values lose their low bits on the way
+// back. These kernels operate on the raw element type instead.
+//
+// Semantics mirror XLA CPU (verified empirically against jax 0.10) and the
+// CSL prelude helpers in GenericLowering.cpp (sh_divi/sh_remi):
+//   - add/sub/mul/negate: two's-complement wrapping
+//   - divide: truncating toward zero; divisor 0 → all-ones (-1 bit pattern,
+//     for signed and unsigned alike); INT_MIN / -1 → INT_MIN (wrapping)
+//   - remainder: sign follows the dividend; divisor 0 → dividend;
+//     INT_MIN % -1 → 0
+//   - maximum/minimum/compare: native typed comparison (full ui64 range)
+//   - convert int↔int (and PRED↔int): modular narrowing, sign/zero
+//     extension on widening per the source signedness
+// Integer power and atan2 deliberately stay on the double path: atan2 on
+// integers is not valid StableHLO, and integer power through double is
+// exact for |result| < 2^53 (JAX also rejects negative integer exponents
+// at trace time).
+//===----------------------------------------------------------------------===//
+
+// Bit-preserving unsigned→signed store. C++17 leaves out-of-range unsigned
+// → signed conversion implementation-defined; memcpy makes the two's-
+// complement bit pattern explicit and portable.
+template <typename T>
+T intFromBits(typename std::make_unsigned<T>::type v) {
+  T r;
+  static_assert(sizeof(r) == sizeof(v), "width mismatch");
+  std::memcpy(&r, &v, sizeof(r));
+  return r;
+}
+
+template <typename T>
+void execBinaryIntTyped(const BufferImpl &a, const BufferImpl &b,
+                        BufferImpl &out, HostOp kind) {
+  size_t n = elementCount(out.dims);
+  out.data.assign(n * sizeof(T), 0);
+  const T *pa = reinterpret_cast<const T *>(a.data.data());
+  const T *pb = reinterpret_cast<const T *>(b.data.data());
+  T *po = reinterpret_cast<T *>(out.data.data());
+  using U = typename std::make_unsigned<T>::type;
+  constexpr bool kSigned = std::is_signed<T>::value;
+  for (size_t i = 0; i < n; ++i) {
+    T x = pa[i], y = pb[i];
+    switch (kind) {
+    case HostOp::Add:
+      po[i] = intFromBits<T>((U)x + (U)y);
+      break;
+    case HostOp::Subtract:
+      po[i] = intFromBits<T>((U)x - (U)y);
+      break;
+    case HostOp::Multiply:
+      po[i] = intFromBits<T>((U)x * (U)y);
+      break;
+    case HostOp::Maximum:
+      po[i] = x > y ? x : y;
+      break;
+    case HostOp::Minimum:
+      po[i] = x < y ? x : y;
+      break;
+    case HostOp::Divide:
+      if (y == 0) {
+        po[i] = intFromBits<T>(~(U)0);  // all-ones, signed or unsigned
+      } else if constexpr (kSigned) {
+        if (y == (T)-1)
+          po[i] = intFromBits<T>((U)0 - (U)x);  // INT_MIN / -1 wraps
+        else
+          po[i] = x / y;  // truncating; INT_MIN / -1 excluded above
+      } else {
+        po[i] = x / y;
+      }
+      break;
+    case HostOp::Remainder:
+      if (y == 0) {
+        po[i] = x;
+      } else if constexpr (kSigned) {
+        if (y == (T)-1)
+          po[i] = 0;  // INT_MIN % -1
+        else
+          po[i] = x % y;  // sign follows dividend
+      } else {
+        po[i] = x % y;
+      }
+      break;
+    default:
+      // Unreachable: the dispatcher only routes the kinds above here.
+      po[i] = 0;
+      break;
+    }
+  }
+}
+
+void execBinaryInt(const BufferImpl &a, const BufferImpl &b, BufferImpl &out,
+                   HostOp kind) {
+  switch (out.element_type) {
+  case PJRT_Buffer_Type_S8:  execBinaryIntTyped<int8_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_U8:  execBinaryIntTyped<uint8_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_S16: execBinaryIntTyped<int16_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_U16: execBinaryIntTyped<uint16_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_S32: execBinaryIntTyped<int32_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_U32: execBinaryIntTyped<uint32_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_S64: execBinaryIntTyped<int64_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_U64: execBinaryIntTyped<uint64_t>(a, b, out, kind); break;
+  default: break;  // unreachable: dispatcher checks isIntegerLike
+  }
+}
+
+template <typename T>
+void execUnaryIntTyped(const BufferImpl &a, BufferImpl &out, HostOp kind) {
+  size_t n = elementCount(out.dims);
+  out.data.assign(n * sizeof(T), 0);
+  const T *pa = reinterpret_cast<const T *>(a.data.data());
+  T *po = reinterpret_cast<T *>(out.data.data());
+  using U = typename std::make_unsigned<T>::type;
+  constexpr bool kSigned = std::is_signed<T>::value;
+  for (size_t i = 0; i < n; ++i) {
+    T x = pa[i];
+    switch (kind) {
+    case HostOp::Negate:
+      po[i] = intFromBits<T>((U)0 - (U)x);  // wrapping
+      break;
+    case HostOp::Abs:
+      if constexpr (kSigned)
+        // abs(INT_MIN) wraps to INT_MIN, matching XLA.
+        po[i] = x < 0 ? intFromBits<T>((U)0 - (U)x) : x;
+      else
+        po[i] = x;
+      break;
+    case HostOp::Sign:
+      if constexpr (kSigned)
+        po[i] = (T)((x > 0) - (x < 0));
+      else
+        po[i] = (T)(x > 0 ? 1 : 0);
+      break;
+    default:
+      po[i] = x;  // unreachable
+      break;
+    }
+  }
+}
+
+void execUnaryInt(const BufferImpl &a, BufferImpl &out, HostOp kind) {
+  switch (out.element_type) {
+  case PJRT_Buffer_Type_S8:  execUnaryIntTyped<int8_t>(a, out, kind); break;
+  case PJRT_Buffer_Type_U8:  execUnaryIntTyped<uint8_t>(a, out, kind); break;
+  case PJRT_Buffer_Type_S16: execUnaryIntTyped<int16_t>(a, out, kind); break;
+  case PJRT_Buffer_Type_U16: execUnaryIntTyped<uint16_t>(a, out, kind); break;
+  case PJRT_Buffer_Type_S32: execUnaryIntTyped<int32_t>(a, out, kind); break;
+  case PJRT_Buffer_Type_U32: execUnaryIntTyped<uint32_t>(a, out, kind); break;
+  case PJRT_Buffer_Type_S64: execUnaryIntTyped<int64_t>(a, out, kind); break;
+  case PJRT_Buffer_Type_U64: execUnaryIntTyped<uint64_t>(a, out, kind); break;
+  default: break;  // unreachable
+  }
+}
+
+template <typename T>
+void execCompareIntTyped(const BufferImpl &a, const BufferImpl &b,
+                         BufferImpl &out, HostOp kind) {
+  size_t n = elementCount(out.dims);
+  out.data.assign(n, 0);  // PRED = 1 byte
+  uint8_t *po = out.data.data();
+  const T *pa = reinterpret_cast<const T *>(a.data.data());
+  const T *pb = reinterpret_cast<const T *>(b.data.data());
+  for (size_t i = 0; i < n; ++i) {
+    switch (kind) {
+    case HostOp::CompareEq: po[i] = pa[i] == pb[i] ? 1 : 0; break;
+    case HostOp::CompareNe: po[i] = pa[i] != pb[i] ? 1 : 0; break;
+    case HostOp::CompareLt: po[i] = pa[i] < pb[i] ? 1 : 0; break;
+    case HostOp::CompareLe: po[i] = pa[i] <= pb[i] ? 1 : 0; break;
+    case HostOp::CompareGt: po[i] = pa[i] > pb[i] ? 1 : 0; break;
+    case HostOp::CompareGe: po[i] = pa[i] >= pb[i] ? 1 : 0; break;
+    default: break;  // unreachable
+    }
+  }
+}
+
+void execCompareInt(const BufferImpl &a, const BufferImpl &b, BufferImpl &out,
+                    HostOp kind) {
+  // Operands share one dtype (validator enforces); the result is PRED.
+  switch (a.element_type) {
+  case PJRT_Buffer_Type_S8:  execCompareIntTyped<int8_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_U8:  execCompareIntTyped<uint8_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_S16: execCompareIntTyped<int16_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_U16: execCompareIntTyped<uint16_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_S32: execCompareIntTyped<int32_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_U32: execCompareIntTyped<uint32_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_S64: execCompareIntTyped<int64_t>(a, b, out, kind); break;
+  case PJRT_Buffer_Type_U64: execCompareIntTyped<uint64_t>(a, b, out, kind); break;
+  default: break;  // unreachable
+  }
+}
+
+// Integer↔integer (and PRED↔integer) convert. Reads the source with sign
+// extension per its signedness into a uint64, then keeps the low bytes for
+// the destination — exactly modular narrowing / extending widening.
+// Float↔int converts stay on the double path (execConvert).
+uint64_t readIntBits(const uint8_t *data, size_t i, PJRT_Buffer_Type t) {
+  switch (t) {
+  case PJRT_Buffer_Type_S8:  return (uint64_t)(int64_t)reinterpret_cast<const int8_t *>(data)[i];
+  case PJRT_Buffer_Type_U8:  return data[i];
+  case PJRT_Buffer_Type_S16: return (uint64_t)(int64_t)reinterpret_cast<const int16_t *>(data)[i];
+  case PJRT_Buffer_Type_U16: return reinterpret_cast<const uint16_t *>(data)[i];
+  case PJRT_Buffer_Type_S32: return (uint64_t)(int64_t)reinterpret_cast<const int32_t *>(data)[i];
+  case PJRT_Buffer_Type_U32: return reinterpret_cast<const uint32_t *>(data)[i];
+  case PJRT_Buffer_Type_S64: return (uint64_t)reinterpret_cast<const int64_t *>(data)[i];
+  case PJRT_Buffer_Type_U64: return reinterpret_cast<const uint64_t *>(data)[i];
+  case PJRT_Buffer_Type_PRED: return data[i] ? 1 : 0;
+  default: return 0;  // unreachable: dispatcher checks integer/PRED types
+  }
+}
+
+void writeIntBits(uint8_t *data, size_t i, uint64_t v, PJRT_Buffer_Type t) {
+  // Keeping the low bytes is modular narrowing; the bit pattern is the
+  // two's-complement value for signed destinations.
+  switch (t) {
+  case PJRT_Buffer_Type_S8:
+  case PJRT_Buffer_Type_U8:  data[i] = (uint8_t)v; break;
+  case PJRT_Buffer_Type_S16:
+  case PJRT_Buffer_Type_U16: reinterpret_cast<uint16_t *>(data)[i] = (uint16_t)v; break;
+  case PJRT_Buffer_Type_S32:
+  case PJRT_Buffer_Type_U32: reinterpret_cast<uint32_t *>(data)[i] = (uint32_t)v; break;
+  case PJRT_Buffer_Type_S64:
+  case PJRT_Buffer_Type_U64: reinterpret_cast<uint64_t *>(data)[i] = v; break;
+  case PJRT_Buffer_Type_PRED: data[i] = v ? 1 : 0; break;
+  default: break;  // unreachable
+  }
+}
+
+void execConvertInt(const BufferImpl &src, BufferImpl &dst) {
+  size_t n = elementCount(dst.dims);
+  size_t bytes_per = elementBytes(dst.element_type);
+  dst.data.assign(n * bytes_per, 0);
+  for (size_t i = 0; i < n; ++i) {
+    uint64_t v = readIntBits(src.data.data(), i, src.element_type);
+    writeIntBits(dst.data.data(), i, v, dst.element_type);
+  }
+}
+
 // Sort: for each (kept-axis) slice of the input along `axis`, sort the
 // elements with std::sort and write to the corresponding slice of the
 // output. v1 = single-tensor, f32.
@@ -5457,6 +5710,73 @@ void execReduceWindowF32(const BufferImpl &input, const BufferImpl &init,
   }
 }
 
+// Integer/PRED reduce_window: same walk as execReduceWindowF32 with the
+// uint64-lane accumulation of execReduceInt (wrapping add/mul, typed
+// max/min). Padding positions contribute nothing, exactly like the f32
+// path skipping out-of-input positions.
+void execReduceWindowInt(const BufferImpl &input, const BufferImpl &init,
+                         BufferImpl &out,
+                         const std::vector<int64_t> &window,
+                         const std::vector<int64_t> &strides,
+                         const std::vector<int64_t> &pad_low,
+                         HostOp kind) {
+  const auto &in_dims = input.dims;
+  const auto &out_dims = out.dims;
+  PJRT_Buffer_Type t = input.element_type;
+  bool is_signed = (t == PJRT_Buffer_Type_S8 || t == PJRT_Buffer_Type_S16 ||
+                    t == PJRT_Buffer_Type_S32 || t == PJRT_Buffer_Type_S64);
+  size_t bpe = elementBytes(t);
+  size_t n_out = elementCount(out_dims);
+  out.data.assign(n_out * bpe, 0);
+  int64_t R = (int64_t)in_dims.size();
+  auto laneMax = [&](uint64_t a, uint64_t b) -> uint64_t {
+    if (is_signed) return (int64_t)a > (int64_t)b ? a : b;
+    return a > b ? a : b;
+  };
+  auto laneMin = [&](uint64_t a, uint64_t b) -> uint64_t {
+    if (is_signed) return (int64_t)a < (int64_t)b ? a : b;
+    return a < b ? a : b;
+  };
+  uint64_t init_val = readIntBits(init.data.data(), 0, t);
+  std::vector<int64_t> out_idx(R, 0);
+  std::vector<int64_t> w_idx(R, 0);
+  for (size_t flat_out = 0; flat_out < n_out; ++flat_out) {
+    uint64_t acc = init_val;
+    std::fill(w_idx.begin(), w_idx.end(), 0);
+    while (true) {
+      bool inside = true;
+      size_t flat_in = 0;
+      for (int64_t j = 0; j < R; ++j) {
+        int64_t in_i = out_idx[j] * strides[j] + w_idx[j] - pad_low[j];
+        if (in_i < 0 || in_i >= in_dims[j]) { inside = false; break; }
+        flat_in = flat_in * in_dims[j] + in_i;
+      }
+      if (inside) {
+        uint64_t v = readIntBits(input.data.data(), flat_in, t);
+        switch (kind) {
+        case HostOp::ReduceWindowAdd: acc = acc + v; break;
+        case HostOp::ReduceWindowMul: acc = acc * v; break;
+        case HostOp::ReduceWindowMax: acc = laneMax(acc, v); break;
+        case HostOp::ReduceWindowMin: acc = laneMin(acc, v); break;
+        default: break;
+        }
+      }
+      int d = (int)R - 1;
+      while (d >= 0) {
+        if (++w_idx[d] < window[d]) break;
+        w_idx[d] = 0;
+        --d;
+      }
+      if (d < 0) break;
+    }
+    writeIntBits(out.data.data(), flat_out, acc, t);
+    for (int d = (int)R - 1; d >= 0; --d) {
+      if (++out_idx[d] < out_dims[d]) break;
+      out_idx[d] = 0;
+    }
+  }
+}
+
 // Scatter: copy input → output, then for each scatter "batch" position, read
 // the index vector, write each element of the corresponding update window
 // into the operand position. v1 covers replacement (op = take update) and
@@ -5470,9 +5790,10 @@ void execScatterF32(const BufferImpl &input, const BufferImpl &scatter_indices,
                     const std::vector<int64_t> &input_batching_dims,
                     const std::vector<int64_t> &scatter_indices_batching_dims,
                     bool accumulate) {
+  // Despite the name this executor is dtype-aware: overwrites are byte-wise
+  // and accumulates dispatch on the element type (float add, wrapping
+  // integer add, double-routed for the remaining floats).
   out.data = input.data;
-  float *pout = reinterpret_cast<float *>(out.data.data());
-  const float *pup = reinterpret_cast<const float *>(updates.data.data());
   const auto &op_dims = input.dims;
   const auto &si_dims = scatter_indices.dims;
   const auto &up_dims = updates.dims;
@@ -5588,9 +5909,29 @@ void execScatterF32(const BufferImpl &input, const BufferImpl &scatter_indices,
     for (int64_t j = 0; j < Rop; ++j)
       flat_op = flat_op * op_dims[j] + op_idx[j];
     if (windowFits) {
-      float v = pup[flat_up];
-      if (accumulate) pout[flat_op] = pout[flat_op] + v;
-      else pout[flat_op] = v;
+      PJRT_Buffer_Type t = out.element_type;
+      size_t bpe = elementBytes(t);
+      if (!accumulate) {
+        // Byte-wise overwrite: correct for every dtype.
+        std::memcpy(out.data.data() + flat_op * bpe,
+                    updates.data.data() + flat_up * bpe, bpe);
+      } else if (t == PJRT_Buffer_Type_F32) {
+        float *pout = reinterpret_cast<float *>(out.data.data());
+        const float *pup =
+            reinterpret_cast<const float *>(updates.data.data());
+        pout[flat_op] += pup[flat_up];
+      } else if (isIntegerLike(t)) {
+        // Wrapping add at the element width: the mod-2^64 sum truncated to
+        // the low bytes is exactly addition mod 2^width.
+        uint64_t cur = readIntBits(out.data.data(), flat_op, t);
+        uint64_t upd = readIntBits(updates.data.data(), flat_up, t);
+        writeIntBits(out.data.data(), flat_op, cur + upd, t);
+      } else {
+        // Remaining floats (F64/F16/BF16) and PRED: double-routed add.
+        double cur = readAsDouble(out.data.data(), flat_op, t);
+        double upd = readAsDouble(updates.data.data(), flat_up, t);
+        writeFromDouble(out.data.data(), flat_op, cur + upd, t);
+      }
     }
 
     // Increment up_idx.
@@ -6075,6 +6416,85 @@ void execReduceF32(const BufferImpl &input, const BufferImpl &init,
     }
     po[flat_out] = acc;
     // Increment out_idx (kept dims).
+    if (!kept_axes.empty()) {
+      int d = (int)kept_axes.size() - 1;
+      while (d >= 0) {
+        if (++out_idx[d] < out.dims[d]) break;
+        out_idx[d] = 0;
+        --d;
+      }
+    }
+  }
+}
+
+// Integer/PRED reduce: same index walk as execReduceF32, but lanes are
+// uint64 bit patterns read with sign extension per the element dtype
+// (readIntBits) and written back truncated to the element width
+// (writeIntBits). Add/mul therefore wrap modulo 2^width exactly (the low
+// width bits of a mod-2^64 sum are the mod-2^width sum); max/min compare as
+// signed or unsigned per the dtype. This keeps integer reduces off the f32
+// round-trip, which silently loses every bit above 2^24.
+void execReduceInt(const BufferImpl &input, const BufferImpl &init,
+                   BufferImpl &out,
+                   const std::vector<int64_t> &reduce_dims,
+                   HostOp kind) {
+  const auto &in_dims = input.dims;
+  int64_t R = (int64_t)in_dims.size();
+  std::vector<bool> is_reduce(R, false);
+  for (int64_t d : reduce_dims) is_reduce[d] = true;
+  std::vector<int64_t> kept_axes, red_axes;
+  for (int64_t i = 0; i < R; ++i)
+    (is_reduce[i] ? red_axes : kept_axes).push_back(i);
+
+  PJRT_Buffer_Type t = input.element_type;
+  bool is_signed = (t == PJRT_Buffer_Type_S8 || t == PJRT_Buffer_Type_S16 ||
+                    t == PJRT_Buffer_Type_S32 || t == PJRT_Buffer_Type_S64);
+  size_t bpe = elementBytes(t);
+  size_t n_out = elementCount(out.dims);
+  out.data.assign(n_out * bpe, 0);
+
+  auto laneMax = [&](uint64_t a, uint64_t b) -> uint64_t {
+    if (is_signed) return (int64_t)a > (int64_t)b ? a : b;
+    return a > b ? a : b;
+  };
+  auto laneMin = [&](uint64_t a, uint64_t b) -> uint64_t {
+    if (is_signed) return (int64_t)a < (int64_t)b ? a : b;
+    return a < b ? a : b;
+  };
+
+  std::vector<int64_t> out_idx(kept_axes.size(), 0);
+  std::vector<int64_t> red_idx(red_axes.size(), 0);
+  std::vector<int64_t> in_idx(R, 0);
+  uint64_t init_val = readIntBits(init.data.data(), 0, t);
+  for (size_t flat_out = 0; flat_out < n_out; ++flat_out) {
+    uint64_t acc = init_val;
+    std::fill(red_idx.begin(), red_idx.end(), 0);
+    while (true) {
+      for (size_t i = 0; i < kept_axes.size(); ++i)
+        in_idx[kept_axes[i]] = out_idx[i];
+      for (size_t i = 0; i < red_axes.size(); ++i)
+        in_idx[red_axes[i]] = red_idx[i];
+      size_t flat_in = 0;
+      for (int64_t j = 0; j < R; ++j)
+        flat_in = flat_in * in_dims[j] + in_idx[j];
+      uint64_t v = readIntBits(input.data.data(), flat_in, t);
+      switch (kind) {
+      case HostOp::ReduceAdd: acc = acc + v; break;  // wraps mod 2^64
+      case HostOp::ReduceMul: acc = acc * v; break;
+      case HostOp::ReduceMax: acc = laneMax(acc, v); break;
+      case HostOp::ReduceMin: acc = laneMin(acc, v); break;
+      default: break;
+      }
+      if (red_axes.empty()) break;
+      int d = (int)red_axes.size() - 1;
+      while (d >= 0) {
+        if (++red_idx[d] < in_dims[red_axes[d]]) break;
+        red_idx[d] = 0;
+        --d;
+      }
+      if (d < 0) break;
+    }
+    writeIntBits(out.data.data(), flat_out, acc, t);
     if (!kept_axes.empty()) {
       int d = (int)kept_axes.size() - 1;
       while (d >= 0) {
@@ -6599,9 +7019,20 @@ std::string runProgram(const ProgramFragment &program,
       execBroadcastInDimF32(*ssa_view[ins.operand_ssa[0]], *result,
                             ins.broadcast_dimensions);
       break;
-    case HostOp::Convert:
-      execConvert(*ssa_view[ins.operand_ssa[0]], *result);
+    case HostOp::Convert: {
+      const BufferImpl &src = *ssa_view[ins.operand_ssa[0]];
+      bool src_int = isIntegerLike(src.element_type) ||
+                     src.element_type == PJRT_Buffer_Type_PRED;
+      bool dst_int = isIntegerLike(result->element_type) ||
+                     result->element_type == PJRT_Buffer_Type_PRED;
+      // int↔int (incl. PRED) converts are exact bit operations; anything
+      // involving a float keeps the double-routed path.
+      if (src_int && dst_int)
+        execConvertInt(src, *result);
+      else
+        execConvert(src, *result);
       break;
+    }
     case HostOp::Reshape:
       result->data = ssa_view[ins.operand_ssa[0]]->data;
       break;
@@ -6620,6 +7051,11 @@ std::string runProgram(const ProgramFragment &program,
       const BufferImpl &init = *ssa_view[ins.operand_ssa[1]];
       if (result->element_type == PJRT_Buffer_Type_F32) {
         execReduceF32(in, init, *result, ins.reduce_dimensions, ins.kind);
+      } else if (isIntegerLike(result->element_type) ||
+                 result->element_type == PJRT_Buffer_Type_PRED) {
+        // Native integer lanes: the f32 round-trip below would lose every
+        // bit above 2^24.
+        execReduceInt(in, init, *result, ins.reduce_dimensions, ins.kind);
       } else {
         BufferImpl in_f32 = convertToF32(in);
         BufferImpl init_f32 = convertToF32(init);
@@ -6828,27 +7264,15 @@ std::string runProgram(const ProgramFragment &program,
       const BufferImpl &si = *ssa_view[ins.operand_ssa[1]];
       const BufferImpl &up = *ssa_view[ins.operand_ssa[2]];
       bool acc = (ins.kind == HostOp::ScatterAdd);
-      if (result->element_type == PJRT_Buffer_Type_F32) {
-        execScatterF32(in, si, up, *result, ins.update_window_dims,
-                       ins.inserted_window_dims,
-                       ins.scatter_dims_to_operand_dims,
-                       ins.scatter_index_vector_dim,
-                       ins.input_batching_dims,
-                       ins.scatter_indices_batching_dims, acc);
-      } else {
-        BufferImpl in_f32 = convertToF32(in);
-        BufferImpl up_f32 = convertToF32(up);
-        BufferImpl res_f32;
-        res_f32.dims = result->dims;
-        res_f32.element_type = PJRT_Buffer_Type_F32;
-        execScatterF32(in_f32, si, up_f32, res_f32, ins.update_window_dims,
-                       ins.inserted_window_dims,
-                       ins.scatter_dims_to_operand_dims,
-                       ins.scatter_index_vector_dim,
-                       ins.input_batching_dims,
-                       ins.scatter_indices_batching_dims, acc);
-        convertFromF32(res_f32, *result);
-      }
+      // execScatterF32 is dtype-aware (byte-wise overwrites, typed
+      // accumulates), so every dtype takes the direct path — the old f32
+      // round-trip corrupted unsigned values above 2^24.
+      execScatterF32(in, si, up, *result, ins.update_window_dims,
+                     ins.inserted_window_dims,
+                     ins.scatter_dims_to_operand_dims,
+                     ins.scatter_index_vector_dim,
+                     ins.input_batching_dims,
+                     ins.scatter_indices_batching_dims, acc);
       break;
     }
     case HostOp::ReduceWindowAdd:
@@ -6859,6 +7283,11 @@ std::string runProgram(const ProgramFragment &program,
       const BufferImpl &init = *ssa_view[ins.operand_ssa[1]];
       if (result->element_type == PJRT_Buffer_Type_F32) {
         execReduceWindowF32(in, init, *result, ins.window_dimensions,
+                            ins.window_strides, ins.window_padding_low,
+                            ins.kind);
+      } else if (isIntegerLike(result->element_type) ||
+                 result->element_type == PJRT_Buffer_Type_PRED) {
+        execReduceWindowInt(in, init, *result, ins.window_dimensions,
                             ins.window_strides, ins.window_padding_low,
                             ins.kind);
       } else {
@@ -6917,11 +7346,20 @@ std::string runProgram(const ProgramFragment &program,
     case HostOp::Power:
     case HostOp::Atan2:
     case HostOp::Remainder:
-      // Fast path for f32; generic path (double-routed) for f16/bf16/f64
-      // and for integer dtypes (S8…U64). The validator enforces operand
-      // and result share the same numeric type.
+      // Fast path for f32; native typed kernels for integer dtypes (wrapping
+      // semantics — the double path would lose precision above 2^53 and
+      // invokes UB on signed overflow); generic path (double-routed) for
+      // f16/bf16/f64 and for integer Power/Atan2. The validator enforces
+      // operand and result share the same numeric type.
       if (result->element_type == PJRT_Buffer_Type_F32)
         execBinaryF32(*ssa_view[ins.operand_ssa[0]],
+                      *ssa_view[ins.operand_ssa[1]], *result, ins.kind);
+      else if (isIntegerLike(result->element_type) &&
+               (ins.kind == HostOp::Add || ins.kind == HostOp::Subtract ||
+                ins.kind == HostOp::Multiply || ins.kind == HostOp::Divide ||
+                ins.kind == HostOp::Remainder || ins.kind == HostOp::Maximum ||
+                ins.kind == HostOp::Minimum))
+        execBinaryInt(*ssa_view[ins.operand_ssa[0]],
                       *ssa_view[ins.operand_ssa[1]], *result, ins.kind);
       else
         execBinaryFloat(*ssa_view[ins.operand_ssa[0]],
@@ -7021,6 +7459,10 @@ std::string runProgram(const ProgramFragment &program,
     case HostOp::RoundNearestAfz:
       if (result->element_type == PJRT_Buffer_Type_F32)
         execUnaryF32(*ssa_view[ins.operand_ssa[0]], *result, ins.kind);
+      else if (isIntegerLike(result->element_type) &&
+               (ins.kind == HostOp::Negate || ins.kind == HostOp::Abs ||
+                ins.kind == HostOp::Sign))
+        execUnaryInt(*ssa_view[ins.operand_ssa[0]], *result, ins.kind);
       else
         execUnaryFloat(*ssa_view[ins.operand_ssa[0]], *result, ins.kind);
       break;
@@ -7086,8 +7528,14 @@ std::string runProgram(const ProgramFragment &program,
     case HostOp::CompareLe:
     case HostOp::CompareGt:
     case HostOp::CompareGe:
-      execCompareF32(*ssa_view[ins.operand_ssa[0]],
-                     *ssa_view[ins.operand_ssa[1]], *result, ins.kind);
+      // Integer operands compare natively (full ui64 range); floats go
+      // through readAsDouble so f16/bf16/f64 match f32 behavior.
+      if (isIntegerLike(ssa_view[ins.operand_ssa[0]]->element_type))
+        execCompareInt(*ssa_view[ins.operand_ssa[0]],
+                       *ssa_view[ins.operand_ssa[1]], *result, ins.kind);
+      else
+        execCompareF32(*ssa_view[ins.operand_ssa[0]],
+                       *ssa_view[ins.operand_ssa[1]], *result, ins.kind);
       break;
     case HostOp::And:
     case HostOp::Or:
@@ -7193,6 +7641,24 @@ pjrt_loaded_executable_execute(PJRT_LoadedExecutable_Execute_Args *args) {
     if (src->deleted)
       return makeError(PJRT_Error_Code_FAILED_PRECONDITION,
                        "Execute on a deleted input buffer");
+    // Validate the client buffer against the compiled program's declared
+    // input type/shape. Without this a mismatched buffer is silently
+    // reinterpreted (wrong dtype) or read out of bounds (too-small shape).
+    if (i < exe.input_types.size() && i < exe.input_dims.size() &&
+        (src->element_type != exe.input_types[i] ||
+         src->dims != exe.input_dims[i])) {
+      std::string got_dims, want_dims;
+      for (int64_t d : src->dims) got_dims += std::to_string(d) + "x";
+      for (int64_t d : exe.input_dims[i]) want_dims += std::to_string(d) + "x";
+      return makeError(
+          PJRT_Error_Code_INVALID_ARGUMENT,
+          "Execute input " + std::to_string(i) + " type/shape mismatch: " +
+              "program expects dtype " +
+              std::to_string((int)exe.input_types[i]) + " shape [" +
+              want_dims + "], got dtype " +
+              std::to_string((int)src->element_type) + " shape [" + got_dims +
+              "]");
+    }
     ssa_view[i] = src;
   }
 
