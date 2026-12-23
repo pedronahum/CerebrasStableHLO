@@ -5542,11 +5542,28 @@ void execScatterF32(const BufferImpl &input, const BufferImpl &scatter_indices,
       op_idx[d_op] = si_idx[d_si];
       isOpBatch[d_op] = true;
     }
-    for (size_t k = 0; k < scatter_dims_to_operand_dims.size(); ++k) {
+    // Window size along each operand dim: the paired update window dim's
+    // size, or 1 for dims that are not window dims (mirrors the generic
+    // lowering's winSize). An update window that does not fit inside the
+    // operand is skipped whole (XLA's choice; DESIGN.md "Indexing") —
+    // never clamped into the operand edge, which would write the wrong
+    // element.
+    std::vector<int64_t> winSize(Rop, 1);
+    {
+      size_t w_i = 0;
+      for (int64_t i = 0; i < Rop; ++i) {
+        if (isScattered[i] || isInsertedWin[i] || isOpBatch[i]) continue;
+        if (w_i < update_window_dims.size())
+          winSize[i] = up_dims[update_window_dims[w_i]];
+        ++w_i;
+      }
+    }
+    bool windowFits = true;
+    for (size_t k = 0; k < scatter_dims_to_operand_dims.size() &&
+                        k < (size_t)ivl; ++k) {
       int64_t d = scatter_dims_to_operand_dims[k];
       int64_t v = idx_vec[k];
-      if (v < 0) v = 0;
-      if (v >= op_dims[d]) v = op_dims[d] - 1;
+      if (v < 0 || v > op_dims[d] - winSize[d]) windowFits = false;
       op_idx[d] = v;
     }
     {
@@ -5570,9 +5587,11 @@ void execScatterF32(const BufferImpl &input, const BufferImpl &scatter_indices,
     size_t flat_op = 0;
     for (int64_t j = 0; j < Rop; ++j)
       flat_op = flat_op * op_dims[j] + op_idx[j];
-    float v = pup[flat_up];
-    if (accumulate) pout[flat_op] = pout[flat_op] + v;
-    else pout[flat_op] = v;
+    if (windowFits) {
+      float v = pup[flat_up];
+      if (accumulate) pout[flat_op] = pout[flat_op] + v;
+      else pout[flat_op] = v;
+    }
 
     // Increment up_idx.
     for (int d = (int)Rup - 1; d >= 0; --d) {
@@ -5661,7 +5680,7 @@ void execGatherF32(const BufferImpl &operand, const BufferImpl &start_indices,
     // Build operand_idx:
     //   - indexed dims (in start_index_map): clamp(idx_vec[k], 0, op.dim - slice)
     //   - non-indexed dims: 0 for collapsed; otherwise from offset_idx
-    for (int64_t k = 0; k < ivl; ++k) {
+    for (int64_t k = 0; k < ivl && k < (int64_t)start_index_map.size(); ++k) {
       int64_t d = start_index_map[k];
       int64_t v = idx_vec[k];
       int64_t max_start = op_dims[d] - slice_sizes[d];
@@ -5680,15 +5699,22 @@ void execGatherF32(const BufferImpl &operand, const BufferImpl &start_indices,
       isOpBatch[d_op] = true;
     }
     {
+      // The off_i-th offset dim walks the window along the off_i-th
+      // non-collapsed, non-batching operand dim — indexed dims included:
+      // they add the window offset to their clamped start (the generic
+      // lowering does the same). The old code skipped indexed dims
+      // entirely, so an indexed non-collapsed dim never received its
+      // window offset and every later offset dim was mispaired.
       size_t off_i = 0;
       for (int64_t i = 0; i < Rop; ++i) {
-        if (isIndexed[i] || isOpBatch[i]) continue;
-        if (isCollapsed[i]) {
-          op_idx[i] = 0;
-        } else {
-          op_idx[i] = out_idx[offset_dims[off_i]];
-          ++off_i;
-        }
+        if (isOpBatch[i]) continue;
+        if (isCollapsed[i]) continue;  // clamped start already in op_idx
+        int64_t off = (off_i < offset_dims.size())
+                          ? out_idx[offset_dims[off_i]]
+                          : 0;
+        ++off_i;
+        if (isIndexed[i]) op_idx[i] += off;
+        else op_idx[i] = off;
       }
     }
 
@@ -6161,10 +6187,13 @@ void execCompareF32(const BufferImpl &a, const BufferImpl &b, BufferImpl &out,
   }
 }
 
-void runProgram(const ProgramFragment &program,
-                std::vector<const BufferImpl *> &ssa_view,
-                std::vector<std::unique_ptr<BufferImpl>> &ssa_owned,
-                PJRT_Device *device_handle, PJRT_Memory *memory_handle) {
+// Returns "" on success or an error message, which callers propagate so
+// Execute can turn it into a PJRT error — a truncated execution (e.g. the
+// while iteration cap) must never report success.
+std::string runProgram(const ProgramFragment &program,
+                       std::vector<const BufferImpl *> &ssa_view,
+                       std::vector<std::unique_ptr<BufferImpl>> &ssa_owned,
+                       PJRT_Device *device_handle, PJRT_Memory *memory_handle) {
   for (const HostInstruction &ins : program.instructions) {
     if (ins.kind == HostOp::Case) {
       // Read the i32/i64 scalar index, clamp into [0, N-1] (StableHLO spec
@@ -6185,7 +6214,10 @@ void runProgram(const ProgramFragment &program,
       std::vector<std::unique_ptr<BufferImpl>> bo(branch.num_ssa);
       for (size_t k = 0; k < caps.size(); ++k)
         bv[k] = ssa_view[caps[k]];
-      runProgram(branch, bv, bo, device_handle, memory_handle);
+      if (std::string e =
+              runProgram(branch, bv, bo, device_handle, memory_handle);
+          !e.empty())
+        return e;
       // Copy each branch output into a fresh buffer at the case op's
       // corresponding result_ssa slot. For single-result case, result_ssas
       // has length 1 == result_ssa.
@@ -6226,7 +6258,9 @@ void runProgram(const ProgramFragment &program,
       constexpr int kMaxIters = 1'000'000;
       int iters = 0;
       for (;; ++iters) {
-        if (iters > kMaxIters) break;
+        if (iters > kMaxIters)
+          return "stablehlo.while exceeded the 1,000,000-iteration safety "
+                 "cap (runaway loop?)";
         // cond region: implicit captures fill slots 0..K_c-1, state fills
         // K_c..K_c+N-1, then ops; output_ssa[0] is the PRED scalar.
         size_t Kc = ins.while_cond_captures.size();
@@ -6235,7 +6269,10 @@ void runProgram(const ProgramFragment &program,
         for (size_t k = 0; k < Kc; ++k)
           cv[k] = ssa_view[ins.while_cond_captures[k]];
         for (size_t i = 0; i < N; ++i) cv[Kc + i] = state_view[i];
-        runProgram(*ins.cond_program, cv, co, device_handle, memory_handle);
+        if (std::string e = runProgram(*ins.cond_program, cv, co,
+                                       device_handle, memory_handle);
+            !e.empty())
+          return e;
         const BufferImpl &pred = *cv[ins.cond_program->output_ssa[0]];
         // PRED = 1 byte; nonzero = true.
         if (pred.data.empty() || pred.data[0] == 0) break;
@@ -6246,7 +6283,10 @@ void runProgram(const ProgramFragment &program,
         for (size_t k = 0; k < Kb; ++k)
           bv[k] = ssa_view[ins.while_body_captures[k]];
         for (size_t i = 0; i < N; ++i) bv[Kb + i] = state_view[i];
-        runProgram(*ins.body_program, bv, bo, device_handle, memory_handle);
+        if (std::string e = runProgram(*ins.body_program, bv, bo,
+                                       device_handle, memory_handle);
+            !e.empty())
+          return e;
         // Copy the body's outputs into fresh BufferImpls FIRST (without
         // destroying the previous state slots), then swap them in. Doing
         // the assignment in place — `state[i] = make_unique<...>` followed
@@ -6370,7 +6410,10 @@ void runProgram(const ProgramFragment &program,
           std::vector<std::unique_ptr<BufferImpl>> bo(ins.body_program->num_ssa);
           for (size_t k = 0; k < N; ++k) bv[k] = elems[k].get();
           for (size_t k = 0; k < N; ++k) bv[N + k] = state[k].get();
-          runProgram(*ins.body_program, bv, bo, device_handle, memory_handle);
+          if (std::string e = runProgram(*ins.body_program, bv, bo,
+                                         device_handle, memory_handle);
+              !e.empty())
+            return e;
 
           // New state = body outputs.
           for (size_t k = 0; k < N; ++k) {
@@ -6481,6 +6524,7 @@ void runProgram(const ProgramFragment &program,
         }
         std::vector<size_t> order(axis_len);
         for (size_t i = 0; i < axis_len; ++i) order[i] = i;
+        std::string cmpErr;
         std::stable_sort(order.begin(), order.end(),
                          [&](size_t a, size_t b) {
           // Load scalars from each input.
@@ -6503,10 +6547,16 @@ void runProgram(const ProgramFragment &program,
             bv[Kc + 2 * k    ] = ascr[k].get();
             bv[Kc + 2 * k + 1] = bscr[k].get();
           }
-          runProgram(*ins.body_program, bv, bo, device_handle, memory_handle);
+          if (std::string e = runProgram(*ins.body_program, bv, bo,
+                                         device_handle, memory_handle);
+              !e.empty()) {
+            cmpErr = e;
+            return false;
+          }
           const BufferImpl &pred = *bv[ins.body_program->output_ssa[0]];
           return !pred.data.empty() && pred.data[0];
         });
+        if (!cmpErr.empty()) return cmpErr;
         // Permute each input's slice by `order` into a temp, then copy back.
         for (size_t k = 0; k < N; ++k) {
           std::vector<uint8_t> sorted_axis(axis_len * bpe_per[k]);
@@ -6729,6 +6779,7 @@ void runProgram(const ProgramFragment &program,
         std::vector<size_t> order(axis_len);
         for (size_t i = 0; i < axis_len; ++i) order[i] = i;
         size_t Kc = ins.while_body_captures.size();
+        std::string cmpErr;
         std::stable_sort(order.begin(), order.end(),
                          [&](size_t a, size_t b) {
           std::memcpy(buf_a->data.data(), p + (base + a * stride) * bpe, bpe);
@@ -6741,10 +6792,16 @@ void runProgram(const ProgramFragment &program,
             bv[k] = ssa_view[ins.while_body_captures[k]];
           bv[Kc + 0] = buf_a.get();
           bv[Kc + 1] = buf_b.get();
-          runProgram(*ins.body_program, bv, bo, device_handle, memory_handle);
+          if (std::string e = runProgram(*ins.body_program, bv, bo,
+                                         device_handle, memory_handle);
+              !e.empty()) {
+            cmpErr = e;
+            return false;
+          }
           const BufferImpl &pred = *bv[ins.body_program->output_ssa[0]];
           return !pred.data.empty() && pred.data[0];
         });
+        if (!cmpErr.empty()) return cmpErr;
         // Materialize sorted data into a temp, then copy back.
         std::vector<uint8_t> sorted_axis(axis_len * bpe);
         for (size_t i = 0; i < axis_len; ++i)
@@ -6901,29 +6958,41 @@ void runProgram(const ProgramFragment &program,
       uint64_t mask = (width == 64) ? ~0ULL : ((1ULL << width) - 1);
       for (size_t i = 0; i < n; ++i) {
         uint64_t lhs = loadInt(a.data.data(), i);
-        uint64_t rhs = loadInt(b.data.data(), i) & 63;
+        // The shift count is signed: sign-extend it from `width` bits and
+        // validate the FULL count before shifting. Out-of-range counts
+        // (negative or >= width) follow XLA and the generic prelude
+        // (sh_shli / sh_shrli / sh_shrai): shl and shrl give 0, shra gives
+        // the sign of the left operand. The old code masked the count with
+        // & 63 first, so a count of 64 became a shift by 0 and negative
+        // counts wrapped into range — silently wrong results.
+        uint64_t sign_bit = 1ULL << (width - 1);
+        int64_t cnt =
+            (int64_t)((loadInt(b.data.data(), i) ^ sign_bit) - sign_bit);
         uint64_t out;
-        if (ins.kind == HostOp::ShiftLeft) {
-          out = (rhs >= (uint64_t)width) ? 0 : (lhs << rhs);
+        if (cnt < 0 || cnt >= width) {
+          if (ins.kind == HostOp::ShiftRightArithmetic) {
+            int64_t s = is_signed ? (int64_t)((lhs ^ sign_bit) - sign_bit)
+                                  : (int64_t)(lhs & mask);
+            out = (uint64_t)(s < 0 ? -1 : 0);
+          } else {
+            out = 0;
+          }
+        } else if (ins.kind == HostOp::ShiftLeft) {
+          out = lhs << (uint64_t)cnt;
         } else if (ins.kind == HostOp::ShiftRightLogical) {
           // Zero-extend to width before shifting.
           lhs &= mask;
-          out = (rhs >= (uint64_t)width) ? 0 : (lhs >> rhs);
+          out = lhs >> (uint64_t)cnt;
         } else {
           // Arithmetic: sign-extend to int64 first, then >> (implementation-
           // defined on signed in C, but on common platforms is arithmetic).
           int64_t s;
           if (is_signed) {
-            // Sign-extend from `width` bits.
-            uint64_t sign_bit = 1ULL << (width - 1);
             s = (int64_t)((lhs ^ sign_bit) - sign_bit);
           } else {
             s = (int64_t)(lhs & mask);
           }
-          if (rhs >= (uint64_t)width)
-            s = (s < 0) ? -1 : 0;
-          else
-            s >>= rhs;
+          s >>= cnt;
           out = (uint64_t)s;
         }
         storeInt(result->data.data(), i, out & mask);
@@ -7054,6 +7123,7 @@ void runProgram(const ProgramFragment &program,
     ssa_view[ins.result_ssa] = result.get();
     ssa_owned[ins.result_ssa] = std::move(result);
   }
+  return "";
 }
 
 PJRT_Error *
@@ -7126,7 +7196,10 @@ pjrt_loaded_executable_execute(PJRT_LoadedExecutable_Execute_Args *args) {
     ssa_view[i] = src;
   }
 
-  runProgram(exe.program, ssa_view, ssa_owned, device_handle, memory_handle);
+  if (std::string runErr = runProgram(exe.program, ssa_view, ssa_owned,
+                                      device_handle, memory_handle);
+      !runErr.empty())
+    return makeError(PJRT_Error_Code_RESOURCE_EXHAUSTED, runErr);
 
   for (size_t i = 0; i < exe.program.output_ssa.size(); ++i) {
     int idx = exe.program.output_ssa[i];

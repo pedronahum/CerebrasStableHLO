@@ -98,6 +98,39 @@ def main() -> int:
     want_z3 = np.zeros((4,5), np.float32); want_z3[0] = 2; want_z3[1] = 1
     check("at_add_accum", z3, want_z3)
 
+    # --- gather with indexed non-collapsed window dims (regression: the
+    # host interpreter used to skip the window offset on indexed dims, so
+    # every output element read the clamped start instead of walking the
+    # window) ---
+    g_op = jnp.arange(40, dtype=jnp.float32).reshape(10, 4)
+    g_si = jnp.array([[2, 1]], dtype=jnp.int32)
+    g = jax.lax.gather(g_op, g_si,
+                       dimension_numbers=jax.lax.GatherDimensionNumbers(
+                           offset_dims=(1, 2), collapsed_slice_dims=(),
+                           start_index_map=(0, 1)),
+                       slice_sizes=(3, 2))
+    check("gather_indexed_window", g,
+          np.arange(40, dtype=np.float32).reshape(10, 4)[2:5, 1:3][None])
+
+    # --- scatter drops out-of-bounds update windows (regression: the host
+    # interpreter used to clamp the indices into the operand edge, writing
+    # the wrong element; XLA and DESIGN.md "Indexing" drop the window) ---
+    s_op = jnp.zeros((5,), dtype=jnp.float32)
+    s_idx = jnp.array([[1], [7], [-2]], dtype=jnp.int32)
+    s_upd = jnp.array([10., 20., 30.], dtype=jnp.float32)
+    s_dn = jax.lax.ScatterDimensionNumbers(
+        update_window_dims=(), inserted_window_dims=(0,),
+        scatter_dims_to_operand_dims=(0,))
+    check("scatter_oob_dropped", jax.lax.scatter(s_op, s_idx, s_upd, s_dn),
+          np.array([0., 10., 0., 0., 0.], np.float32))
+    check("scatter_add_oob_dropped",
+          jax.lax.scatter_add(s_op, s_idx, s_upd, s_dn),
+          np.array([0., 10., 0., 0., 0.], np.float32))
+    check("scatter_in_range",
+          jax.lax.scatter(s_op, jnp.array([[1], [3]], dtype=jnp.int32),
+                          jnp.array([10., 20.], dtype=jnp.float32), s_dn),
+          np.array([0., 10., 0., 20., 0.], np.float32))
+
     # --- reductions ---
     check("sum_axis", jnp.sum(x, axis=0), x_np.sum(0))
     check("mean_axis", jnp.mean(x, axis=1), x_np.mean(1))
@@ -139,6 +172,45 @@ def main() -> int:
                          np.array([0b1010, 0b1100, 0b0110], np.int32) & 0b1100)
     check("bitwise_shl", ii << jnp.int32(1),
                          np.array([0b1010, 0b1100, 0b0110], np.int32) << 1)
+
+    # --- shifts with out-of-range counts (regression: the host interpreter
+    # masked the count with & 63 before validating, so a count of 64 became
+    # a shift by 0 and negative counts wrapped into range; XLA gives 0 for
+    # shl/shrl and the left operand's sign for shra) ---
+    sx = jnp.array([1, -8], dtype=jnp.int32)
+    check("shl_by_width", jax.lax.shift_left(sx, jnp.array([32, 32], jnp.int32)),
+          np.array([0, 0], np.int32))
+    check("shl_by_64", jax.lax.shift_left(sx, jnp.array([64, 64], jnp.int32)),
+          np.array([0, 0], np.int32))
+    check("shl_negative", jax.lax.shift_left(sx, jnp.array([-64, -64], jnp.int32)),
+          np.array([0, 0], np.int32))
+    check("shrl_by_width",
+          jax.lax.shift_right_logical(sx, jnp.array([32, 32], jnp.int32)),
+          np.array([0, 0], np.int32))
+    check("shra_by_width",
+          jax.lax.shift_right_arithmetic(sx, jnp.array([32, 32], jnp.int32)),
+          np.array([0, -1], np.int32))
+    check("shra_negative",
+          jax.lax.shift_right_arithmetic(sx, jnp.array([-1, -1], jnp.int32)),
+          np.array([0, -1], np.int32))
+    check("shl_in_range",
+          jax.lax.shift_left(sx, jnp.array([3, 1], jnp.int32)),
+          np.array([8, -16], np.int32))
+
+    # --- while iteration cap reports an error (regression: the host
+    # interpreter used to break silently at the 1M-iteration safety cap and
+    # return the partial state as a successful result) ---
+    try:
+        jax.jit(lambda c: jax.lax.while_loop(lambda v: v < 1_000_005,
+                                             lambda v: v + 1, 0))(0)
+        print("  BAD while_cap_errors: no error raised")
+        _FAILED.append("while_cap_errors")
+    except Exception as e:
+        if "iteration" in str(e):
+            print("  OK  while_cap_errors")
+        else:
+            print(f"  BAD while_cap_errors: unexpected error: {str(e)[:80]}")
+            _FAILED.append("while_cap_errors")
 
     # --- triangular helpers ---
     check("triu", jnp.triu(jnp.ones((4,4), dtype=jnp.float32)),
