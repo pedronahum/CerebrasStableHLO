@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -166,7 +167,8 @@ def build(ps, calls: int, pre: str):
     (d / "pe.csl").write_text(HEAD + pre + stage(ps, calls) + TAIL)
     r = subprocess.run(
         ["limactl", "shell", VM, "--", "bash", "-lc",
-         f"cd '{d}' && {CSLC} --arch=wse3 ./layout.csl --fabric-dims={n + 7},3 "
+         f"cd {shlex.quote(str(d))} && {CSLC} --arch=wse3 ./layout.csl "
+         f"--fabric-dims={n + 7},3 "
          "--fabric-offsets=4,1 -o out --memcpy --channels=1"],
         capture_output=True, text=True)
     if r.returncode != 0:

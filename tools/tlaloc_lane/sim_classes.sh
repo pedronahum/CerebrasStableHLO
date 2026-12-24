@@ -4,7 +4,9 @@
 # copy the JUnit XMLs to <outdir> and print per-class counts and failures.
 # TLALOC_LANE_TIMING=1: also write the plugin's timing log to <outdir>/<TestClass>.timing.jsonl
 # and print its summary (timing.py; KNOWN_ISSUES §5). Each class's wall time goes to
-# <outdir>/<TestClass>.wall either way. TLALOC_LANE_TIMEOUT (default 1500 s) bounds a class.
+# <outdir>/<TestClass>.wall either way. TLALOC_LANE_TIMEOUT bounds a class
+# (default 43200 s = 12 h: the documented passing classes take up to ~11 h
+# — KNOWN_ISSUES §5 — so the old 1500 s default killed them mid-run).
 # TLALOC_LANE_PREWARM=1: first compile the class's corpus programs ($WORK/corpus_full/<Class>)
 # into the cslc cache, TLALOC_LANE_PREWARM_JOBS (default 8) at a time (prewarm.sh); its wall
 # time goes to <outdir>/<TestClass>.prewarm and is part of <TestClass>.wall.
@@ -30,12 +32,12 @@ for c in "$@"; do
     echo $(( $(date +%s) - t0 )) > "$out/$c.prewarm"
   fi
   CEREBRASSTABLEHLO_TIMING_LOG=$tlog CEREBRASSTABLEHLO_BACKEND=simulator TLALOC_TEST_PJRT_TARGET=cerebras \
-    timeout "${TLALOC_LANE_TIMEOUT:-1500}" \
+    timeout "${TLALOC_LANE_TIMEOUT:-43200}" \
     ./gradlew :runtime-pjrt:jvmTest --tests "io.tlaloc.runtime.pjrt.$c" --rerun --console=plain -q > "$out/$c.log" 2>&1
   rc=$?
   echo $(( $(date +%s) - t0 )) > "$out/$c.wall"
   if [ "$rc" -eq 124 ]; then
-    echo "TIMEOUT $c (killed after ${TLALOC_LANE_TIMEOUT:-1500} s)"; failed=1
+    echo "TIMEOUT $c (killed after ${TLALOC_LANE_TIMEOUT:-43200} s)"; failed=1
   elif [ "$rc" -ne 0 ]; then
     echo "GRADLE-FAIL $c (rc=$rc; see $out/$c.log)"; failed=1
   fi

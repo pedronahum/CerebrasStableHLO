@@ -218,7 +218,13 @@ SPMD / generic-lowering debug knobs (see `GenericLowering.cpp` comments):
 - CerebrasHLO checked out next to this repository (`../CerebrasHLO`).
 - For the simulator: the Cerebras SDK 2.10.0 in a Lima VM named `cs_sdk`
   (see `../CerebrasHLO/DESIGN.md` §8). The plugin calls `cs_python` there.
-- For JAX: Python 3.10+ with `jax` and `jaxlib`.
+- For JAX: Python 3.10+ with `jax` and `jaxlib` (the plugin imports private
+  jax/jaxlib APIs; `python/pyproject.toml` bounds the dependency to the
+  tested 0.10.x series).
+- For the tests: `flax` and `numpy` — `pip install -e 'python/[test]'`.
+- For the tlaloc-lane scripts (`tools/tlaloc_lane/`): the sibling `../tlaloc`
+  checkout and GNU coreutils `timeout` on PATH (macOS: `brew install
+  coreutils`; on this machine it resolves to `/opt/homebrew/bin/timeout`).
 
 ## Building
 

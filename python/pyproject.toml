@@ -7,7 +7,16 @@ name = "jax-cerebrasstablehlo"
 version = "0.0.1"
 description = "CerebrasStableHLO PJRT plugin for JAX — StableHLO execution on the Cerebras Wafer-Scale Engine"
 requires-python = ">=3.10"
-dependencies = ["jax>=0.4.0"]
+# The plugin imports private jax/jaxlib APIs (jax._src.xla_bridge,
+# jax._src.interpreters.mlir, jaxlib.mlir._mlir_libs._stablehlo), so the
+# dependency is bounded to the tested series rather than left open-ended.
+dependencies = ["jax>=0.10.0,<0.11.0"]
+
+[project.optional-dependencies]
+# Several tests need flax (test/flax_probe.py, the NNX cases in
+# test/pjrt_jax_simulator_test.py) and numpy. Install with:
+#   pip install -e 'python/[test]'
+test = ["flax>=0.12.0", "numpy>=1.26"]
 
 [project.entry-points.'jax_plugins']
 cerebrasstablehlo = "jax_plugins.cerebrasstablehlo"

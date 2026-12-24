@@ -6,6 +6,9 @@
 # (default 4). Programs the test then sends hit the cache instead of running cslc
 # one after another. Same environment as the plugin (CEREBRASSTABLEHLO_CSLC_CACHE, ...).
 # Prints one line per program (ok / fail) and a count.
+# Exit status: 0 only if the find/xargs pipeline succeeded and no program
+# failed; 1 otherwise (a failed prewarm must not look like a success).
+set -o pipefail
 source "$(dirname "$0")/env.sh"
 jobs=4
 if [ "${1:-}" = -j ]; then jobs=$2; shift 2; fi
@@ -27,5 +30,9 @@ one() {  # <program file> <tmp dir>
 export -f one; export CSH
 for d in "$@"; do find "$d" -maxdepth 1 -name 'mlir_*.txt' ! -name '*POST*'; done | sort |
   xargs -P "$jobs" -I{} bash -c 'one "$1" "$2"' _ {} "$tmp" | tee "$tmp/results"
-echo "prewarm: $(grep -c '^ok' "$tmp/results") ok, $(grep -c '^fail' "$tmp/results") failed"
+pipe_rc=$?
+ok=$(grep -c '^ok' "$tmp/results" || true)
+fail=$(grep -c '^fail' "$tmp/results" || true)
+echo "prewarm: $ok ok, $fail failed"
 rm -rf "$tmp"
+[ "$pipe_rc" -eq 0 ] && [ "$fail" -eq 0 ]
