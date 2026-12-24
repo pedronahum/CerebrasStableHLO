@@ -6,7 +6,7 @@ source "$(dirname "$0")/env.sh"
 logs=$(mkdir -p "$1" && cd "$1" && pwd)
 cd "$CSH" || exit 2
 failed=0
-for t in pjrt_smoke pjrt_compile pjrt_elementwise pjrt_roundtrip pjrt_jax pjrt_jax_coverage pjrt_integer_semantics pjrt_jax_training pjrt_jax_transformer; do
+for t in pjrt_smoke pjrt_compile pjrt_elementwise pjrt_roundtrip pjrt_jax pjrt_jax_coverage pjrt_integer_semantics pjrt_buffer_lifetime pjrt_jax_training pjrt_jax_transformer; do
   if [ ! -f "test/${t}_test.py" ]; then echo "$t MISSING (no test/${t}_test.py)"; failed=1; continue; fi
   env -u CEREBRASSTABLEHLO_BACKEND .venv/bin/python test/${t}_test.py > "$logs/$t.log" 2>&1
   rc=$?

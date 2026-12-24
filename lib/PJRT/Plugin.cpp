@@ -33,10 +33,12 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <set>
 #include <cstring>
 #include <csignal>
@@ -44,6 +46,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <sstream>
 #include <memory>
 #include <optional>
@@ -110,6 +113,12 @@ struct DeviceDescriptionImpl {
 
 struct DeviceImpl {
   DeviceDescriptionImpl description;
+  // Stable handle handed out by PJRT_Device_GetDescription. Points at this
+  // device's own description for the device's whole lifetime (DeviceImpl is
+  // held via unique_ptr in ClientImpl::device_storage and never moves), so
+  // repeated calls return the same handle and different devices never
+  // alias each other's descriptions.
+  PJRT_DeviceDescription description_handle{nullptr};
   // Memories this device can address. Owned by the client.
   std::vector<PJRT_Memory *> addressable_memories;
   PJRT_Memory *default_memory = nullptr;
@@ -146,6 +155,7 @@ struct ClientImpl {
     dev->description.kind = kDeviceKind;
     dev->description.debug_string = "CerebrasStableHLO device 0";
     dev->description.to_string = "CerebrasStableHLODevice(id=0)";
+    dev->description_handle.impl = &dev->description;
 
     auto mem = std::make_unique<MemoryImpl>();
     mem->id = 0;
@@ -197,11 +207,59 @@ struct BufferImpl {
   std::vector<int64_t> dims;
   PJRT_Buffer_Type element_type;
   std::vector<uint8_t> data;
-  bool deleted = false;
+  // Sync state is atomic: PJRT clients call into the plugin from multiple
+  // threads (e.g. DLPack export/import racing buffer teardown), and the
+  // header contract ties the raw data's lifetime to the external reference
+  // count.
+  std::atomic<bool> deleted{false};
   PJRT_Device *device = nullptr;
   PJRT_Memory *memory = nullptr;
-  int external_refs = 0;
+  std::atomic<int> external_refs{0};
+  // Set once the bytes have been released after Delete; guards against a
+  // double release when Delete and the final Decrease race.
+  std::atomic<bool> data_released{false};
+
+  // Atomics are neither copyable nor movable, so BufferImpl gets an
+  // explicit move constructor. The only by-value move in the file is
+  // convertToF32's return of a fresh, unshared temporary, so transferring
+  // the loaded sync state is safe; copies are deleted outright.
+  BufferImpl() = default;
+  BufferImpl(BufferImpl &&o) noexcept
+      : dims(std::move(o.dims)),
+        element_type(o.element_type),
+        data(std::move(o.data)),
+        deleted(o.deleted.load()),
+        device(o.device),
+        memory(o.memory),
+        external_refs(o.external_refs.load()),
+        data_released(o.data_released.load()) {}
+  BufferImpl &operator=(BufferImpl &&) = delete;
+  BufferImpl(const BufferImpl &) = delete;
+  BufferImpl &operator=(const BufferImpl &) = delete;
 };
+
+// Release a deleted buffer's bytes exactly once, and only when no external
+// references remain. Called from Delete and from Decrease when the count
+// reaches zero. With default (seq_cst) ordering the two callers cannot both
+// skip: Delete stores deleted before reading refs, Decrease fetch_subs
+// before reading deleted, so "Delete saw refs==1" and "Decrease saw
+// deleted==false" would form a cycle in the total order. The exchange
+// guarantees at most one release even when they race.
+void releaseBufferDataIfOrphaned(BufferImpl *buf) {
+  if (!buf->deleted.load()) return;
+  if (buf->external_refs.load() != 0) return;
+  if (buf->data_released.exchange(true)) return;
+  buf->data.clear();
+  buf->data.shrink_to_fit();
+}
+
+// Bytes of buffers destroyed while external references were still
+// outstanding. Destroy frees the buffer object, but the header contract
+// says the raw data "should not be deleted" while shared with another
+// framework (NumPy/DLPack may hold pointers into it), so the bytes are
+// parked here and released at process exit rather than left dangling.
+std::mutex g_orphaned_buffer_data_mu;
+std::vector<std::vector<uint8_t>> g_orphaned_buffer_data;
 
 // Host-side bytecode the executable carries. Each `HostInstruction` names a
 // recognized stablehlo op kind plus the SSA indices it reads/writes. The
@@ -559,6 +617,15 @@ struct ExecutableImpl {
   size_t num_outputs = 0;
   // Lowered host bytecode for the top-level function body.
   ProgramFragment program;
+  // Identity for PJRT compile caches, derived from the program source at
+  // compile time. The old constant fingerprint ("cerebrasstablehlo-s0")
+  // made every executable look identical to JAX's persistent compilation
+  // cache, so a cached executable could be served for a different program.
+  std::string fingerprint;
+  // Replica/partition counts from the client's compile options (v1
+  // supports exactly 1/1; anything else is rejected at compile time).
+  int num_replicas = 1;
+  int num_partitions = 1;
 };
 
 struct LoadedExecutableImpl {
@@ -776,11 +843,12 @@ PJRT_Error *pjrt_device_get_description(PJRT_Device_GetDescription_Args *args) {
   TRACE("Device_GetDescription");
   CHECK_ARGS(args);
   auto *device = getImpl<DeviceImpl>(args->device->impl);
-  // The DeviceDescription handle aliases the description owned by the device;
-  // the impl pointer just points into the device storage.
-  static thread_local PJRT_DeviceDescription stub_handle{nullptr};
-  stub_handle.impl = &device->description;
-  args->device_description = &stub_handle;
+  // Each device owns a stable description handle (this API version has no
+  // DeviceDescription_Destroy; the description is borrowed from the device).
+  // The old code returned a single static thread_local handle whose impl was
+  // overwritten on every call, so two live handles aliased and the first
+  // caller's handle silently pointed at the second device's description.
+  args->device_description = &device->description_handle;
   return nullptr;
 }
 
@@ -1101,7 +1169,29 @@ PJRT_Error *pjrt_client_buffer_from_host_buffer(
     return makeError(PJRT_Error_Code_UNIMPLEMENTED,
                      "unsupported PJRT_Buffer_Type in BufferFromHostBuffer");
 
+  if (args->num_dims > 0 && args->dims == nullptr)
+    return makeError(PJRT_Error_Code_INVALID_ARGUMENT,
+                     "BufferFromHostBuffer: num_dims > 0 but dims is null");
+
   std::vector<int64_t> dims(args->dims, args->dims + args->num_dims);
+  // Client-provided dims are untrusted: negative values would wrap to huge
+  // size_t in elementCount, and an unchecked product can overflow into an
+  // undersized allocation followed by an overflowing memcpy.
+  size_t count = 1;
+  for (int64_t d : dims) {
+    if (d < 0)
+      return makeError(PJRT_Error_Code_INVALID_ARGUMENT,
+                       "BufferFromHostBuffer: negative dimension " +
+                           std::to_string(d));
+    if (d != 0 && count > std::numeric_limits<size_t>::max() /
+                             static_cast<size_t>(d))
+      return makeError(PJRT_Error_Code_INVALID_ARGUMENT,
+                       "BufferFromHostBuffer: dimension product overflows");
+    count *= static_cast<size_t>(d);
+  }
+  if (count > std::numeric_limits<size_t>::max() / bytes_per)
+    return makeError(PJRT_Error_Code_INVALID_ARGUMENT,
+                     "BufferFromHostBuffer: byte size overflows");
 
   // If byte_strides describes a row-major dense layout, treat as default.
   // Anything more exotic (transposed views, padded layouts) is S1+ work.
@@ -1119,9 +1209,13 @@ PJRT_Error *pjrt_client_buffer_from_host_buffer(
           "(v1)");
   }
 
-  size_t total = elementCount(dims) * bytes_per;
+  size_t total = count * bytes_per;
+  if (total > 0 && args->data == nullptr)
+    return makeError(PJRT_Error_Code_INVALID_ARGUMENT,
+                     "BufferFromHostBuffer: data is null for a non-empty "
+                     "buffer");
   std::vector<uint8_t> data(total);
-  if (args->data && total > 0) std::memcpy(data.data(), args->data, total);
+  if (total > 0) std::memcpy(data.data(), args->data, total);
 
   auto *client = getImpl<ClientImpl>(args->client->impl);
   args->buffer = makeBuffer(client, std::move(dims), args->type, std::move(data));
@@ -1133,7 +1227,7 @@ PJRT_Error *pjrt_buffer_increase_external_reference_count(
     PJRT_Buffer_IncreaseExternalReferenceCount_Args *args) {
   TRACE("Buffer_IncreaseExternalReferenceCount");
   CHECK_ARGS(args);
-  ++getImpl<BufferImpl>(args->buffer->impl)->external_refs;
+  getImpl<BufferImpl>(args->buffer->impl)->external_refs.fetch_add(1);
   return nullptr;
 }
 
@@ -1142,10 +1236,13 @@ PJRT_Error *pjrt_buffer_decrease_external_reference_count(
   TRACE("Buffer_DecreaseExternalReferenceCount");
   CHECK_ARGS(args);
   auto *buf = getImpl<BufferImpl>(args->buffer->impl);
-  if (buf->external_refs <= 0)
+  if (buf->external_refs.load() <= 0)
     return makeError(PJRT_Error_Code_FAILED_PRECONDITION,
                      "external reference count already zero");
-  --buf->external_refs;
+  buf->external_refs.fetch_sub(1);
+  // If this was the last external reference and the buffer was already
+  // deleted, the deferred data release happens now.
+  releaseBufferDataIfOrphaned(buf);
   return nullptr;
 }
 
@@ -1167,7 +1264,18 @@ PJRT_Error *pjrt_buffer_unsafe_pointer(PJRT_Buffer_UnsafePointer_Args *args) {
 
 PJRT_Error *pjrt_buffer_destroy(PJRT_Buffer_Destroy_Args *args) {
   if (!args || !args->buffer) return nullptr;
-  delete getImpl<BufferImpl>(args->buffer->impl);
+  auto *impl = getImpl<BufferImpl>(args->buffer->impl);
+  // Destroy frees the buffer object. If external references are still
+  // outstanding the client is violating the API contract (Decrease must
+  // come first), but the raw bytes may still be pointed at by NumPy /
+  // DLPack users — park them until process exit rather than leave them
+  // dangling.
+  if (impl->external_refs.load() > 0) {
+    TRACE("Buffer_Destroy with outstanding external references — parking data");
+    std::lock_guard<std::mutex> lk(g_orphaned_buffer_data_mu);
+    g_orphaned_buffer_data.push_back(std::move(impl->data));
+  }
+  delete impl;
   delete args->buffer;
   return nullptr;
 }
@@ -1175,9 +1283,12 @@ PJRT_Error *pjrt_buffer_destroy(PJRT_Buffer_Destroy_Args *args) {
 PJRT_Error *pjrt_buffer_delete(PJRT_Buffer_Delete_Args *args) {
   CHECK_ARGS(args);
   auto *buf = getImpl<BufferImpl>(args->buffer->impl);
-  buf->deleted = true;
-  buf->data.clear();
-  buf->data.shrink_to_fit();
+  buf->deleted.store(true);
+  // The header contract: while external references are outstanding the raw
+  // data "should not be deleted or moved" (NumPy/DLPack may hold pointers
+  // into it). Defer the release until the count drops to zero — done here
+  // when unreferenced, or in Decrease when the last reference goes away.
+  releaseBufferDataIfOrphaned(buf);
   return nullptr;
 }
 
@@ -4481,12 +4592,140 @@ std::string runBytecodeToTextUntimed(const char *bytecode, size_t n,
   return text;
 }
 
+// Read a proto varint at *i, advancing past it. Returns false on truncation.
+bool protoReadVarint(llvm::StringRef b, size_t *i, uint64_t *out) {
+  uint64_t v = 0;
+  int shift = 0;
+  while (*i < b.size() && shift < 64) {
+    uint8_t byte = static_cast<uint8_t>(b[*i]);
+    ++*i;
+    v |= static_cast<uint64_t>(byte & 0x7f) << shift;
+    if (!(byte & 0x80)) {
+      *out = v;
+      return true;
+    }
+    shift += 7;
+  }
+  return false;
+}
+
+// Extract num_replicas/num_partitions from the serialized CompileOptionsProto
+// a PJRT client sends. No protobuf dependency in v1, so this is a minimal
+// wire-format scanner. Layout verified empirically against jaxlib 0.10's
+// CompileOptions.SerializeAsString(): the ExecutableBuildOptions message
+// sits in top-level field 3 (wire type 2), with num_replicas at inner field
+// 4 and num_partitions at inner field 5, both varints. Unknown fields are
+// skipped per wire type; malformed input fails LOUD — a false rejection is
+// better than a silently ignored multi-replica request. RE-VERIFY the field
+// numbers when the tested jaxlib range in pyproject.toml changes.
+std::string scanCompileOptions(llvm::StringRef b, int *num_replicas,
+                               int *num_partitions) {
+  *num_replicas = 1;
+  *num_partitions = 1;
+  size_t i = 0;
+  while (i < b.size()) {
+    uint64_t key;
+    if (!protoReadVarint(b, &i, &key))
+      return "truncated field key";
+    uint64_t field = key >> 3, wire = key & 7;
+    if (wire == 0) {
+      uint64_t v;
+      if (!protoReadVarint(b, &i, &v)) return "truncated varint";
+    } else if (wire == 1) {
+      if (i + 8 > b.size()) return "truncated fixed64";
+      i += 8;
+    } else if (wire == 5) {
+      if (i + 4 > b.size()) return "truncated fixed32";
+      i += 4;
+    } else if (wire == 2) {
+      uint64_t len;
+      if (!protoReadVarint(b, &i, &len)) return "truncated length";
+      if (len > b.size() - i) return "truncated length-delimited field";
+      if (field == 3) {
+        // Embedded ExecutableBuildOptions message: scan its varint fields.
+        llvm::StringRef sub = b.substr(i, static_cast<size_t>(len));
+        size_t j = 0;
+        while (j < sub.size()) {
+          uint64_t skey;
+          if (!protoReadVarint(sub, &j, &skey))
+            return "truncated inner field key";
+          uint64_t sfield = skey >> 3, swire = skey & 7;
+          if (swire == 0) {
+            uint64_t v;
+            if (!protoReadVarint(sub, &j, &v))
+              return "truncated inner varint";
+            if (sfield == 4) *num_replicas = static_cast<int>(v);
+            else if (sfield == 5) *num_partitions = static_cast<int>(v);
+          } else if (swire == 1) {
+            if (j + 8 > sub.size()) return "truncated inner fixed64";
+            j += 8;
+          } else if (swire == 5) {
+            if (j + 4 > sub.size()) return "truncated inner fixed32";
+            j += 4;
+          } else if (swire == 2) {
+            uint64_t slen;
+            if (!protoReadVarint(sub, &j, &slen))
+              return "truncated inner length";
+            if (slen > sub.size() - j) return "truncated inner field";
+            j += static_cast<size_t>(slen);
+          } else {
+            return "unsupported inner wire type";
+          }
+        }
+      }
+      i += static_cast<size_t>(len);
+    } else {
+      return "unsupported wire type";
+    }
+  }
+  return "";
+}
+
+// FNV-1a 64 over the program source plus the replica/partition counts — a
+// stable, dependency-free executable fingerprint for PJRT compile caches.
+std::string fingerprintForSource(llvm::StringRef source, int num_replicas,
+                                 int num_partitions) {
+  uint64_t h = 14695981039346656037ULL;
+  auto mix = [&h](uint8_t byte) {
+    h ^= byte;
+    h *= 1099511628211ULL;
+  };
+  for (char c : source) mix(static_cast<uint8_t>(c));
+  for (int v : {num_replicas, num_partitions})
+    for (int i = 0; i < 4; ++i)
+      mix(static_cast<uint8_t>(static_cast<unsigned>(v) >> (8 * i)));
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "csm-%016llx",
+                static_cast<unsigned long long>(h));
+  return buf;
+}
+
 PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
   TRACE("Client_Compile");
   CHECK_ARGS(args);
   if (!args->program || !args->program->code || args->program->code_size == 0)
     return makeError(PJRT_Error_Code_INVALID_ARGUMENT,
                      "Compile: empty program");
+
+  // Read the serialized CompileOptionsProto for num_replicas/num_partitions.
+  // v1 is single-device (DESIGN.md C6), so anything but 1/1 is a loud
+  // UNIMPLEMENTED rather than a silently wrong executable.
+  int num_replicas = 1, num_partitions = 1;
+  if (args->compile_options && args->compile_options_size > 0) {
+    llvm::StringRef opts(args->compile_options, args->compile_options_size);
+    if (std::string err = scanCompileOptions(opts, &num_replicas,
+                                             &num_partitions);
+        !err.empty())
+      return makeError(PJRT_Error_Code_INVALID_ARGUMENT,
+                       "Compile: malformed compile options: " + err);
+    if (num_replicas != 1 || num_partitions != 1)
+      return makeError(
+          PJRT_Error_Code_UNIMPLEMENTED,
+          "Compile: num_replicas=" + std::to_string(num_replicas) +
+              " num_partitions=" + std::to_string(num_partitions) +
+              " requested, but v1 supports exactly 1 replica / 1 partition "
+              "(single device, DESIGN.md C6)");
+  }
 
   llvm::StringRef format(args->program->format, args->program->format_size);
   if (format != "mlir")
@@ -4608,6 +4847,10 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
       }
     }
     loaded->executable->num_outputs = loaded->sim_artifact.outputs.size();
+    loaded->executable->fingerprint =
+        fingerprintForSource(source, num_replicas, num_partitions);
+    loaded->executable->num_replicas = num_replicas;
+    loaded->executable->num_partitions = num_partitions;
     auto *client = getImpl<ClientImpl>(args->client->impl);
     loaded->devices = client->device_ptrs;
     args->executable = new PJRT_LoadedExecutable{loaded.release()};
@@ -4651,6 +4894,10 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
   loaded->executable->output_types = std::move(result.output_types);
   loaded->executable->num_outputs = loaded->executable->output_dims.size();
   loaded->executable->program = std::move(result.program);
+  loaded->executable->fingerprint =
+      fingerprintForSource(source, num_replicas, num_partitions);
+  loaded->executable->num_replicas = num_replicas;
+  loaded->executable->num_partitions = num_partitions;
   auto *client = getImpl<ClientImpl>(args->client->impl);
   loaded->devices = client->device_ptrs;
   args->executable = new PJRT_LoadedExecutable{loaded.release()};
@@ -4743,9 +4990,15 @@ PJRT_Error *pjrt_loaded_executable_fingerprint(
     PJRT_LoadedExecutable_Fingerprint_Args *args) {
   TRACE("LoadedExecutable_Fingerprint");
   CHECK_ARGS(args);
-  static const char kFp[] = "cerebrasstablehlo-s0";
-  args->executable_fingerprint = kFp;
-  args->executable_fingerprint_size = sizeof(kFp) - 1;
+  auto *loaded = getImpl<LoadedExecutableImpl>(args->executable->impl);
+  if (!loaded->executable)
+    return makeError(PJRT_Error_Code_FAILED_PRECONDITION,
+                     "LoadedExecutable_Fingerprint on an executable without "
+                     "metadata");
+  // Per-executable fingerprint derived from the program source at compile
+  // time (was a constant shared by every executable — see ExecutableImpl).
+  args->executable_fingerprint = loaded->executable->fingerprint.data();
+  args->executable_fingerprint_size = loaded->executable->fingerprint.size();
   return nullptr;
 }
 
@@ -4769,7 +5022,8 @@ PJRT_Error *
 pjrt_executable_num_replicas(PJRT_Executable_NumReplicas_Args *args) {
   TRACE("Executable_NumReplicas");
   CHECK_ARGS(args);
-  args->num_replicas = 1;
+  args->num_replicas =
+      getImpl<ExecutableImpl>(args->executable->impl)->num_replicas;
   return nullptr;
 }
 
@@ -4777,7 +5031,8 @@ PJRT_Error *
 pjrt_executable_num_partitions(PJRT_Executable_NumPartitions_Args *args) {
   TRACE("Executable_NumPartitions");
   CHECK_ARGS(args);
-  args->num_partitions = 1;
+  args->num_partitions =
+      getImpl<ExecutableImpl>(args->executable->impl)->num_partitions;
   return nullptr;
 }
 
@@ -4798,9 +5053,9 @@ PJRT_Error *pjrt_executable_size_of_generated_code(
 
 PJRT_Error *pjrt_executable_fingerprint(PJRT_Executable_Fingerprint_Args *args) {
   CHECK_ARGS(args);
-  static const char kFp[] = "cerebrasstablehlo-s0";
-  args->executable_fingerprint = kFp;
-  args->executable_fingerprint_size = sizeof(kFp) - 1;
+  auto *exe = getImpl<ExecutableImpl>(args->executable->impl);
+  args->executable_fingerprint = exe->fingerprint.data();
+  args->executable_fingerprint_size = exe->fingerprint.size();
   return nullptr;
 }
 
