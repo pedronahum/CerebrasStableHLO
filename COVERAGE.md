@@ -240,16 +240,20 @@ import all agree with XLA:CPU on the simulator).
 Mirrors MetalHLO's `Examples/FlaxExample/flax_metalhlo_example.py` for
 the subset we support. Run `python test/flax_probe.py` to refresh.
 
-| module | status | notes |
-|---|---|---|
-| `nn.Dense` | ✓ pass | `@gemm + @reshape + @broadcast + @add` chain |
-| `nn.Dense → relu → nn.Dense` (MLP) | ✓ pass | 9 rects; chains through composer |
-| `nn.Dense → softmax` | ✓ pass | bias add + softmax pattern |
-| `nn.LayerNorm` | ✓ pass | a Flax-specific `tryMatchFlaxLayerNorm` recognizes the `E[x²] - E[x]²` variance shape (vs the hand-written `(x-mean)²` form). Both forms now lower to `@layernorm`. |
-| `nn.RMSNorm` | ✓ pass | `tryMatchFlaxRmsNorm` recognizes the Flax form (`x * rsqrt(mean(x²) + eps) * gamma`) including the vestigial `subtract(x, broadcast(0))` Flax leaves in to share code with LayerNorm |
-| `nn.MultiHeadDotProductAttention` | ✗ fail | emits 4-D tensors `[B, T, H, D]` and uses batched `dot_general` (contracting on dim 2 instead of dim 1). My attention matcher is rank-2 only; would need a multi-head pattern that reshapes/transposes the heads dim through the kernel call. |
-| Flax `nnx.Linear`/`nnx.MLP` | ✓ pass | captured-constant hoisting (S4 Tier 2): the importer treats unabsorbed `stablehlo.constant` ops as synthetic block-args `in<N+j>`, the translate binary writes their bytes to `<artifact>/constants/in<N+j>.bin`, and PJRT Execute supplies them alongside JAX's inputs |
-| TinyBlock (LN + MHA + LN + MLP) | ✗ fail | uses 3-D tensors `[B, T, D]`; the importer's reduce path is rank-2 only. Also inherits the MHA failure. |
+Measured 2026-12-24 by `python test/flax_probe.py`: **31 pass, 0 fail,
+0 skipped**, every probe at max|diff| = 0 vs the CPU reference. The probe
+covers `nn.Dense`, MLPs, `Dense→softmax`, `nn.LayerNorm` and `nn.RMSNorm`
+(dedicated Flax matchers `tryMatchFlaxLayerNorm` / `tryMatchFlaxRmsNorm` in
+StablehloToFabric.cpp recognize Flax's `E[x²]−E[x]²` and
+`x·rsqrt(mean(x²)+eps)·gamma` shapes), multi-head attention (H=1/2/4,
+`nn.MultiHeadDotProductAttention` on 4-D `[B,T,H,D]` tensors), TinyBlock,
+a two-block transformer, a GPT-2 block, a Llama block (RMS + SwiGLU),
+batch > 1, a dozen activation epilogues, Embed→Dense, GroupNorm, a
+multi-output Dense + GELU, and the NNX modules (`nnx.Linear`/`nnx.MLP` via
+captured-constant hoisting, S4 Tier 2: unabsorbed `stablehlo.constant` ops
+become synthetic block-args `in<N+j>` whose bytes the translate binary
+writes to `<artifact>/constants/in<N+j>.bin`). Run the probe for the full
+list; this table is a summary, not an exhaustive matrix.
 
 ## Still on the S4 push (known loud-fail)
 

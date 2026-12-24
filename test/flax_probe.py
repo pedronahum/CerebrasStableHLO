@@ -7,16 +7,14 @@ the simulator backend is f32-only). Forward is `jax.jit`-compiled with
 `device=sim` so the compile + execute go through the cerebrasstablehlo
 PJRT plugin and its simulator backend.
 
-Status (latest run):
-  - **PASS** (Linen): Dense, MLP (Dense→relu→Dense), Dense→softmax
-    classifier
-  - **PASS** (NNX): NNX Linear, NNX MLP — captured-constant hoisting
-    (S4 Tier 2) treats inline weight constants as synthetic block
-    args and pre-bakes their bytes into the artifact dir.
-  - **FAIL** (Linen): LayerNorm, RMSNorm, MultiHeadAttention, the tiny
-    pre-LN block — Flax's normalize IR uses `chlo.square` + a
-    different reduce-then-divide shape than my matcher recognises, so
-    the patterns don't absorb cleanly.
+Status (measured 2026-12-24, `python test/flax_probe.py`):
+  **31 pass, 0 fail, 0 skipped** — every probe below passes with
+  max|diff| = 0 vs the CPU reference, including LayerNorm/RMSNorm
+  (dedicated Flax matchers in StablehloToFabric.cpp), multi-head
+  attention (H=1/2/4), TinyBlock, a two-block transformer, a GPT-2
+  block, a Llama block (RMS + SwiGLU), a multi-output Dense + GELU,
+  and the NNX modules (captured-constant hoisting, S4 Tier 2).
+  Run the probe to refresh this list; COVERAGE.md §Flax summarizes.
 """
 from __future__ import annotations
 

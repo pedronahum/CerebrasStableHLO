@@ -54,7 +54,7 @@ tlaloc rows are from October 2026.
 |---|---|
 | JAX forward programs (`test/pjrt_jax_simulator_test.py` and friends) | 31 / 31 on the simulator |
 | `jax.grad` (RMSNorm, MLP and others) | 10 / 10 on the simulator |
-| Flax probe (Linen and NNX: Dense, MLP, LayerNorm, RMSNorm, MHA, a tiny transformer block) | 9 / 9 |
+| Flax probe (`test/flax_probe.py`: Linen + NNX — Dense, MLP, LayerNorm, RMSNorm, multi-head attention, TinyBlock, GPT-2/Llama blocks, multi-output, activations, …) | 31 / 31 (measured 2026-12-24) |
 | Tiny GPT (2 layers) | end-to-end on the simulator |
 | tlaloc corpus (281 StableHLO programs) accepted by the importer | 270 (277 with `CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link`) |
 | tlaloc device suite on the simulator | 134 pass, 68 skip, 11 fail at the last full run; since then GatedDeltaOps (4 / 4) and BlockwisePagedAttention (4 pass, 1 skip) pass, which leaves MoeExperts, Qwen35MoeParity and CausalLmTraining |
