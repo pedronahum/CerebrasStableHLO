@@ -88,6 +88,7 @@
 {"sh_erff", 656, 260},
 {"sh_erfcf", 1320, 40},
 {"sh_erfinvf", 1676, 38},
+{"sh_besseli1ef", 1172, 42},
 {"sh_asinf", 1040, 42},
 {"sh_acosf", 1052, 38},
 {"sh_sinhf", 2212, 28},

@@ -125,6 +125,44 @@ def main() -> int:
     got, want = raw(unary_program(["acosh"], big.size), big)
     check("chlo.acosh", got[0], want[0], ulps=6, atol=1e-7)
 
+    print("\n--- chlo.bessel_i1e ---")
+    # A frontend hands a chlo op to the plugin as a stablehlo.composite
+    # whose name the importer knows: inlineComposites turns it back into
+    # the chlo op, which the prelude helper computes (Cephes' i1e,
+    # expanded as XLA's chlo-to-stablehlo legalization does for f32).
+    # JAX legalizes the decomposition body itself, so XLA:CPU executes
+    # that body as the reference; a frontend that sends the raw chlo op
+    # (tlaloc) reaches the same helper directly.
+    bess = np.concatenate([edge, np.linspace(0, 8, 200, dtype=np.float32),
+                           np.linspace(8, 700, 200, dtype=np.float32)[1:],
+                           rng.uniform(0, 700, 100).astype(np.float32),
+                           -rng.uniform(0, 700, 50).astype(np.float32),
+                           np.array([np.nextafter(np.float32(8.0),
+                                                  np.float32(0)),
+                                     np.nextafter(np.float32(8.0),
+                                                  np.float32(100))],
+                                    np.float32)])
+    nb = bess.size
+    tb = f"tensor<{nb}xf32>"
+    btext = f'''
+"builtin.module"() ({{
+  "func.func"() <{{function_type = ({tb}) -> {tb}, sym_name = "impl", sym_visibility = "private"}}> ({{
+  ^bb0(%arg0: {tb}):
+    %0 = "chlo.bessel_i1e"(%arg0) : ({tb}) -> {tb}
+    "func.return"(%0) : ({tb}) -> ()
+  }}) : () -> ()
+  "func.func"() <{{function_type = ({tb}) -> {tb}, sym_name = "main", sym_visibility = "public"}}> ({{
+  ^bb0(%arg0: {tb}):
+    %0 = "stablehlo.composite"(%arg0) <{{decomposition = @impl, name = "chlo.bessel_i1e", version = 1 : i32}}> : ({tb}) -> {tb}
+    "func.return"(%0) : ({tb}) -> ()
+  }}) : () -> ()
+}}) : () -> ()
+'''
+    got, want = raw(btext, bess)
+    check("chlo.bessel_i1e", got[0], want[0], ulps=16, atol=1e-7)
+    got, want = both(lambda x: jax.scipy.special.i1e(x), bess)
+    check("jax i1e", got, want, ulps=16, atol=1e-7)
+
     print("\n--- through jax.jit ---")
     got, want = both(lambda x, u, b: (lax.erf(x), lax.erfc(x), lax.erf_inv(u),
                                       jnp.arcsinh(x), jnp.arccosh(b),

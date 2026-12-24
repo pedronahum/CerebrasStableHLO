@@ -1176,8 +1176,9 @@ fn sh_expf(x: f32) f32 {
 }
 // chlo special functions, expanded as XLA's chlo-to-stablehlo legalization
 // does for f32: erf (rational approximation on [-4, 4]), erfc (1 - erf
-// below 1, then Cephes' erfc), erf_inv (Giles), the inverse trigonometric
-// and hyperbolic functions through atan2, log1p and expm1.
+// below 1, then Cephes' erfc), erf_inv (Giles), bessel_i1e (Cephes' i1e
+// Clenshaw fits), the inverse trigonometric and hyperbolic functions
+// through atan2, log1p and expm1.
 fn sh_erff(xx: f32) f32 {
   if (sh_isnan(xx)) { return xx; }
   var x = xx;
@@ -1262,6 +1263,48 @@ fn sh_erfinvf(x: f32) f32 {
     p = 2.83297682 + p * w;
   }
   return p * x;
+}
+// chlo.bessel_i1e, expanded as XLA's chlo-to-stablehlo legalization does
+// for f32 (Cephes' i1e: Clenshaw evaluations of the Chebyshev fits on
+// [0, 8] and [8, inf), then sign(x) * f(|x|); the coefficients are XLA's
+// f32 constants).
+fn sh_besseli1ef(xx: f32) f32 {
+  if (sh_isnan(xx)) { return xx; }
+  const ax = sh_absf(xx);
+  const z: f32 = 0.0;
+  // |x| <= 8: Clenshaw on t = 0.5*|x| - 2
+  const t = ax * 0.5 - 2.0;
+  var b01 = t * z + 9.38153732e-09;
+  var b02 = t * b01 - 4.44505908e-08;
+  var b03 = t * b02 - b01 + 2.00329481e-07;
+  var b04 = t * b03 - b02 - 8.56872e-07;
+  var b05 = t * b04 - b03 + 3.47025139e-06;
+  var b06 = t * b05 - b04 - 1.32731639e-05;
+  var b07 = t * b06 - b05 + 4.78156508e-05;
+  var b08 = t * b07 - b06 - 0.000161760821;
+  var b09 = t * b08 - b07 + 0.000512286;
+  var b10 = t * b09 - b08 - 0.00151357241;
+  var b11 = t * b10 - b09 + 0.0041564228;
+  var b12 = t * b11 - b10 - 0.0105640851;
+  var b13 = t * b12 - b11 + 0.0247264486;
+  var b14 = t * b13 - b12 - 0.0529459827;
+  var b15 = t * b14 - b13 + 0.102643661;
+  var b16 = t * b15 - b14 - 0.176416516;
+  var b17 = t * b16 - b15 + 0.252587199;
+  const small = ax * ((b17 - b15) * 0.5);
+  // |x| > 8: Clenshaw on u = 32/|x| - 2
+  const u = 32.0 / ax - 2.0;
+  var c01 = u * z - 3.83538046e-09;
+  var c02 = u * c01 - 2.63146891e-08;
+  var c03 = u * c02 - c01 - 2.51223611e-07;
+  var c04 = u * c03 - c02 - 3.88256467e-06;
+  var c05 = u * c04 - c03 - 0.000110588939;
+  var c06 = u * c05 - c04 - 0.00976109784;
+  var c07 = u * c06 - c05 + 0.778576255;
+  const large = (c07 - c05) * 0.5 / math.sqrt_f32(ax);
+  var r = small;
+  if (ax > 8.0) { r = large; }
+  return sh_signf(xx) * r;
 }
 fn sh_asinf(x: f32) f32 {
   return 2.0 * sh_atan2f(x, 1.0 + math.sqrt_f32((1.0 - x) * (1.0 + x)));
@@ -1630,7 +1673,7 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
       n == "chlo.asinh" || n == "chlo.acosh" || n == "chlo.atanh" ||
       n == "chlo.tan" || n == "chlo.square" || n == "chlo.conj" ||
       n == "chlo.is_inf" || n == "chlo.is_pos_inf" ||
-      n == "chlo.is_neg_inf") {
+      n == "chlo.is_neg_inf" || n == "chlo.bessel_i1e") {
     if (!arity(1))
       return false;
     const std::string &x = a[0];
@@ -1720,6 +1763,7 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
         {"chlo.erf", "sh_erff"},
         {"chlo.erfc", "sh_erfcf"},
         {"chlo.erf_inv", "sh_erfinvf"},
+        {"chlo.bessel_i1e", "sh_besseli1ef"},
         {"chlo.asin", "sh_asinf"},
         {"chlo.acos", "sh_acosf"},
         {"chlo.sinh", "sh_sinhf"},
@@ -1986,7 +2030,8 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
 bool isChloElementwise(llvm::StringRef name) {
   static const char *kChlo[] = {
       "chlo.lgamma", "chlo.digamma", "chlo.polygamma", "chlo.erf",
-      "chlo.erfc", "chlo.erf_inv", "chlo.asin", "chlo.acos", "chlo.atan",
+      "chlo.erfc", "chlo.erf_inv", "chlo.bessel_i1e", "chlo.asin",
+      "chlo.acos", "chlo.atan",
       "chlo.sinh", "chlo.cosh", "chlo.asinh", "chlo.acosh", "chlo.atanh",
       "chlo.tan", "chlo.square", "chlo.conj", "chlo.is_inf",
       "chlo.is_pos_inf", "chlo.is_neg_inf", "chlo.next_after", "chlo.zeta"};

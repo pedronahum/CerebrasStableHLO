@@ -684,6 +684,7 @@ on in-range, negative, past-the-end and extreme values
   `cosh` only. Switching `exponential` to it changes every program that
   uses exp, so it needs a full tlaloc re-run first.
 - **chlo accuracy:** against XLA:CPU the chlo helpers are within 3 ulps,
-  except erfc (12 ulps) and sinh (8 ulps); see chlo_simulator_test.py.
-- **Still typed errors:** `chlo.bessel_i1e` (and other chlo ops JAX does
-  not emit as such), complex types.
+  except erfc (12 ulps), sinh (8 ulps) and bessel_i1e (7 ulps); see
+  chlo_simulator_test.py.
+- **Still typed errors:** chlo ops outside the supported list (those JAX
+  does not emit as such), complex types.
