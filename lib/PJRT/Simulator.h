@@ -90,6 +90,15 @@ struct Artifact {
 /// CEREBRASSTABLEHLO_CSLC_CACHE).
 std::string cacheRoot(const std::string &buildRoot);
 
+/// The repository root, derived from the calling binary's own path
+/// (dladdr) by walking up until the source-tree marker
+/// (lib/PJRT/Simulator.h) is found. Works for both the plugin dylib and
+/// the cerebrasstablehlo-sim-compile tool. "" when unknown — callers
+/// should then require the relevant env var (CEREBRASSTABLEHLO_REPO_PARENT
+/// / CEREBRASSTABLEHLO_BUILD_ROOT) with a loud error instead of falling
+/// back to a hardcoded path.
+std::string repoRootFromBinary();
+
 /// SHA-256 of the length-prefixed `parts`, as hex.
 std::string contentHash(const std::vector<std::string> &parts);
 

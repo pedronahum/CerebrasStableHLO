@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <sys/socket.h>
@@ -32,6 +33,25 @@ namespace simulator {
 bool backendEnabled() {
   const char *e = std::getenv("CEREBRASSTABLEHLO_BACKEND");
   return e && std::string(e) == "simulator";
+}
+
+std::string repoRootFromBinary() {
+  Dl_info info;
+  if (!dladdr(reinterpret_cast<void *>(&repoRootFromBinary), &info) ||
+      !info.dli_fname)
+    return "";
+  std::string path = info.dli_fname;
+  // Walk up from the binary (build/lib/PJRT/*.dylib or
+  // build/tools/cerebrasstablehlo-sim-compile/*) until the source-tree
+  // marker appears; bounded so a strange layout cannot loop.
+  for (int up = 0; up < 8; ++up) {
+    size_t slash = path.rfind('/');
+    if (slash == std::string::npos) return "";
+    path.resize(slash);
+    std::error_code ec;
+    if (fs::exists(path + "/lib/PJRT/Simulator.h", ec)) return path;
+  }
+  return "";
 }
 
 bool timingEnabled() {
@@ -72,6 +92,20 @@ std::string shellQuote(const std::string &s) {
   }
   out += "'";
   return out;
+}
+
+/// The repo parent for VM-side paths (the directory holding both this
+/// repo and the CerebrasHLO sibling): CEREBRASSTABLEHLO_REPO_PARENT when
+/// set, else the parent of the binary-derived repo root. "" when neither
+/// resolves — callers turn that into a typed error naming the env var
+/// instead of falling back to a hardcoded path.
+std::string repoParentDefault() {
+  const char *e = std::getenv("CEREBRASSTABLEHLO_REPO_PARENT");
+  if (e && *e) return e;
+  std::string root = repoRootFromBinary();
+  if (root.empty()) return "";
+  size_t slash = root.rfind('/');
+  return slash == std::string::npos ? "" : root.substr(0, slash);
 }
 
 /// Run a subprocess; return the exit code. stdout + stderr are appended
@@ -774,8 +808,10 @@ std::string compile(const std::string &mlirSource,
   // macOS, so the host-side call is the same regardless of where it
   // runs.
   std::string vm = getEnvOr("CEREBRASSTABLEHLO_VM", "cs_sdk");
-  std::string repoParent =
-      getEnvOr("CEREBRASSTABLEHLO_REPO_PARENT", "/Users/pedro/programming");
+  std::string repoParent = repoParentDefault();
+  if (repoParent.empty())
+    return "simulator: cannot determine the repository parent from the "
+           "binary path — set CEREBRASSTABLEHLO_REPO_PARENT";
   std::string cslcDriver = repoParent + "/CerebrasHLO/runtime/cerebrashlo/"
                                         "cslc_driver.py";
 
@@ -1286,8 +1322,10 @@ std::string execute(const Artifact &art,
   }
 
   std::string vm = getEnvOr("CEREBRASSTABLEHLO_VM", "cs_sdk");
-  std::string repoParent =
-      getEnvOr("CEREBRASSTABLEHLO_REPO_PARENT", "/Users/pedro/programming");
+  std::string repoParent = repoParentDefault();
+  if (repoParent.empty())
+    return "simulator: cannot determine the repository parent from the "
+           "binary path — set CEREBRASSTABLEHLO_REPO_PARENT";
 
   std::string runner =
       getEnvOr("CEREBRASSTABLEHLO_SIMULATOR_RUN",

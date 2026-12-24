@@ -4425,20 +4425,12 @@ bool looksLikeMlirBytecode(const char *data, size_t n) {
 // Shell out to the JAX-side bytecode_to_text.py helper. Pipes the bytecode
 // to its stdin and reads MLIR text from stdout. Returns the text on success
 // or an empty string on failure (with `err` populated).
-// The repository root, from this plugin library's own path
-// (<repo>/build/lib/PJRT/libPJRTCerebrasStableHLO.dylib), or "" if unknown.
+// The repository root, from this plugin library's own path, or "" if
+// unknown. Delegates to the shared marker-based ascent in Simulator.cpp
+// (walks up until lib/PJRT/Simulator.h is found) so the dylib and the
+// sim-compile tool resolve the same way.
 std::string pluginRepoRoot() {
-  Dl_info info;
-  if (!dladdr(reinterpret_cast<void *>(&pluginRepoRoot), &info) ||
-      !info.dli_fname)
-    return "";
-  std::string path = info.dli_fname;
-  for (int up = 0; up < 4; ++up) {
-    size_t slash = path.rfind('/');
-    if (slash == std::string::npos) return "";
-    path.resize(slash);
-  }
-  return path;
+  return cerebrasstablehlo::simulator::repoRootFromBinary();
 }
 
 // Helper locations: the env vars the JAX entry point sets, else the repo's
@@ -4478,8 +4470,17 @@ std::string bytecodeTextCachePath(const char *bytecode, size_t n) {
   namespace sim = cerebrasstablehlo::simulator;
   if (!sim::backendEnabled()) return "";
   const char *br = std::getenv("CEREBRASSTABLEHLO_BUILD_ROOT");
-  std::string root = sim::cacheRoot(
-      br ? br : "/Users/pedro/programming/CerebrasStableHLO/build");
+  std::string buildRoot;
+  if (br && *br) {
+    buildRoot = br;
+  } else {
+    // Default: <repo>/build, derived from the plugin's own path (was a
+    // hardcoded /Users/pedro path). Unresolvable root → cache off.
+    std::string repoRoot = pluginRepoRoot();
+    if (repoRoot.empty()) return "";
+    buildRoot = repoRoot + "/build";
+  }
+  std::string root = sim::cacheRoot(buildRoot);
   std::string script = helperScript();
   if (root.empty() || script.empty()) return "";
   std::ifstream sf(script, std::ios::binary);
@@ -4782,10 +4783,15 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
     if (const char *e = std::getenv("CEREBRASSTABLEHLO_BUILD_ROOT")) {
       buildRoot = e;
     } else {
-      // Default: alongside the plugin .so. Mirrors the path the JAX
-      // entry point computed when registering the plugin (build/lib/PJRT
-      // ... build/).
-      buildRoot = "/Users/pedro/programming/CerebrasStableHLO/build";
+      // Default: <repo>/build, derived from the plugin's own path (was a
+      // hardcoded /Users/pedro path).
+      std::string repoRoot = pluginRepoRoot();
+      if (repoRoot.empty())
+        return makeError(
+            PJRT_Error_Code_FAILED_PRECONDITION,
+            "Compile: cannot determine the repository root from the plugin "
+            "path — set CEREBRASSTABLEHLO_BUILD_ROOT");
+      buildRoot = repoRoot + "/build";
     }
     auto loaded = std::make_unique<LoadedExecutableImpl>();
     loaded->simulator_backend = true;

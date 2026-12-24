@@ -35,8 +35,19 @@ int main(int argc, char **argv) {
     buildRoot = argv[2];
   else if (const char *e = std::getenv("CEREBRASSTABLEHLO_BUILD_ROOT"))
     buildRoot = e;
-  else
-    buildRoot = "/Users/pedro/programming/CerebrasStableHLO/build";
+  else {
+    // Default: <repo>/build derived from the binary's own path (was a
+    // hardcoded /Users/pedro path).
+    std::string root = cerebrasstablehlo::simulator::repoRootFromBinary();
+    if (root.empty()) {
+      std::fprintf(stderr,
+                   "cerebrasstablehlo-sim-compile: cannot determine the "
+                   "repository root from the binary path — pass the build "
+                   "root as argv[2] or set CEREBRASSTABLEHLO_BUILD_ROOT\n");
+      return 2;
+    }
+    buildRoot = root + "/build";
+  }
   cerebrasstablehlo::simulator::Artifact art;
   std::string err =
       cerebrasstablehlo::simulator::compile(ss.str(), buildRoot, art);

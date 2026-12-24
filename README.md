@@ -156,6 +156,56 @@ parallel, while runs through `limactl` keep the machine-wide lock
 (Rosetta trips on `cs_python` processes started at once;
 `CEREBRASSTABLEHLO_SIMULATOR_LOCK=0` drops it).
 
+### Environment variable reference
+
+Host / plugin loading:
+
+| Variable | Meaning |
+|---|---|
+| `CEREBRASSTABLEHLO_PLUGIN_PATH` | Plugin dylib location for the JAX entry point (else auto-discovered). |
+| `CEREBRASSTABLEHLO_PYTHON` | Python used for the bytecode→text helper (default: the repo's `.venv/bin/python`; set by the JAX entry point). |
+| `CEREBRASSTABLEHLO_BYTECODE_TO_TEXT` | Path of `bytecode_to_text.py` (default: in-tree script). |
+| `CEREBRASSTABLEHLO_BUILD_ROOT` | Writable build directory for simulator workdirs/caches (default: `<repo>/build`, derived from the plugin's own path). |
+| `CEREBRASSTABLEHLO_REPO_PARENT` | Directory holding this repo and the `../CerebrasHLO` sibling (default: derived from the binary's path). |
+| `CEREBRASSTABLEHLO_TRANSLATE` | `cerebrasstablehlo-translate` binary for the simulator chain (default: `build/bin/`). |
+| `CEREBRASSTABLEHLO_TRACE=1` | stderr trace of PJRT entry points. |
+| `CEREBRASSTABLEHLO_LOWERING` | `auto` (default), `patterns`, or `generic`. |
+| `CEREBRASSTABLEHLO_GENERIC_DUMP=<file>` | Append every PE's generated CSL region to `<file>`. |
+
+Simulator backend:
+
+| Variable | Meaning |
+|---|---|
+| `CEREBRASSTABLEHLO_BACKEND=simulator` | Run through translate → CSL → cslc → WSE simulator instead of the host interpreter. |
+| `CEREBRASSTABLEHLO_VM` | Lima VM name (default `cs_sdk`). |
+| `CEREBRASSTABLEHLO_SDK_DIR` | SDK container directory hashed into cache keys (default `<repoParent>/cerebras/sdk`). |
+| `CEREBRASSTABLEHLO_FABRIC_DIMS=W,H` | Fabric size (default `32,12`). |
+| `CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link` | Leave borderline PE fits to cslc's link. |
+| `CEREBRASSTABLEHLO_CSLC_CACHE=<dir>\|off` | Compiled-artifact cache (default `build/cslc_cache`). |
+| `CEREBRASSTABLEHLO_EXEC_MEMO=run\|disk\|off` | Execute-output memo (default `run`: in-process; `disk`: across runs). The key covers the artifact, inputs, runner script and thread/timing config. |
+| `CEREBRASSTABLEHLO_SIMFAB_THREADS=auto\|default\|<n>` | Simulator worker threads. |
+| `CEREBRASSTABLEHLO_SIMULATOR_LOCK=0` | Drop the machine-wide `flock` around `limactl` runs. |
+| `CEREBRASSTABLEHLO_SIMULATOR_RUN=<path>` | Override the `simulator_run.py` runner path. |
+| `CEREBRASSTABLEHLO_SIM_SERVER=<port>` | Send executes to a long-lived runner (`tools/sim_server.sh start`). |
+| `CEREBRASSTABLEHLO_TIMING_LOG=<file>` | Append JSON timing lines. |
+| `CSLC_DRIVER_IDLE_TIMEOUT / _TIMEOUT / _RETRIES / _RETRY_LOG` | Passed through to `cslc_driver.py` inside the VM. |
+
+SPMD / generic-lowering debug knobs (see `GenericLowering.cpp` comments):
+
+| Variable | Meaning |
+|---|---|
+| `CEREBRASSTABLEHLO_SPMD_RANKS=<n>` | Run every result on n ranks instead of the fitted group size. |
+| `CEREBRASSTABLEHLO_SPMD_MAX_RANKS=<n>` | Cap the group-size search (default 384). |
+| `CEREBRASSTABLEHLO_SPMD_SEGMENTS=0` | Every rotation round crosses the fabric (debugging). |
+| `CEREBRASSTABLEHLO_SPMD_PIPE_WORDS=<n>` | Override the pipelined-all-gather word threshold; 0 turns it off. |
+| `CEREBRASSTABLEHLO_SPMD_PIPE_KINDS=<bits>` | Which collectives pipeline (default 3). |
+| `CEREBRASSTABLEHLO_SPMD_PIPE_CALLS=a-b` | Pipeline only calls in [a, b] (debugging aid). |
+| `CEREBRASSTABLEHLO_SPMD_REP_WORDS=<n>` | Override the replicated-value word threshold. |
+| `CEREBRASSTABLEHLO_SPMD_LINK_TRY=1` | Try further PE-fit candidates on link failure. |
+| `CEREBRASSTABLEHLO_SPMD_DEBUG=1` | SPMD debug output. |
+| `CEREBRASSTABLEHLO_SPMD_DEBUG_AXES=1` | Debug axis assignment. |
+| `CEREBRASSTABLEHLO_SPMD_NO_AXES=1` | Disable axis assignment. |
+
 ## Requirements
 
 - macOS on Apple silicon, Homebrew LLVM / MLIR 22 (the same toolchain as
