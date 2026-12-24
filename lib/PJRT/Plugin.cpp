@@ -4917,14 +4917,13 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
       }
     } else {
       // Legacy artifacts (no jax_inputs in jax_meta.json): the manifest
-      // carries each input's host-visible dtype ("f32", "i32", ...). Use it
-      // when recognized — the historical hardcoded F32 misdeclared i32 index
-      // tensors, which made execute-time input validation reject legitimate
-      // buffers. Unrecognized strings keep the historical F32 fallback
-      // (staging reads the manifest dtype directly, so only the PJRT-facing
-      // declaration is affected). Outputs stay hardcoded F32 (status quo:
-      // i32 outputs essentially always come through the jax_meta path,
-      // which declares them authoritatively).
+      // carries each buffer's host-visible dtype ("f32", "i32", ...). Use
+      // it when recognized — the historical hardcoded F32 misdeclared i32
+      // index tensors (inputs) and i32 results (outputs), which made
+      // execute-time input validation reject legitimate buffers and
+      // returned i32 buffers to JAX as f32. Unrecognized strings keep the
+      // historical F32 fallback (staging reads the manifest dtype
+      // directly, so only the PJRT-facing declaration is affected).
       std::map<int, int> typeByIdx;
       for (const auto &b : art.inputs) {
         if (b.name.rfind("in", 0) != 0) continue;
@@ -4944,7 +4943,9 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
       }
       for (const auto &b : art.outputs) {
         loaded->executable->output_dims.push_back(b.shape);
-        loaded->executable->output_types.push_back(PJRT_Buffer_Type_F32);
+        int t = simType(b.hostDtype);
+        loaded->executable->output_types.push_back(
+            t >= 0 ? (PJRT_Buffer_Type)t : PJRT_Buffer_Type_F32);
       }
     }
     loaded->executable->num_outputs = loaded->sim_artifact.outputs.size();
