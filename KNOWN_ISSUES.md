@@ -27,6 +27,7 @@ under `$TLALOC_LANE_WORK` (default `~/.cache/tlaloc-cerebras-lane`).
 | `../sim_server.sh start\|stop\|status` | The long-lived simulator runner in the VM; the plugin uses it with `CEREBRASSTABLEHLO_SIM_SERVER=47110` (§5). |
 | `prewarm.sh [-j N] <corpus dir>...` | Compiles the corpus programs of the given classes into the cslc cache, N at a time (`build/bin/cerebrasstablehlo-sim-compile`, the plugin's own compile); `sim_classes.sh` does it first with `TLALOC_LANE_PREWARM=1` (§5). |
 | `timing.py <log.jsonl>...` | Splits a `CEREBRASSTABLEHLO_TIMING_LOG` log into compile / launch / simulate and lists the slowest programs (§5). |
+| `prune_sim_workdirs.py [--days N] [--memo-days N] [--apply]` | Age-based pruning of `build/sim` work dirs and the execute memo's disk entries (dry run unless `--apply`; §5 "Work-directory lifetime"). |
 | `results.py <dir>` | Per-class pass/fail/skip of JUnit XMLs, and each failure's first typed error. |
 | `regress.sh <dir>` | This repo's Python suites, host then simulator. |
 | `test/pe_quirks_simulator_test.py` | The PE arithmetic quirks and the cslc behaviours the generic prelude works around (§7), on one-PE CSL probes in `test/pe_probes/`. |
@@ -428,6 +429,9 @@ dae3a81; README "Simulator speed"):
   `CEREBRASSTABLEHLO_CSLC_CACHE=<dir>|off`. The f64 twin of a program hits
   its f32 program's artifact, and a second run compiles nothing. The
   bytecode-to-text helper's output is cached the same way (`text/`).
+  The execute-time sidecars (`manifest.json`, `jax_meta.json`,
+  `constants/`) are kept under `build/cslc_cache/meta/<sidecar-key>` —
+  see "Work-directory lifetime" below.
 - **Execute memo.** The same artifact on the same input bytes (and
   manifest) reuses the outputs: `CEREBRASSTABLEHLO_EXEC_MEMO=run`
   (default, within one process), `disk` (also across runs), `off`.
@@ -514,17 +518,32 @@ server with e50f101 (warm): Linalg 70 s, BoundedTraining 160 s, Vmap
 349 s, all passing.
 
 Left: cslc per program (prewarm only parallelizes it), the qr / eigh
-program's 13.6M cycles, BoundedTraining's 12M (both step 4). The cslc
-cache, `build/sim` (per-run compile and exec directories) and the memo
-are never cleaned; delete `build/cslc_cache` after changing the SDK image
-by hand if its name, size and mtime stay the same. The per-run directories
-cannot be deleted inline: publish moves only the artifact's `out/` into
-the cslc cache, while execute still reads the captured constants from
-`art.cslDir/constants/` and the manifest from the per-run directory
-(Simulator.cpp). The lifetime fix is to copy `constants/`, `manifest.json`
-and `jax_meta.json` into the cache entry at publish, point the artifact at
-the entry, and then prune per-run directories and age out cache entries
-(4.1 GB / 13.5k directories under `build/sim` as of 2026-12-24).
+program's 13.6M cycles, BoundedTraining's 12M (both step 4). Delete
+`build/cslc_cache` after changing the SDK image by hand if its name,
+size and mtime stay the same.
+
+**Work-directory lifetime (fixed 2026-12-24).** A compile now publishes
+everything Execute reads into the cslc cache and deletes its per-run
+directory: `out/` goes to `build/cslc_cache/<cslc-key>` as before, and
+the sidecars — `manifest.json`, `jax_meta.json`, `constants/` — go to
+`build/cslc_cache/meta/<sidecar-key>`, the sidecar key a SHA-256 of
+those files. The sidecar key is deliberately separate from the cslc
+key: the `.csl` sources do not carry captured-constant values, so
+code-identical compiles with different constants share the cslc
+artifact while each execute reads its own compile's constants.
+`Artifact.cslDir` / `manifestPath` point at the sidecar entry and
+`Artifact.execRoot` at the build root, so execute stages constants and
+reads the manifest from the cache; with the cache off (`off`, or an
+unreadable input) everything stays in the per-run directory as before.
+A successful execute deletes its working directory (staged inputs,
+outputs, run.log, simfab traces); `CEREBRASSTABLEHLO_SIM_KEEP_EXEC=1`
+keeps them, and failed executes always keep theirs. What older versions
+left behind (4.2 GB / 14k directories under `build/sim` as of
+2026-12-24) is reclaimed with `tools/prune_sim_workdirs.py` — dry run by
+default, `--apply` deletes entries older than `--days` plus
+`cslc_cache/memo` entries older than `--memo-days`. The cache's `out/`
+and `meta/` entries are content-addressed and never pruned
+automatically.
 
 ## 6. Code-size estimate is fitted, not measured — resolved
 

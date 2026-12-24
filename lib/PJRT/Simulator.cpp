@@ -401,6 +401,98 @@ std::string cslcKey(const std::string &cslDir, const std::string &flags,
   return h.hex();
 }
 
+/// Content key of the files Execute reads besides the cslc artifact:
+/// manifest.json, jax_meta.json and constants/*.bin. Deliberately separate
+/// from the cslc key: the .csl sources do not carry captured-constant
+/// values, so two compiles with identical code but different constants
+/// share the cslc artifact, while each Execute must read its own
+/// compile's constants (KNOWN_ISSUES §5). "" when an input is unreadable.
+std::string sidecarKey(const std::string &cslDir) {
+  Sha256 h;
+  h.field("cerebrasstablehlo-sidecar-v1");
+  bool ok = false;
+  std::string manifest = readFileBytes(cslDir + "/manifest.json", ok);
+  if (!ok) return "";
+  h.field("manifest.json").field(manifest);
+  std::string meta = readFileBytes(cslDir + "/jax_meta.json", ok);
+  h.field("jax_meta.json").field(ok ? meta : std::string("<absent>"));
+  std::string constDir = cslDir + "/constants";
+  if (fs::exists(constDir)) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (fs::directory_iterator d(constDir, ec), end; !ec && d != end;
+         d.increment(ec))
+      if (d->is_regular_file())
+        names.push_back(d->path().filename().string());
+    if (ec) return "";
+    std::sort(names.begin(), names.end());
+    for (auto &n : names) {
+      std::string bytes = readFileBytes(constDir + "/" + n, ok);
+      if (!ok) return "";
+      h.field(n).field(bytes);
+    }
+  }
+  return h.hex();
+}
+
+/// Publish the execute-time sidecars (manifest.json, jax_meta.json,
+/// constants/) from the per-run `cslDir` into `sidecarDir`, hard-linking
+/// when the filesystem allows and copying otherwise. Atomic like the out/
+/// publish: stage in a tmp sibling, then rename; a concurrent publisher
+/// of the same key wins the rename and its bytes are identical (the key
+/// hashes them). False when anything could not be read or staged.
+bool publishSidecars(const std::string &cslDir,
+                     const std::string &sidecarDir) {
+  std::error_code ec;
+  fs::create_directories(fs::path(sidecarDir).parent_path(), ec);
+  if (ec) return false;
+  static std::atomic<unsigned> tmpCounter{0};
+  std::string tmp = sidecarDir + ".tmp_" + std::to_string(::getpid()) + "_" +
+                    std::to_string(tmpCounter.fetch_add(1));
+  fs::create_directories(tmp, ec);
+  if (ec) return false;
+  auto stage = [&](const std::string &rel) -> bool {
+    std::error_code lec;
+    fs::create_hard_link(cslDir + "/" + rel, tmp + "/" + rel, lec);
+    if (!lec) return true;
+    bool ok = false;
+    std::string bytes = readFileBytes(cslDir + "/" + rel, ok);
+    if (!ok) return false;
+    std::ofstream f(tmp + "/" + rel, std::ios::binary);
+    f.write(bytes.data(), (std::streamsize)bytes.size());
+    return (bool)f;
+  };
+  bool okAll = stage("manifest.json");
+  if (fs::exists(cslDir + "/jax_meta.json"))
+    okAll = stage("jax_meta.json") && okAll;
+  std::string constDir = cslDir + "/constants";
+  if (fs::exists(constDir)) {
+    fs::create_directories(tmp + "/constants", ec);
+    if (ec) okAll = false;
+    std::vector<std::string> names;
+    std::error_code dec;
+    for (fs::directory_iterator d(constDir, dec), end; !dec && d != end;
+         d.increment(dec))
+      if (d->is_regular_file())
+        names.push_back(d->path().filename().string());
+    if (dec) okAll = false;
+    for (auto &n : names)
+      okAll = stage("constants/" + n) && okAll;
+  }
+  if (!okAll) {
+    fs::remove_all(tmp, ec);
+    return false;
+  }
+  fs::rename(tmp, sidecarDir, ec);
+  if (ec) {
+    // Lost the race, or the entry is already there: identical content by
+    // key. Trust it only if it looks complete.
+    fs::remove_all(tmp, ec);
+    return fs::exists(sidecarDir + "/manifest.json");
+  }
+  return true;
+}
+
 /// Trim ASCII whitespace from both ends of `s`.
 std::string trim(std::string s) {
   size_t a = 0, b = s.size();
@@ -796,6 +888,7 @@ std::string compile(const std::string &mlirSource,
   };
   std::string contentKey, cachedDir;
   bool cacheHit = false;
+  const std::string cacheRoot = cslcCacheRoot(buildRoot);
   std::string manifestPath = cslDir + "/manifest.json";
   for (int attempt = 0;; ++attempt) {
   log.clear();
@@ -922,7 +1015,6 @@ std::string compile(const std::string &mlirSource,
 
   // The same CSL, fabric and SDK compile to the same artifact: look it up
   // by content first (the f64 twin of an f32 program, a second run).
-  const std::string cacheRoot = cslcCacheRoot(buildRoot);
   const std::string cslcFlags = "--top layout.csl --arch wse3 --fabric-dims " +
                                 fabDims + " --fabric-offsets " + fabOffs +
                                 " --channels 1";
@@ -992,6 +1084,9 @@ std::string compile(const std::string &mlirSource,
 
   out.artifactDir = cslDir + "/out";
   out.contentKey = contentKey;
+  // Whether everything Execute reads now lives in the cache (out/ plus
+  // the sidecar entry), so the per-run directory can be deleted below.
+  bool published = false;
   if (!cachedDir.empty()) {
     // Publish a fresh artifact: move it into the cache under a temporary
     // name, then rename it to its key (atomic; a concurrent compile of the
@@ -1013,17 +1108,35 @@ std::string compile(const std::string &mlirSource,
         }
       }
     }
-    if (fs::exists(cachedDir + "/out.json"))
+    if (fs::exists(cachedDir + "/out.json")) {
       out.artifactDir = cachedDir;
+      // Sidecars: manifest.json, jax_meta.json and constants/ — everything
+      // Execute reads besides out/. Keyed by their own content hash, not
+      // the cslc key: the .csl sources do not carry captured-constant
+      // values, so code-identical compiles with different constants share
+      // the cslc artifact while each Execute reads its own compile's
+      // constants (KNOWN_ISSUES §5).
+      std::string sk = sidecarKey(cslDir);
+      if (!sk.empty() &&
+          publishSidecars(cslDir, cacheRoot + "/meta/" + sk)) {
+        out.cslDir = cacheRoot + "/meta/" + sk;
+        out.manifestPath = out.cslDir + "/manifest.json";
+        published = true;
+      }
+    }
   }
-  out.manifestPath = manifestPath;
-  out.cslDir = cslDir;
-  if (auto e = parseManifest(manifestPath, out); !e.empty()) return e;
+  if (!published) {
+    out.manifestPath = manifestPath;
+    out.cslDir = cslDir;
+  }
+  out.execRoot = published ? buildRoot
+                           : fs::path(cslDir).parent_path().string();
+  if (auto e = parseManifest(out.manifestPath, out); !e.empty()) return e;
 
   // Tier 2: parse jax_meta.json (captured-constant metadata). Optional —
   // older artifacts won't have it. Default: numJaxInputs = total input
   // count, no captured constants.
-  std::string metaPath = cslDir + "/jax_meta.json";
+  std::string metaPath = out.cslDir + "/jax_meta.json";
   std::ifstream metaIn(metaPath);
   out.numJaxInputs = (int)out.inputs.size();  // default: all from JAX
   if (metaIn) {
@@ -1082,6 +1195,12 @@ std::string compile(const std::string &mlirSource,
              " results but the manifest has " +
              std::to_string(out.outputs.size());
   }
+  if (published) {
+    // out/ and the sidecars are in the cache; nothing references the
+    // per-run directory (program.mlir, csl/) anymore.
+    std::error_code ec;
+    fs::remove_all(workDir, ec);
+  }
   return "";
 }
 
@@ -1092,6 +1211,22 @@ static std::string execMemoMode() {
   std::string m = getEnvOr("CEREBRASSTABLEHLO_EXEC_MEMO", "run");
   if (m == "0") return "off";
   return m == "off" || m == "disk" ? m : "run";
+}
+
+/// CEREBRASSTABLEHLO_SIM_KEEP_EXEC: set to keep every execute's working
+/// directory (staged inputs, outputs, run.log, simfab traces) for
+/// debugging; by default a successful execute deletes it once the outputs
+/// are read. Failed executes always keep theirs.
+static bool keepExecWorkdir() {
+  const char *v = std::getenv("CEREBRASSTABLEHLO_SIM_KEEP_EXEC");
+  return v && *v;
+}
+
+/// Delete an execute's working directory after a successful run.
+static void cleanupExecWorkdir(const std::string &workDir) {
+  if (keepExecWorkdir()) return;
+  std::error_code ec;
+  fs::remove_all(workDir, ec);
 }
 
 static std::mutex memoMu;
@@ -1357,10 +1492,13 @@ std::string execute(const Artifact &art,
            " mismatches expected JAX input count " +
            std::to_string(numJax);
   const double tExec = nowSeconds();
-  // Build directory: next to the compile's CSL (the artifact itself may
-  // live in the shared cslc cache).
-  std::string workDir =
-      uniqueSubdir(fs::path(art.cslDir).parent_path().string(), "exec");
+  // Build directory: under the artifact's exec root — the build root when
+  // the compile published into the cslc cache (its per-run directory is
+  // deleted at compile time), next to the per-run CSL otherwise.
+  std::string workDir = uniqueSubdir(
+      art.execRoot.empty() ? fs::path(art.cslDir).parent_path().string()
+                           : art.execRoot,
+      "exec");
   std::string inputDir = workDir + "/inputs";
   std::string outputDir = workDir + "/outputs";
   fs::create_directories(inputDir);
@@ -1511,7 +1649,9 @@ std::string execute(const Artifact &art,
                     tExec, art.cslDir.c_str(), nowSeconds() - tExec);
       timingAppend(buf);
     }
-    return readOutputs(art, outputDir, outputs);
+    std::string e = readOutputs(art, outputDir, outputs);
+    if (e.empty()) cleanupExecWorkdir(workDir);
+    return e;
   }
   const double tStaged = nowSeconds();
   std::string log;
@@ -1570,6 +1710,7 @@ std::string execute(const Artifact &art,
                   tRan - tStaged, nowSeconds() - tRan, nowSeconds() - tExec);
     timingAppend(buf + py + "}");
   }
+  cleanupExecWorkdir(workDir);
   return "";
 }
 

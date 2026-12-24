@@ -148,7 +148,12 @@ Simulator speed (KNOWN_ISSUES §5): compiled artifacts are kept by content
 in `build/cslc_cache` (`CEREBRASSTABLEHLO_CSLC_CACHE=<dir>` or `off`), so
 the same CSL is compiled once per machine; an execute of the same artifact
 on the same inputs reuses its outputs (`CEREBRASSTABLEHLO_EXEC_MEMO=run`,
-the default, within a process; `disk` across runs; `off`). The simulator
+the default, within a process; `disk` across runs; `off`). A compile
+publishes its execute-time files (`manifest.json`, `jax_meta.json`,
+`constants/`) into the cache under `meta/<key>` and deletes its per-run
+directory; a successful execute deletes its working directory too
+(`CEREBRASSTABLEHLO_SIM_KEEP_EXEC=1` keeps them for debugging, and
+`tools/prune_sim_workdirs.py` ages out what older runs left). The simulator
 gets one worker thread on small fabrics (`CEREBRASSTABLEHLO_SIMFAB_THREADS=
 auto|default|<n>`). `tools/sim_server.sh start` starts a long-lived runner
 in the VM; with `CEREBRASSTABLEHLO_SIM_SERVER=47110` each execute goes to
@@ -186,6 +191,7 @@ Simulator backend:
 | `CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link` | Leave borderline PE fits to cslc's link. |
 | `CEREBRASSTABLEHLO_CSLC_CACHE=<dir>\|off` | Compiled-artifact cache (default `build/cslc_cache`). |
 | `CEREBRASSTABLEHLO_EXEC_MEMO=run\|disk\|off` | Execute-output memo (default `run`: in-process; `disk`: across runs). The key covers the artifact, inputs, runner script and thread/timing config. |
+| `CEREBRASSTABLEHLO_SIM_KEEP_EXEC=1` | Keep every execute's working directory (staged inputs, outputs, traces) instead of deleting it after a successful run; failed executes always keep theirs. |
 | `CEREBRASSTABLEHLO_SIMFAB_THREADS=auto\|default\|<n>` | Simulator worker threads. |
 | `CEREBRASSTABLEHLO_SIMULATOR_LOCK=0` | Drop the machine-wide `flock` around `limactl` runs. |
 | `CEREBRASSTABLEHLO_SIMULATOR_RUN=<path>` | Override the `simulator_run.py` runner path. |

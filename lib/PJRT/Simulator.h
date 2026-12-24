@@ -72,12 +72,21 @@ struct Artifact {
   /// manifest shapes).
   std::vector<BufferSpec> jaxInputs;
   std::vector<BufferSpec> jaxOutputs;
-  /// Directory containing `constants/in<idx>.bin` files (= the CSL
-  /// output dir written by cerebrasstablehlo-translate).
+  /// Directory holding `manifest.json` and `constants/in<idx>.bin`:
+  /// the per-run CSL output dir written by cerebrasstablehlo-translate,
+  /// or — when the compile published into the cslc cache — the cache's
+  /// sidecar entry `<cache>/meta/<key>` with copies of the same files
+  /// (KNOWN_ISSUES §5).
   std::string cslDir;
   /// Content key of the compiled artifact (cslc cache, KNOWN_ISSUES §5);
   /// empty with the cache off.
   std::string contentKey;
+  /// Directory under which Execute picks its working directory
+  /// (`<execRoot>/sim/exec_<pid>_<n>`): the build root when the compile
+  /// published into the cache (its per-run directory is deleted at
+  /// compile time), the per-run compile directory otherwise. Empty
+  /// means "parent of cslDir" (artifacts built before this field).
+  std::string execRoot;
 };
 
 /// Compile a StableHLO MLIR module to a cslc artifact.
