@@ -18,6 +18,11 @@ subprocess; jax.random.normal additionally passes through erf_inv, a
 transcendental where the host libm and XLA's polynomial may differ by a
 few ulps, so it is checked with an ulp bound instead.
 
+Batch E adds float→int convert coverage: out-of-range/NaN/inf inputs must
+saturate / map to 0 exactly like XLA CPU (a plain C++ cast is UB there and
+x86 does not match XLA), cross-checked against the same CPU subprocess
+plus hardcoded spot values.
+
 Run: env -u CEREBRASSTABLEHLO_BACKEND .venv/bin/python test/pjrt_integer_semantics_test.py
 """
 from __future__ import annotations
@@ -118,6 +123,17 @@ for seed in (0, 42):
     ):
         a = np.asarray(fn(key))
         out[f"{name}_{seed}"] = {"dtype": str(a.dtype), "data": a.tolist()}
+
+# float→int convert table (Batch E): saturate + NaN→0, XLA CPU reference.
+vals = [1e30, -1e30, float("nan"), float("inf"), float("-inf"), 3.7, -3.7, 0.0,
+        127.9, 128.0, -128.9, 255.9, 256.0, 2147483647.0, 2147483648.0,
+        -2147483648.9, 9.3e18, -9.3e18, 1.9e19]
+for src_dt, tag in ((jnp.float64, "f64"), (jnp.float32, "f32")):
+    src = jnp.array(vals, dtype=src_dt)
+    for dt in (jnp.int8, jnp.uint8, jnp.int16, jnp.uint16, jnp.int32,
+               jnp.uint32, jnp.int64, jnp.uint64):
+        a = np.asarray(src.astype(dt))
+        out[f"f2i_{tag}_{np.dtype(dt).name}"] = {"dtype": str(a.dtype), "data": a.tolist()}
 print(json.dumps(out))
 """
 
@@ -348,14 +364,48 @@ def main() -> int:
                                       (2,), (1,), "VALID"),
                 np.array([7, 7, 9], np.int32))
 
-    # --- RNG vs XLA CPU (regression: double-routed threefry produced
-    # duplicate, wrong values; ui32 keys came back as int32) ---
+    # --- float→int converts: saturate to range, NaN→0 (Batch E). Plain C++
+    # casts are UB out of range, and x86's cvttsd2si returns the integer
+    # indefinite value, which does not match XLA. Cross-checked bit-exactly
+    # against XLA CPU, plus hardcoded spot values below. ---
+    f2i_vals = [1e30, -1e30, float("nan"), float("inf"), float("-inf"), 3.7, -3.7,
+                0.0, 127.9, 128.0, -128.9, 255.9, 256.0, 2147483647.0,
+                2147483648.0, -2147483648.9, 9.3e18, -9.3e18, 1.9e19]
     try:
         ref = cpu_rng_reference()
     except Exception as e:
-        print(f"  BAD rng_cpu_reference: {e}")
-        _FAILED.append("rng_cpu_reference")
+        print(f"  BAD cpu_reference: {e}")
+        _FAILED.append("cpu_reference")
         ref = {}
+    for tag, src_dt in (("f64", jnp.float64), ("f32", jnp.float32)):
+        f2i_src = jnp.array(f2i_vals, dtype=src_dt)
+        for dt in (i8, u8, i16, u16, i32, u32, i64, u64):
+            name = f"f2i_{tag}_{np.dtype(dt).name}"
+            r = ref.get(name)
+            if r is None:
+                continue
+            w = np.array(r["data"], dtype=np.dtype(r["dtype"]))
+            check_exact(name, f2i_src.astype(dt), w)
+    # Hardcoded spot values (independent of the CPU subprocess): NaN→0,
+    # ±inf and out-of-range saturate, negatives clamp to 0 for unsigned,
+    # in-range values truncate toward zero.
+    check_exact("f2i_nan_s32", jnp.array([float("nan")]).astype(i32),
+                np.array([0], np.int32))
+    check_exact("f2i_posinf_s32", jnp.array([float("inf")]).astype(i32),
+                np.array([np.iinfo(np.int32).max], np.int32))
+    check_exact("f2i_neginf_s32", jnp.array([float("-inf")]).astype(i32),
+                np.array([np.iinfo(np.int32).min], np.int32))
+    check_exact("f2i_huge_u8", jnp.array([1e30, -1e30]).astype(u8),
+                np.array([255, 0], np.uint8))
+    check_exact("f2i_neg_u64", jnp.array([-3.7]).astype(u64), np.array([0], np.uint64))
+    check_exact("f2i_s64_sat", jnp.array([1e30, -1e30]).astype(i64),
+                np.array([np.iinfo(np.int64).max, np.iinfo(np.int64).min], np.int64))
+    check_exact("f2i_u64_sat", jnp.array([1e30]).astype(u64),
+                np.array([np.iinfo(np.uint64).max], np.uint64))
+
+    # --- RNG vs XLA CPU (regression: double-routed threefry produced
+    # duplicate, wrong values; ui32 keys came back as int32) ---
+    # ref was computed above (shared with the float→int convert checks).
     for seed in (0, 42):
         key = jax.random.PRNGKey(seed)
         got = {

@@ -632,7 +632,9 @@ struct LoadedExecutableImpl {
   std::unique_ptr<ExecutableImpl> executable;
   // Devices the LoadedExecutable runs on. v1 = single-device, always {0}.
   std::vector<PJRT_Device *> devices;
-  bool deleted = false;
+  // Atomic like BufferImpl::deleted: Delete and Execute/IsDeleted can race
+  // from different host threads (JAX dispatches asynchronously).
+  std::atomic<bool> deleted{false};
   // Simulator backend (`CEREBRASSTABLEHLO_BACKEND=simulator`): non-empty
   // when the program was compiled through the Fabric → cslc chain. The
   // `executable` field above stays empty in that case; Execute reads from
@@ -4191,6 +4193,19 @@ std::string lowerOp(mlir::Operation &op,
       return "@" + funcName + ": '" + op_name.str() +
              "' result dtype must be a numeric type (float or integer) at " +
              locString(&op);
+    // Integer Power/Atan2 have no typed kernel: they would route through
+    // the double path, where pow() loses precision above 2^53 and the
+    // float→int store is out-of-range UB — silent wrong results. Per the
+    // StableHLO spec atan2 is float-only anyway. Fail loudly at compile
+    // time instead (DESIGN.md C3). JAX never emits these (integer `**`
+    // lowers to multiply chains; jnp.atan2 promotes integers to float).
+    if ((recognized->kind == HostOp::Power ||
+         recognized->kind == HostOp::Atan2) &&
+        isIntegerLike(result_elem))
+      return "@" + funcName + ": '" + op_name.str() +
+             "' on integer tensors is not supported (no typed integer "
+             "kernel; the double path would silently lose precision) at " +
+             locString(&op);
     for (mlir::Value operand : op.getOperands()) {
       std::vector<int64_t> opDims;
       PJRT_Buffer_Type opT;
@@ -4822,40 +4837,79 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
         shapeByIdx.emplace(idx, b.shape);
       } catch (...) { /* skip non-conforming names */ }
     }
-    auto simType = [](const std::string &d) {
-      return d == "i32"        ? PJRT_Buffer_Type_S32
-             : d == "pred"     ? PJRT_Buffer_Type_PRED
-             : d == "f64"      ? PJRT_Buffer_Type_F64
-             : d == "bf16"     ? PJRT_Buffer_Type_BF16
+    // PJRT type for a jax_meta.json host dtype string, or -1 when
+    // unrecognized. An unknown dtype must fail loudly: defaulting to F32
+    // would silently reinterpret the buffer's bytes as floats. The cases
+    // mirror hostDtype() in GenericLowering.cpp, which writes jax_meta.json
+    // ("f32" was historically handled by the fallthrough default — it must
+    // be explicit now that the default is -1).
+    auto simType = [](const std::string &d) -> int {
+      return d == "f32"      ? PJRT_Buffer_Type_F32
+             : d == "i32"    ? PJRT_Buffer_Type_S32
+             : d == "pred"   ? PJRT_Buffer_Type_PRED
+             : d == "f64"    ? PJRT_Buffer_Type_F64
+             : d == "bf16"   ? PJRT_Buffer_Type_BF16
              : d == "f8e4m3fn" ? PJRT_Buffer_Type_F8E4M3FN
-             : d == "i8"       ? PJRT_Buffer_Type_S8
-             : d == "u8"       ? PJRT_Buffer_Type_U8
-             : d == "f16"      ? PJRT_Buffer_Type_F16
-             : d == "f8e5m2"   ? PJRT_Buffer_Type_F8E5M2
+             : d == "i8"     ? PJRT_Buffer_Type_S8
+             : d == "u8"     ? PJRT_Buffer_Type_U8
+             : d == "f16"    ? PJRT_Buffer_Type_F16
+             : d == "f8e5m2" ? PJRT_Buffer_Type_F8E5M2
              : d == "f4e2m1fn" ? PJRT_Buffer_Type_F4E2M1FN
-             : d == "i16"      ? PJRT_Buffer_Type_S16
-             : d == "u16"      ? PJRT_Buffer_Type_U16
-             : d == "u32"      ? PJRT_Buffer_Type_U32
-             : d == "i64"      ? PJRT_Buffer_Type_S64
-             : d == "u64"      ? PJRT_Buffer_Type_U64
-                               : PJRT_Buffer_Type_F32;
+             : d == "i16"    ? PJRT_Buffer_Type_S16
+             : d == "u16"    ? PJRT_Buffer_Type_U16
+             : d == "u32"    ? PJRT_Buffer_Type_U32
+             : d == "i64"    ? PJRT_Buffer_Type_S64
+             : d == "u64"    ? PJRT_Buffer_Type_U64
+                             : -1;
     };
     const auto &art = loaded->sim_artifact;
     if (!art.jaxInputs.empty() || !art.jaxOutputs.empty()) {
       // Generic-lowered artifact: jax_meta.json carries the host-visible
       // dtype and shape of every argument and result.
       for (const auto &b : art.jaxInputs) {
+        int t = simType(b.hostDtype);
+        if (t < 0)
+          return makeError(PJRT_Error_Code_INVALID_ARGUMENT,
+                           "Compile: unknown host dtype '" + b.hostDtype +
+                               "' in jax_meta.json for input " + b.name);
         loaded->executable->input_dims.push_back(b.shape);
-        loaded->executable->input_types.push_back(simType(b.hostDtype));
+        loaded->executable->input_types.push_back((PJRT_Buffer_Type)t);
       }
       for (const auto &b : art.jaxOutputs) {
+        int t = simType(b.hostDtype);
+        if (t < 0)
+          return makeError(PJRT_Error_Code_INVALID_ARGUMENT,
+                           "Compile: unknown host dtype '" + b.hostDtype +
+                               "' in jax_meta.json for output " + b.name);
         loaded->executable->output_dims.push_back(b.shape);
-        loaded->executable->output_types.push_back(simType(b.hostDtype));
+        loaded->executable->output_types.push_back((PJRT_Buffer_Type)t);
       }
     } else {
+      // Legacy artifacts (no jax_inputs in jax_meta.json): the manifest
+      // carries each input's host-visible dtype ("f32", "i32", ...). Use it
+      // when recognized — the historical hardcoded F32 misdeclared i32 index
+      // tensors, which made execute-time input validation reject legitimate
+      // buffers. Unrecognized strings keep the historical F32 fallback
+      // (staging reads the manifest dtype directly, so only the PJRT-facing
+      // declaration is affected). Outputs stay hardcoded F32 (status quo:
+      // i32 outputs essentially always come through the jax_meta path,
+      // which declares them authoritatively).
+      std::map<int, int> typeByIdx;
+      for (const auto &b : art.inputs) {
+        if (b.name.rfind("in", 0) != 0) continue;
+        try {
+          int idx = std::stoi(b.name.substr(2));
+          if (capturedIdx.count(idx)) continue;
+          int t = simType(b.hostDtype);
+          if (t >= 0) typeByIdx.emplace(idx, t);
+        } catch (...) { /* skip non-conforming names */ }
+      }
       for (auto &kv : shapeByIdx) {
         loaded->executable->input_dims.push_back(kv.second);
-        loaded->executable->input_types.push_back(PJRT_Buffer_Type_F32);
+        auto it = typeByIdx.find(kv.first);
+        loaded->executable->input_types.push_back(
+            it != typeByIdx.end() ? (PJRT_Buffer_Type)it->second
+                                  : PJRT_Buffer_Type_F32);
       }
       for (const auto &b : art.outputs) {
         loaded->executable->output_dims.push_back(b.shape);
@@ -4931,7 +4985,7 @@ pjrt_loaded_executable_destroy(PJRT_LoadedExecutable_Destroy_Args *args) {
 
 PJRT_Error *pjrt_loaded_executable_delete(PJRT_LoadedExecutable_Delete_Args *args) {
   CHECK_ARGS(args);
-  getImpl<LoadedExecutableImpl>(args->executable->impl)->deleted = true;
+  getImpl<LoadedExecutableImpl>(args->executable->impl)->deleted.store(true);
   return nullptr;
 }
 
@@ -4939,7 +4993,7 @@ PJRT_Error *
 pjrt_loaded_executable_is_deleted(PJRT_LoadedExecutable_IsDeleted_Args *args) {
   CHECK_ARGS(args);
   args->is_deleted =
-      getImpl<LoadedExecutableImpl>(args->executable->impl)->deleted;
+      getImpl<LoadedExecutableImpl>(args->executable->impl)->deleted.load();
   return nullptr;
 }
 
@@ -5501,6 +5555,31 @@ double readAsDouble(const uint8_t *data, size_t i, PJRT_Buffer_Type t) {
   }
 }
 
+/// XLA float→int conversion semantics (verified empirically against XLA
+/// CPU, jax 0.10): truncate toward zero, saturate to the destination
+/// range, NaN → 0 (and ±inf saturate like any out-of-range value).
+/// A plain C++ float→int cast is UB out of range — UBSan flags it, and
+/// x86's cvttsd2si returns the "integer indefinite" value, which does not
+/// match XLA — so clamp explicitly. `lo` is the exact double lower bound
+/// (inclusive) and `hiPlusOne` the exact double upper bound (exclusive);
+/// both are exactly representable as double, and every double in
+/// [lo, hiPlusOne) fits the destination type, so the final cast is
+/// well-defined.
+static int64_t f2s(double v, double lo, double hiPlusOne, int64_t loVal,
+                   int64_t hiVal) {
+  if (std::isnan(v)) return 0;
+  if (v >= hiPlusOne) return hiVal;
+  if (v < lo) return loVal;
+  return (int64_t)v;
+}
+
+static uint64_t f2u(double v, double hiPlusOne, uint64_t hiVal) {
+  if (std::isnan(v)) return 0;
+  if (v >= hiPlusOne) return hiVal;
+  if (v <= 0) return 0;  // negatives truncate to 0 for unsigned (XLA)
+  return (uint64_t)v;
+}
+
 void writeFromDouble(uint8_t *data, size_t i, double v, PJRT_Buffer_Type t) {
   switch (t) {
   case PJRT_Buffer_Type_F32:
@@ -5516,29 +5595,36 @@ void writeFromDouble(uint8_t *data, size_t i, double v, PJRT_Buffer_Type t) {
     reinterpret_cast<uint16_t *>(data)[i] = f32ToBF16((float)v);
     break;
   case PJRT_Buffer_Type_S8:
-    reinterpret_cast<int8_t *>(data)[i] = (int8_t)v;
+    reinterpret_cast<int8_t *>(data)[i] =
+        (int8_t)f2s(v, -128.0, 128.0, INT8_MIN, INT8_MAX);
     break;
   case PJRT_Buffer_Type_U8:
-    data[i] = (uint8_t)v;
+    data[i] = (uint8_t)f2u(v, 256.0, UINT8_MAX);
     break;
   case PJRT_Buffer_Type_S16:
-    reinterpret_cast<int16_t *>(data)[i] = (int16_t)v;
+    reinterpret_cast<int16_t *>(data)[i] =
+        (int16_t)f2s(v, -32768.0, 32768.0, INT16_MIN, INT16_MAX);
     break;
   case PJRT_Buffer_Type_U16:
-    reinterpret_cast<uint16_t *>(data)[i] = (uint16_t)v;
+    reinterpret_cast<uint16_t *>(data)[i] =
+        (uint16_t)f2u(v, 65536.0, UINT16_MAX);
     break;
   case PJRT_Buffer_Type_S32:
-    // Truncating cast — matches StableHLO float→int semantics (round to zero).
-    reinterpret_cast<int32_t *>(data)[i] = (int32_t)v;
+    reinterpret_cast<int32_t *>(data)[i] = (int32_t)f2s(
+        v, -2147483648.0, 2147483648.0, INT32_MIN, INT32_MAX);
     break;
   case PJRT_Buffer_Type_U32:
-    reinterpret_cast<uint32_t *>(data)[i] = (uint32_t)v;
+    reinterpret_cast<uint32_t *>(data)[i] =
+        (uint32_t)f2u(v, 4294967296.0, UINT32_MAX);
     break;
   case PJRT_Buffer_Type_S64:
-    reinterpret_cast<int64_t *>(data)[i] = (int64_t)v;
+    reinterpret_cast<int64_t *>(data)[i] =
+        f2s(v, -9223372036854775808.0, 9223372036854775808.0, INT64_MIN,
+            INT64_MAX);
     break;
   case PJRT_Buffer_Type_U64:
-    reinterpret_cast<uint64_t *>(data)[i] = (uint64_t)v;
+    reinterpret_cast<uint64_t *>(data)[i] =
+        f2u(v, 18446744073709551616.0, UINT64_MAX);
     break;
   case PJRT_Buffer_Type_PRED:
     data[i] = v != 0.0 ? 1 : 0;
@@ -7855,12 +7941,33 @@ std::string runProgram(const ProgramFragment &program,
   return "";
 }
 
+/// Validate a client buffer against the compiled program's declared input
+/// type/shape. Without this a mismatched buffer is silently reinterpreted
+/// (wrong dtype) or read out of bounds (too-small shape). Returns "" when
+/// the buffer matches (or the program declares no type/shape for slot i),
+/// else a human-readable mismatch description. Used by both the host
+/// interpreter and the simulator execute paths.
+static std::string executeInputMismatch(const BufferImpl &src,
+                                        const ExecutableImpl &exe, size_t i) {
+  if (i >= exe.input_types.size() || i >= exe.input_dims.size())
+    return "";
+  if (src.element_type == exe.input_types[i] && src.dims == exe.input_dims[i])
+    return "";
+  std::string got_dims, want_dims;
+  for (int64_t d : src.dims) got_dims += std::to_string(d) + "x";
+  for (int64_t d : exe.input_dims[i]) want_dims += std::to_string(d) + "x";
+  return "Execute input " + std::to_string(i) + " type/shape mismatch: " +
+         "program expects dtype " + std::to_string((int)exe.input_types[i]) +
+         " shape [" + want_dims + "], got dtype " +
+         std::to_string((int)src.element_type) + " shape [" + got_dims + "]";
+}
+
 PJRT_Error *
 pjrt_loaded_executable_execute(PJRT_LoadedExecutable_Execute_Args *args) {
   TRACE("LoadedExecutable_Execute");
   CHECK_ARGS(args);
   auto *loaded = getImpl<LoadedExecutableImpl>(args->executable->impl);
-  if (loaded->deleted)
+  if (loaded->deleted.load())
     return makeError(PJRT_Error_Code_FAILED_PRECONDITION,
                      "Execute on a deleted LoadedExecutable");
   const ExecutableImpl &exe = *loaded->executable;
@@ -7894,6 +8001,11 @@ pjrt_loaded_executable_execute(PJRT_LoadedExecutable_Execute_Args *args) {
       if (src->deleted)
         return makeError(PJRT_Error_Code_FAILED_PRECONDITION,
                          "Execute on a deleted input buffer");
+      // Same dtype/shape validation as the host path: the simulator
+      // stages these bytes as the artifact's input files, so a mismatched
+      // buffer would be silently reinterpreted or read out of bounds.
+      if (std::string m = executeInputMismatch(*src, exe, i); !m.empty())
+        return makeError(PJRT_Error_Code_INVALID_ARGUMENT, m);
       in_bytes[i] = src->data;
     }
     std::vector<std::vector<uint8_t>> out_bytes;
@@ -7923,23 +8035,9 @@ pjrt_loaded_executable_execute(PJRT_LoadedExecutable_Execute_Args *args) {
       return makeError(PJRT_Error_Code_FAILED_PRECONDITION,
                        "Execute on a deleted input buffer");
     // Validate the client buffer against the compiled program's declared
-    // input type/shape. Without this a mismatched buffer is silently
-    // reinterpreted (wrong dtype) or read out of bounds (too-small shape).
-    if (i < exe.input_types.size() && i < exe.input_dims.size() &&
-        (src->element_type != exe.input_types[i] ||
-         src->dims != exe.input_dims[i])) {
-      std::string got_dims, want_dims;
-      for (int64_t d : src->dims) got_dims += std::to_string(d) + "x";
-      for (int64_t d : exe.input_dims[i]) want_dims += std::to_string(d) + "x";
-      return makeError(
-          PJRT_Error_Code_INVALID_ARGUMENT,
-          "Execute input " + std::to_string(i) + " type/shape mismatch: " +
-              "program expects dtype " +
-              std::to_string((int)exe.input_types[i]) + " shape [" +
-              want_dims + "], got dtype " +
-              std::to_string((int)src->element_type) + " shape [" + got_dims +
-              "]");
-    }
+    // input type/shape (shared with the simulator path).
+    if (std::string m = executeInputMismatch(*src, exe, i); !m.empty())
+      return makeError(PJRT_Error_Code_INVALID_ARGUMENT, m);
     ssa_view[i] = src;
   }
 

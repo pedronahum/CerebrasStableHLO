@@ -2813,6 +2813,56 @@ def main(plugin_path: str) -> int:
                a=pos_host,
                b=array.array("f", [2.0] * 8))
 
+    # ---- case: integer power/atan2 are typed compile errors (Batch E) ----
+    # No typed integer kernel exists; the double path would silently lose
+    # precision above 2^53 and invoke UB on the float→int store, so the
+    # validator must fail loudly (DESIGN.md C3) instead of executing.
+    print("case: stablehlo.power/atan2 on i32 — typed compile error expected")
+
+    def binary_mlir_i32(op: str) -> bytes:
+        return (
+            b"module {\n"
+            b"  func.func @main(%a: tensor<8xi32>, %b: tensor<8xi32>) -> tensor<8xi32> {\n"
+            b"    %0 = \"stablehlo." + op.encode() + b"\"(%a, %b) : (tensor<8xi32>, tensor<8xi32>) -> tensor<8xi32>\n"
+            b"    return %0 : tensor<8xi32>\n"
+            b"  }\n"
+            b"}\n"
+        )
+
+    def compile_expect_error(mlir_text: bytes, want_substr: str) -> None:
+        program = PJRT_Program(
+            struct_size=ctypes.sizeof(PJRT_Program),
+            code=ctypes.c_char_p(mlir_text),
+            code_size=len(mlir_text),
+            format=ctypes.c_char_p(b"mlir"),
+            format_size=len(b"mlir"),
+        )
+        args = PJRT_Client_Compile_Args(
+            struct_size=ctypes.sizeof(PJRT_Client_Compile_Args),
+            client=client,
+            program=ctypes.pointer(program),
+        )
+        err = api.PJRT_Client_Compile(ctypes.byref(args))
+        assert err, f"expected a compile error, got success for {want_substr!r}"
+
+        class MessageArgs(ctypes.Structure):
+            _fields_ = [
+                ("struct_size", ctypes.c_size_t),
+                ("extension_start", ctypes.c_void_p),
+                ("error", ctypes.c_void_p),
+                ("message", ctypes.c_char_p),
+                ("message_size", ctypes.c_size_t),
+            ]
+
+        msg_args = MessageArgs(struct_size=ctypes.sizeof(MessageArgs), error=err)
+        api.PJRT_Error_Message(ctypes.byref(msg_args))
+        msg = msg_args.message.decode(errors="replace") if msg_args.message else ""
+        assert want_substr in msg, f"error message {msg!r} missing {want_substr!r}"
+        print(f"  ✓ typed error: {msg[:100]}")
+
+    compile_expect_error(binary_mlir_i32("power"), "not supported")
+    compile_expect_error(binary_mlir_i32("atan2"), "not supported")
+
     # ---- case: embedding lookup gather ----
     print("case: gather — embedding lookup, emb[5,4] @ indices[3] -> [3,4]")
     V, D = 5, 4
