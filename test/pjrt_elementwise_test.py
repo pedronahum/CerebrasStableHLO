@@ -1592,6 +1592,61 @@ module {
 }
 """
 
+# Variadic reduce (N=2 results), f32, inputs (2,3), reducing dim 1.
+# Body block args: [elem0, elem1, acc0, acc1].
+REDUCE_VARIADIC_IDENTITY_MLIR = b"""\
+module {
+  func.func @main(%x: tensor<2x3xf32>, %y: tensor<2x3xf32>,
+                  %ix: tensor<f32>, %iy: tensor<f32>)
+      -> (tensor<2xf32>, tensor<2xf32>) {
+    %0:2 = "stablehlo.reduce"(%x, %y, %ix, %iy) ({
+    ^bb0(%a0: tensor<f32>, %a1: tensor<f32>, %c0: tensor<f32>, %c1: tensor<f32>):
+      "stablehlo.return"(%c0, %c1) : (tensor<f32>, tensor<f32>) -> ()
+    }) {
+      dimensions = array<i64: 1>
+    } : (tensor<2x3xf32>, tensor<2x3xf32>, tensor<f32>, tensor<f32>)
+        -> (tensor<2xf32>, tensor<2xf32>)
+    return %0#0, %0#1 : tensor<2xf32>, tensor<2xf32>
+  }
+}
+"""
+
+REDUCE_VARIADIC_SWAPPED_MLIR = b"""\
+module {
+  func.func @main(%x: tensor<2x3xf32>, %y: tensor<2x3xf32>,
+                  %ix: tensor<f32>, %iy: tensor<f32>)
+      -> (tensor<2xf32>, tensor<2xf32>) {
+    %0:2 = "stablehlo.reduce"(%x, %y, %ix, %iy) ({
+    ^bb0(%a0: tensor<f32>, %a1: tensor<f32>, %c0: tensor<f32>, %c1: tensor<f32>):
+      "stablehlo.return"(%c1, %c0) : (tensor<f32>, tensor<f32>) -> ()
+    }) {
+      dimensions = array<i64: 1>
+    } : (tensor<2x3xf32>, tensor<2x3xf32>, tensor<f32>, tensor<f32>)
+        -> (tensor<2xf32>, tensor<2xf32>)
+    return %0#0, %0#1 : tensor<2xf32>, tensor<2xf32>
+  }
+}
+"""
+
+REDUCE_VARIADIC_ADD_MLIR = b"""\
+module {
+  func.func @main(%x: tensor<2x3xf32>, %y: tensor<2x3xf32>,
+                  %ix: tensor<f32>, %iy: tensor<f32>)
+      -> (tensor<2xf32>, tensor<2xf32>) {
+    %0:2 = "stablehlo.reduce"(%x, %y, %ix, %iy) ({
+    ^bb0(%a0: tensor<f32>, %a1: tensor<f32>, %c0: tensor<f32>, %c1: tensor<f32>):
+      %s0 = "stablehlo.add"(%a0, %c0) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      %s1 = "stablehlo.add"(%a1, %c1) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      "stablehlo.return"(%s0, %s1) : (tensor<f32>, tensor<f32>) -> ()
+    }) {
+      dimensions = array<i64: 1>
+    } : (tensor<2x3xf32>, tensor<2x3xf32>, tensor<f32>, tensor<f32>)
+        -> (tensor<2xf32>, tensor<2xf32>)
+    return %0#0, %0#1 : tensor<2xf32>, tensor<2xf32>
+  }
+}
+"""
+
 
 def main(plugin_path: str) -> int:
     print(f"loading {plugin_path}")
@@ -3179,6 +3234,46 @@ def main(plugin_path: str) -> int:
             f"3-branch case idx={idx_val} expected {expected_op}, got {list(out)}"
         )
         print(f"    idx={idx_val} ({expected_op}): ✓ {list(out)}")
+
+    # ---- variadic reduce: identity / swapped / add bodies (N=2) ----
+    # Regression (P1-1): the executor replaced state[k] in the same loop
+    # that read the body outputs, so a body whose outputs alias the state
+    # buffers (identity returns its accumulator args; swapped returns the
+    # other slot) read freed memory — a use-after-free. The while path
+    # already used the two-phase copy-then-swap; reduce now does too.
+    print("case: variadic stablehlo.reduce — identity/swapped/add bodies")
+    rv_x = array.array("f", [1, 2, 3, 4, 5, 6])
+    rv_y = array.array("f", [10, 20, 30, 40, 50, 60])
+
+    def run_variadic_reduce(mlir, expected0, expected1, label):
+        exe = compile_program(api, client, mlir)
+        x_buf = make_buffer(api, client, rv_x, (2, 3))
+        y_buf = make_buffer(api, client, rv_y, (2, 3))
+        ix_buf = make_buffer(api, client, array.array("f", [100.0]), ())
+        iy_buf = make_buffer(api, client, array.array("f", [1000.0]), ())
+        outs = execute_outputs(api, exe, [x_buf, y_buf, ix_buf, iy_buf], 2)
+        out0 = buffer_to_array(api, outs[0], 2)
+        out1 = buffer_to_array(api, outs[1], 2)
+        assert list(out0) == expected0, (
+            f"{label} out0: got {list(out0)} expected {expected0}"
+        )
+        assert list(out1) == expected1, (
+            f"{label} out1: got {list(out1)} expected {expected1}"
+        )
+        print(f"  ✓ {label}: out0={list(out0)} out1={list(out1)}")
+
+    # Identity body: returns the accumulator args unchanged, so every
+    # output position keeps the init values.
+    run_variadic_reduce(REDUCE_VARIADIC_IDENTITY_MLIR,
+                        [100.0, 100.0], [1000.0, 1000.0], "identity body")
+    # Swapped body: returns (acc1, acc0); 3 reduce steps (odd) leave the
+    # accumulators swapped. Cross-slot aliasing: output 1 reads the slot
+    # output 0's iteration already replaced.
+    run_variadic_reduce(REDUCE_VARIADIC_SWAPPED_MLIR,
+                        [1000.0, 1000.0], [100.0, 100.0], "swapped body")
+    # Add body: out0 = init0 + row sums of x, out1 = init1 + row sums of y.
+    run_variadic_reduce(REDUCE_VARIADIC_ADD_MLIR,
+                        [106.0, 115.0], [1060.0, 1150.0], "add body")
 
     print("OK")
     return 0

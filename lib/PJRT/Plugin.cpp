@@ -6835,17 +6835,27 @@ std::string runProgram(const ProgramFragment &program,
               !e.empty())
             return e;
 
-          // New state = body outputs.
+          // New state = body outputs. Two phases, mirroring the while
+          // path: copy every output into a fresh buffer FIRST, then
+          // replace the state slots. Body outputs may alias the current
+          // state buffers — an identity body returns its accumulator
+          // arguments, a swapped body returns the other slot — so
+          // replacing state[k] in the same loop that reads bv[sid] would
+          // free a buffer a later read still references (use-after-free;
+          // the identity body segfaulted before this fix).
+          std::vector<std::unique_ptr<BufferImpl>> new_state(N);
           for (size_t k = 0; k < N; ++k) {
             int sid = ins.body_program->output_ssa[k];
             const BufferImpl &nb = *bv[sid];
-            state[k] = std::make_unique<BufferImpl>();
-            state[k]->dims = {};
-            state[k]->element_type = ins.per_result_elem[k];
-            state[k]->data = nb.data;
-            state[k]->device = device_handle;
-            state[k]->memory = memory_handle;
+            new_state[k] = std::make_unique<BufferImpl>();
+            new_state[k]->dims = {};
+            new_state[k]->element_type = ins.per_result_elem[k];
+            new_state[k]->data = nb.data;
+            new_state[k]->device = device_handle;
+            new_state[k]->memory = memory_handle;
           }
+          for (size_t k = 0; k < N; ++k)
+            state[k] = std::move(new_state[k]);
         }
         // Write state[k] into output[k] at this position.
         for (size_t k = 0; k < N; ++k) {
