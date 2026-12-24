@@ -150,7 +150,7 @@ only when its code, constants and data end by 47 KB (§6).
     block by block; DESIGN said the row-split triangular_solve needs a unit
     diagonal (either works).
   - Re-measured: `regress.sh` 45 min 47 s, every suite passes but
-    memory_simulator's stale check (fixed above); lit 35/35; corpus 270 of
+    memory_simulator's stale check (fixed above); lit 39/39; corpus 270 of
     281, 277 under the link check; `calibrate_spmd.py` 36 group regions
     ALL OK (cslc results reused from its cache, the importer unchanged
     since).

@@ -133,7 +133,7 @@ Not yet: ops outside this table (e.g. `fft`, `rng` ops, `custom_call`,
 
 ### Results that do not fit one PE: SPMD groups (DESIGN.md §3.5)
 
-A result whose PE would need more than the 47 KB a PE links with runs on a
+A result whose PE would need more than the 47 KB a PE links with (48 KB of PE memory minus the 1 KB task table) runs on a
 group of P PEs (P = 2 … 384, the smallest whose ranks fit), each holding a
 block of every big value. Results whose cones share a split value or a
 loop share one group. Results that fit one PE are compiled exactly as
@@ -262,16 +262,19 @@ the subset we support. Run `python test/flax_probe.py` to refresh.
 | `stablehlo.slice` / `stablehlo.concatenate` | sequence splitting, attention-head extraction | generic lowering (any rank) |
 | `stablehlo.iota` | range, mask construction | generic lowering |
 | `chlo.erf` | exact GELU | generic lowering |
-| multi-output return | `f(x) → (y1, y2)` | importer builds the fabric IR (one `fabric.collect` per return); CerebrasHLO's graph composer only emits one host output today. Loud-fail with workaround. |
+| multi-output return | `f(x) → (y1, y2)` | pattern lowering loud-fails; the generic lowering supports multiple results — measured: GatedDeltaOps' 64-token program (4 results) matches XLA:CPU on the simulator (KNOWN_ISSUES §1) |
 
 ## Dtype / shape limitations
 
 - **Pattern lowering: f32 only** (i32 only as Embed indices). The
   generic lowering adds every integer type up to 64 bits, i1, bf16, f16,
   f8E4M3FN, f8E5M2 and f4E2M1FN compute, and f64 computed in f32.
-- **Static shapes only.** Dynamic shape ops (`stablehlo.dynamic_*`)
-  loud-fail.
-- **No batching dims** on `dot_general`. Standard 2-D matmul only.
+- **Static tensor shapes only** (no dynamic dimensions). The
+  `dynamic_slice` / `dynamic_update_slice` ops are supported (indexing row
+  above); other `stablehlo.dynamic_*` ops (e.g. `dynamic_pad`) loud-fail.
+- **Pattern lowering: no batching dims** on `dot_general` (standard 2-D
+  matmul only); the generic lowering handles any batching (contraction row
+  above).
 - **No sharding.** PJRT exposes one device; `pjit` / `shard_map` /
   `nn.partitioning` are out of scope (DESIGN.md §7, C6).
 

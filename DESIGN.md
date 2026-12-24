@@ -183,7 +183,8 @@ the long tail of elementwise math — goes to a second lowering
   (the region's buffers, the host inputs it reads, the stage output, the
   memcpy runtime's state) from address 0, then the 1 KB task table at the
   next 1 KB boundary, which must end by 48 KB: a PE links exactly when its
-  .bss ends at or below 48128 bytes. The importer bounds each PE from both
+  .bss ends at or below 48128 bytes (47 KiB — 48 KB of PE memory minus the
+  1 KB task table). The importer bounds each PE from both
   sides: at least its buffers + 3072 bytes, at most its buffers + 5120 +
   24 per statement line + the measured size of every prelude helper, math
   function and compiler-rt routine its code calls (`PeHelperSizes.inc`,
@@ -333,7 +334,7 @@ the long tail of elementwise math — goes to a second lowering
     (1 − erf below 1, then Cephes' two rational fits times exp(−x²)),
     `erf_inv` (Giles' two polynomials), `asin` / `acos` / `atan` through
     `atan2`, `sinh` / `cosh` (through an exp helper accurate to about an
-    ulp; the PE's `exp` drifts to ~50 ulps for large |x|), `asinh` /
+    ulp; the PE's `exp` drifts to ~54 ulps for large |x| — KNOWN_ISSUES §11), `asinh` /
     `acosh` / `atanh` through `log1p`, `tan`, `square`, `conj` (real
     types), `next_after`, and
     `is_inf` / `is_pos_inf` / `is_neg_inf` by bit pattern. They match
@@ -630,21 +631,16 @@ For v1, any `sdy.mesh` / `#sdy.sharding` attribute in the input is stripped at `
 
 ## 4. The PJRT plugin
 
-Mirrors MetalHLO's `Sources/PJRTMetalHLO/` — ported to C++ (matches CerebrasHLO's language; the PJRT C ABI is language-agnostic so this is a matter of taste, not a constraint). One translation unit per concern:
+Mirrors MetalHLO's `Sources/PJRTMetalHLO/` — ported to C++ (matches CerebrasHLO's language; the PJRT C ABI is language-agnostic so this is a matter of taste, not a constraint). The plan was one translation unit per concern; in practice the PJRT surface is two:
 
 ```
 lib/PJRT/
-├── Api.cpp           — builds PJRT_Api vtable, exports GetPjrtApi
-├── Client.cpp        — PJRT_Client (single device for v1)
-├── Device.cpp        — PJRT_Device — one CPU-like device exposing the wafer
-├── Buffer.cpp        — PJRT_Buffer — host buffer for now (no on-fabric residency)
-├── Executable.cpp    — PJRT_Executable / PJRT_LoadedExecutable
-│                       compile: VHLO bytecode → text (subprocess) → parse →
-│                                --stablehlo-to-fabric → CerebrasHLO passes →
-│                                CSL emit → cslc → cached artifact
-│                       execute: load artifact → SdkRuntime → run → collect
-├── Event.cpp         — synchronous for v1 (PJRT_Event_IsReady = true)
-├── Error.cpp / Memory.cpp / Topology.cpp — stubs
+├── Plugin.cpp        — the whole PJRT C API surface: client, device, buffer,
+│                       executable, events, error; the host interpreter
+│                       (runProgram + the exec* kernels); the op validator
+│                       (typed loud-fail, C3); both compile paths
+├── Simulator.cpp/.h  — the simulator backend: compile (translate → cslc in
+│                       the VM), execute, caches/memo, sim-server client
 ```
 
 Required PJRT API entry points (~50 of ~150 — the rest return UNIMPLEMENTED, matching MetalHLO). Uses OpenXLA's `pjrt_c_api.h` vendored at `third_party/pjrt_c_api.h` (no other OpenXLA dependency).
@@ -705,20 +701,31 @@ CerebrasStableHLO/
 ├── lib/
 │   ├── Dialect/StablehloImport/
 │   │   ├── IR/                     ← StablehloImportDialect.cpp
-│   │   └── Transforms/             ← StablehloToFabric.cpp, AttentionMatcher.cpp, …
-│   └── PJRT/                       ← Api.cpp, Client.cpp, Executable.cpp, …
-├── tools/cerebrasstablehlo-opt/    ← cerebrasstablehlo-opt.cpp
+│   │   └── Transforms/             ← StablehloToFabric.cpp (pattern matchers),
+│   │                                 GenericLowering.cpp (generic path), PeHelperSizes.inc
+│   └── PJRT/                       ← Plugin.cpp, Simulator.cpp/.h
+├── tools/                          ← cerebrasstablehlo-opt/-translate/-sim-compile,
+│                                     sim_server.sh, tlaloc_lane/, pe_size/
 ├── python/
 │   ├── pyproject.toml
-│   └── jax_plugins/cerebrasstablehlo/  ← __init__.py, bytecode_to_text.py
-├── third_party/                    ← pjrt_c_api.h (vendored from OpenXLA)
-├── examples/                       ← s0_identity, s1_elementwise, s2_mlp, s3_transformer
-└── test/                           ← lit suite + JAX parity tests
+│   └── jax_plugins/cerebrasstablehlo/  ← __init__.py, bytecode_to_text.py,
+│                                         simulator_run.py, simulator_server.py
+├── third_party/                    ← pjrt_c_api.h, pjrt_types.h (vendored from
+│                                     OpenXLA; see third_party/README.md)
+├── examples/                       ← empty (the S0–S3 example programs live in
+│                                     test/ as the Python suites)
+└── test/                           ← lit suite + JAX parity tests + simulator suites
 ```
 
 ---
 
-## 9. Open follow-ups
+## 9. Follow-ups — status
 
-- Add a `CerebrasHLOConfig.cmake` export to CerebrasHLO so consumers can `find_package(CerebrasHLO)` instead of relying on a sibling-dir `add_subdirectory`. Not blocking — the `add_subdirectory(EXCLUDE_FROM_ALL)` path is fine for now.
-- Decide whether the PJRT execute path should `import` the Python `runtime/cerebrashlo/` modules in-process (linking the embedded interpreter) or shell out to `cs_python` (the SDK's wrapper). The latter is simpler and matches how CerebrasHLO examples already run; the former is faster for repeated jit calls. **Likely shell out for S0, in-process for S1+.**
+- **Execute path: DECIDED — shell out to `cs_python`.** The plugin runs the
+  simulator through `limactl shell … cs_python simulator_run.py`; the
+  long-lived server (`tools/sim_server.sh`, `simulator_server.py`) amortizes
+  the per-execute startup. In-process embedding was not pursued.
+- **Open:** add a `CerebrasHLOConfig.cmake` export to CerebrasHLO so consumers
+  can `find_package(CerebrasHLO)` instead of relying on a sibling-dir
+  `add_subdirectory`. Not blocking — the `add_subdirectory(EXCLUDE_FROM_ALL)`
+  path is fine for now.

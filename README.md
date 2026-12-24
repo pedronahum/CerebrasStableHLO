@@ -59,10 +59,12 @@ tlaloc rows are from October 2026.
 | tlaloc corpus (281 StableHLO programs) accepted by the importer | 270 (277 with `CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link`) |
 | tlaloc device suite on the simulator | 134 pass, 68 skip, 11 fail at the last full run; since then GatedDeltaOps (4 / 4) and BlockwisePagedAttention (4 pass, 1 skip) pass, which leaves MoeExperts, Qwen35MoeParity and CausalLmTraining |
 | Simulator time, tlaloc Linalg / BoundedTraining / Vmap (KNOWN_ISSUES §5) | 842 / 828 / 2232 s before the speed work; 191 / 209 / 428 s on a cold cache with `prewarm.sh`, 70 / 160 / 353 s warm |
-| lit | 31 / 31 |
+| lit | 39 / 39 |
 
-Every failure is a typed compile error naming the op or the limit; none
-measured so far is a wrong result. The open problems, with evidence and
+Compile-time failures are typed errors naming the op or the limit
+(DESIGN.md C3) — including the unsupported-dtype and unsupported-op cases
+added after the October measurements. Hangs and timeouts are operational
+issues, tracked in KNOWN_ISSUES.md. None measured so far is a wrong result. The open problems, with evidence and
 next steps, are in [KNOWN_ISSUES.md](KNOWN_ISSUES.md); what is supported,
 op by op and type by type, is in [COVERAGE.md](COVERAGE.md).
 
@@ -86,7 +88,7 @@ CEREBRASSTABLEHLO_BACKEND=simulator TLALOC_TEST_PJRT_TARGET=cerebras \
 ```
 
 Most of what the generic lowering and SPMD groups cover was built for
-tlaloc's programs: the importer went from 7 to 271 of the 281 StableHLO
+tlaloc's programs: the importer went from 7 to 270 of the 281 StableHLO
 programs tlaloc's suite produces. `tools/tlaloc_lane/` holds the scripts
 that measure it (`coverage.sh` for the corpus, `sim_classes.sh` for test
 classes on the simulator, `regress.sh` for both), and
@@ -120,8 +122,9 @@ CerebrasHLO: placement, routes, colors, CSL emit → cslc (Lima VM) → WSE simu
   scatter / dynamic slices, while / if / case, sort, cholesky,
   triangular_solve, convolution, reduce_window, RNG and the chlo special
   functions.
-- **SPMD groups** (§3.5): a result whose PE would not fit the 48 KB of PE
-  memory runs on a group of PEs, each holding a block of every large value.
+- **SPMD groups** (§3.5): a result whose PE would not fit the 47 KB link
+  limit (48 KB of PE memory minus the 1 KB task table) runs on a group of
+  PEs, each holding a block of every large value.
   Data moves through rotations, streamed dot operands, window pulls for
   runtime-indexed gathers and owner writes for scatters. Programs that fit
   one PE compile exactly as before.
