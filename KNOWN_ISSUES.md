@@ -154,16 +154,25 @@ only when its code, constants and data end by 47 KB (§6).
     281, 277 under the link check; `calibrate_spmd.py` 36 group regions
     ALL OK (cslc results reused from its cache, the importer unchanged
     since).
-  - **Partly fixed:** `CEREBRASSTABLEHLO_SPMD_LINK_TRY` now accepts a
-    comma-separated per-group pick list (`k0,k1,...`: the i-th link-decided
-    group uses element i, later groups repeat the last element), so a manual
-    retry can move only the group cslc refused; a single `k` keeps the legacy
-    every-group meaning. The importer's notes and the refusal error now name
-    the link group. **Still coupled:** the plugin's automatic retry
-    (Simulator.cpp, up to 4 attempts) still passes a single attempt number,
-    so it moves every link-decided group together — making it independent
-    needs per-group refusal feedback from cslc's log, which does not
-    identify the group.
+  - **Fixed (Batch H + the per-group retry):** `CEREBRASSTABLEHLO_SPMD_LINK_TRY`
+    accepts a comma-separated per-group pick list (`k0,k1,...`: the i-th
+    link-decided group uses element i, later groups repeat the last element),
+    so a retry can move only the group cslc refused; a single `k` keeps the
+    legacy every-group meaning. The importer's notes and the refusal error
+    name the link group. The plugin's automatic retry (Simulator.cpp, up to
+    4 attempts) now advances ONE group per attempt through the list syntax
+    (attempt k moves group k-1 to candidate 1; later attempts fall back to
+    the all-together diagonal), so fixing one group's OOM no longer pushes
+    the others over the edge — cslc's log still does not identify the group
+    (`ld.lld: error: ran out of PE memory for ...` names no PE), so the
+    retry explores single-group moves in order instead. Verified: the retry
+    fires on a real cslc OOM (GatedDeltaOps 169 with forced REP_WORDS=4096,
+    2 link groups) and each attempt's pick list maps to the right groups;
+    OOM severity grows with pick height, confirming later candidates are
+    bigger. Not exercised: a retry that eventually succeeds — no natural
+    program currently OOMs on attempt 0 with a winnable later candidate
+    (the fitted bounds prevent it). The compile timing log records the pick
+    list used (`linkTry`).
   - **Measured (2026-12-24):** a group rank's upper bound leaves out
     `sh_rot`'s code explicitly; the fitted 6400-byte base absorbs it.
     The helper's compiled size is now measured, not estimated:

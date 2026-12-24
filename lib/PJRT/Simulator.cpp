@@ -770,7 +770,30 @@ std::string compile(const std::string &mlirSource,
                         getEnvOr("CEREBRASSTABLEHLO_PE_MEMORY_CHECK", "link");
   // An SPMD group left to the link that cslc refuses: the importer has
   // further candidates (CEREBRASSTABLEHLO_SPMD_LINK_TRY), tried in turn.
+  // The automatic retry advances ONE link-decided group per attempt
+  // (Batch H's per-group pick list) instead of moving every group
+  // together: a retry that fixes one group's OOM must not push the
+  // others over the edge (candidates are sorted by size, so moving a
+  // group to a later candidate makes it bigger). Attempt 0 picks
+  // candidate 0 everywhere; attempt k (1..linkGroups) moves only group
+  // k-1 to candidate 1; later attempts fall back to the old diagonal
+  // (every group at candidate 1). A user-set CEREBRASSTABLEHLO_SPMD_LINK_TRY
+  // always wins and disables the automatic retry.
   const bool userTry = std::getenv("CEREBRASSTABLEHLO_SPMD_LINK_TRY");
+  int linkGroups = 0;  // link-decided groups, counted from the notes
+  auto linkTryValue = [&](int attempt) -> std::string {
+    if (userTry)
+      return std::string(std::getenv("CEREBRASSTABLEHLO_SPMD_LINK_TRY"));
+    if (attempt == 0 || linkGroups <= 1)
+      return std::to_string(attempt);
+    std::string s;
+    for (int g = 0; g < linkGroups; ++g) {
+      if (g) s += ",";
+      s += (attempt <= linkGroups && g == attempt - 1) ? "1" :
+           (attempt <= linkGroups ? "0" : "1");
+    }
+    return s;
+  };
   std::string contentKey, cachedDir;
   bool cacheHit = false;
   std::string manifestPath = cslDir + "/manifest.json";
@@ -779,11 +802,9 @@ std::string compile(const std::string &mlirSource,
   runSubprocess({"rm", "-rf", cslDir}, log);
   log.clear();
   double tStep = nowSeconds();
+  const std::string linkTry = linkTryValue(attempt);
   int rc = runSubprocess({"env", peCheck,
-                          "CEREBRASSTABLEHLO_SPMD_LINK_TRY=" +
-                              (userTry ? std::string(std::getenv(
-                                             "CEREBRASSTABLEHLO_SPMD_LINK_TRY"))
-                                       : std::to_string(attempt)),
+                          "CEREBRASSTABLEHLO_SPMD_LINK_TRY=" + linkTry,
                           translateBin, mlirPath, "-o", cslDir,
                           "--fabric-dims", fabricDims},
                          log);
@@ -797,6 +818,17 @@ std::string compile(const std::string &mlirSource,
        p != std::string::npos;
        p = log.find("note: --stablehlo-to-fabric:", p + 1))
     memNotes += log.substr(p, log.find('\n', p) - p) + "\n";
+  // One note per link-decided group; the count feeds the next attempt's
+  // per-group pick list (stable across attempts: the link-decided set
+  // depends on the bounds, not on the pick).
+  {
+    int g = 0;
+    for (size_t p = memNotes.find("cslc's link decides (candidate");
+         p != std::string::npos;
+         p = memNotes.find("cslc's link decides (candidate", p + 1))
+      ++g;
+    if (g > 0) linkGroups = g;
+  }
 
   // Step 3: read manifest.json to extract fabric_dims / fabric_offsets to
   // pass into cslc, and to extract input/output specs for execute.
@@ -943,12 +975,14 @@ std::string compile(const std::string &mlirSource,
            "):\n" + log;
   }
   if (timingEnabled()) {
-    char buf[512];
+    char buf[640];
     std::snprintf(buf, sizeof buf,
                   "{\"ev\":\"compile\",\"t\":%.3f,\"dir\":\"%s\","
-                  "\"fabric\":\"%s\",\"attempts\":%d,\"translate_s\":%.3f,"
-                  "\"cslc_s\":%.3f,\"cslc_cache\":\"%s\",\"total_s\":%.3f}",
+                  "\"fabric\":\"%s\",\"attempts\":%d,\"linkTry\":\"%s\","
+                  "\"translate_s\":%.3f,\"cslc_s\":%.3f,"
+                  "\"cslc_cache\":\"%s\",\"total_s\":%.3f}",
                   tCompile, workDir.c_str(), fabDims.c_str(), attempt + 1,
+                  linkTry.c_str(),
                   translateS, cslcS, contentKey.empty() ? "off" : "miss",
                   nowSeconds() - tCompile);
     timingAppend(buf);
