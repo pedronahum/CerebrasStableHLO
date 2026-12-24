@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <fcntl.h>
 #include <netdb.h>
@@ -57,6 +58,22 @@ void timingAppend(const std::string &jsonLine) {
 
 namespace {
 
+/// Quote one value for POSIX shell interpolation: wrap in single quotes and
+/// escape embedded single quotes ('\'' idiom). Every value interpolated into
+/// the `bash -lc` command strings below goes through this — paths, env vars
+/// and manifest fields are all untrusted input at this boundary.
+std::string shellQuote(const std::string &s) {
+  std::string out = "'";
+  for (char c : s) {
+    if (c == '\'')
+      out += "'\\''";
+    else
+      out += c;
+  }
+  out += "'";
+  return out;
+}
+
 /// Run a subprocess; return the exit code. stdout + stderr are appended
 /// to `log` so the caller can include them in error messages.
 int runSubprocess(const std::vector<std::string> &argv, std::string &log) {
@@ -95,8 +112,16 @@ int runSubprocess(const std::vector<std::string> &argv, std::string &log) {
     log.append(buf, n);
   ::close(outFd[0]);
   int status = 0;
-  ::waitpid(pid, &status, 0);
+  // Check waitpid itself: on failure `status` would stay 0, which reads as
+  // a clean exit(0) — a false success.
+  if (::waitpid(pid, &status, 0) < 0) {
+    log += "waitpid() failed\n";
+    return -1;
+  }
   if (WIFEXITED(status)) return WEXITSTATUS(status);
+  if (WIFSIGNALED(status))
+    log += "subprocess killed by signal " + std::to_string(WTERMSIG(status)) +
+           "\n";
   return -1;
 }
 
@@ -694,6 +719,33 @@ std::string compile(const std::string &mlirSource,
   std::string fabDims, fabOffs;
   if (auto e = readPair("fabric_dims", fabDims); !e.empty()) return e;
   if (auto e = readPair("fabric_offsets", fabOffs); !e.empty()) return e;
+  // The pair strings are interpolated into a shell command below; validate
+  // the format (comma-separated integers, optional sign) instead of trusting
+  // the manifest bytes.
+  auto validPair = [](const std::string &s) {
+    if (s.empty()) return false;
+    bool needDigit = true;
+    for (size_t i = 0; i < s.size(); ++i) {
+      char c = s[i];
+      if (c == '-' && needDigit && i + 1 < s.size() &&
+          std::isdigit((unsigned char)s[i + 1])) {
+        needDigit = true;  // sign, digit still required next
+        continue;
+      }
+      if (std::isdigit((unsigned char)c)) {
+        needDigit = false;
+      } else if (c == ',' && !needDigit) {
+        needDigit = true;
+      } else {
+        return false;
+      }
+    }
+    return !needDigit;
+  };
+  if (!validPair(fabDims) || !validPair(fabOffs))
+    return "simulator: manifest fabric_dims/fabric_offsets are not "
+           "comma-separated integers (got '" + fabDims + "' / '" + fabOffs +
+           "')";
 
   // Step 4: cslc inside the Lima VM via the driver script. The driver
   // re-execs through `limactl shell` on its own when invoked from
@@ -719,13 +771,14 @@ std::string compile(const std::string &mlirSource,
   }
 
   // The driver kills and reruns a cslc that hangs (no CPU for a while);
-  // pass its knobs through when they are set on the host.
+  // pass its knobs through when they are set on the host. Values go through
+  // shellQuote like every other interpolated value.
   std::string driverEnv;
   for (const char *k : {"CSLC_DRIVER_IDLE_TIMEOUT", "CSLC_DRIVER_TIMEOUT",
                         "CSLC_DRIVER_RETRIES", "CSLC_DRIVER_RETRY_LOG"}) {
     const char *v = std::getenv(k);
-    if (v && *v && std::strchr(v, '\'') == nullptr)
-      driverEnv += std::string(k) + "='" + v + "' ";
+    if (v && *v)
+      driverEnv += std::string(k) + "=" + shellQuote(v) + " ";
   }
 
   // The same CSL, fabric and SDK compile to the same artifact: look it up
@@ -758,11 +811,12 @@ std::string compile(const std::string &mlirSource,
   log.clear();
   rc = runSubprocess(
       {"limactl", "shell", vm, "--", "bash", "-lc",
-       std::string("cd '") + repoParent + "' && " + driverEnv + "python3 '" +
-           cslcDriver +
-           "' --source-dir '" + relCslDir + "' --top layout.csl " +
-           "--out out --arch wse3 --fabric-dims '" + fabDims +
-           "' --fabric-offsets '" + fabOffs + "' --channels 1"},
+       std::string("cd ") + shellQuote(repoParent) + " && " + driverEnv +
+           "python3 " + shellQuote(cslcDriver) + " --source-dir " +
+           shellQuote(relCslDir) +
+           " --top layout.csl --out out --arch wse3 --fabric-dims " +
+           shellQuote(fabDims) + " --fabric-offsets " + shellQuote(fabOffs) +
+           " --channels 1"},
       log);
   cslcS += nowSeconds() - tStep;
   if (rc != 0) {
@@ -1235,7 +1289,7 @@ std::string execute(const Artifact &art,
   const bool timing = timingEnabled();
   const std::string timingJson = workDir + "/timing.json";
   const std::string timingArg =
-      timing ? "' --timing-out '" + timingJson : std::string();
+      timing ? " --timing-out " + shellQuote(timingJson) : std::string();
   // The simulator writes sim.log / simfab_traces / wio_flows_tmpdir.* into
   // its working directory and rewrites the artifact's generated/*.elf when
   // it loads; two runs sharing either trampled each other (SIGBUS, "Unable
@@ -1283,12 +1337,13 @@ std::string execute(const Artifact &art,
     log.clear();
     rc = runSubprocess(
         {"limactl", "shell", vm, "--", "bash", "-lc",
-         std::string("cd '") + repoParent + "' && " + lock + "cs_python '" +
-             runner +
-             "' --artifact '" + art.artifactDir + "' --manifest '" +
-             art.manifestPath + "' --input-dir '" + inputDir +
-             "' --output-dir '" + outputDir + "' --work-dir '" + workDir +
-             "' --simfab-threads '" + threads + timingArg + "'"},
+         std::string("cd ") + shellQuote(repoParent) + " && " + lock +
+             "cs_python " + shellQuote(runner) + " --artifact " +
+             shellQuote(art.artifactDir) + " --manifest " +
+             shellQuote(art.manifestPath) + " --input-dir " +
+             shellQuote(inputDir) + " --output-dir " + shellQuote(outputDir) +
+             " --work-dir " + shellQuote(workDir) + " --simfab-threads " +
+             shellQuote(threads) + timingArg},
         log);
   }
   const double tRan = nowSeconds();

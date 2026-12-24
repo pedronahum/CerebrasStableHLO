@@ -4583,7 +4583,17 @@ std::string runBytecodeToTextUntimed(const char *bytecode, size_t n,
     text.append(buf, (size_t)r);
   ::close(out_pipe[0]);
   int status = 0;
-  ::waitpid(pid, &status, 0);
+  // Check waitpid itself: on failure `status` would stay 0, which reads as
+  // a clean exit(0) — a false success with partial text.
+  if (::waitpid(pid, &status, 0) < 0) {
+    err = "waitpid() failed for bytecode_to_text.py";
+    return "";
+  }
+  if (WIFSIGNALED(status)) {
+    err = "bytecode_to_text.py killed by signal " +
+          std::to_string(WTERMSIG(status));
+    return "";
+  }
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     err = "bytecode_to_text.py exited with status " +
           std::to_string(WEXITSTATUS(status));
