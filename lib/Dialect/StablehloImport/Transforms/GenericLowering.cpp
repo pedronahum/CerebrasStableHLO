@@ -94,8 +94,12 @@ constexpr int64_t kPeBytesPerLine = 24;
 /// A rank of an SPMD group: more index arithmetic per line, the group
 /// primitives (grp_bcast, grp_bcast_seg, the chains' queues) and the
 /// rotation helper. Fitted on 36 group regions compiled with cslc
-/// (tools/pe_size/calibrate_spmd.py: envelope 32 bytes a line, base 5666,
-/// plus a margin).
+/// (tools/pe_size/calibrate_spmd.py: envelope 32 bytes a line, base 5674,
+/// plus a margin; re-measured 2026-12-24). The fitted regions include the
+/// rotation helper, measured 2512..3180 bytes a region
+/// (tools/pe_size/rot_sizes.py), so the base absorbs it; the tightest
+/// measured margin of the upper bound over the real footprint is 726
+/// bytes (median 5364).
 constexpr int64_t kPeGroupBaseBytes = 6400;
 constexpr int64_t kPeGroupBytesPerLine = 32;
 
@@ -2668,8 +2672,15 @@ private:
   }
 
 public:
-  /// PE code bytes beyond the per-line estimate: the sh_rot helper.
-  int64_t extraCodeBytes() const { return needRot ? 2400 : 0; }
+  /// PE code bytes beyond the per-line estimate: the sh_rot helper,
+  /// measured 2512..3180 bytes (tools/pe_size/rot_sizes.py reads the
+  /// sh_rot symbol's size in the compiled ELFs of the calibrate_spmd.py
+  /// regions, SDK 2.10.0 wse3; sh_dig, sh_inc, sh_skip, sh_seg and the
+  /// pipelined sh_ag_* inline into it). Rotations need rank digits, so
+  /// needRot never holds on a one-PE region (0 of the 456 dumped one-PE
+  /// regions emit rot code): the one-PE branch of bounds() carries this
+  /// as a defensive bound only.
+  int64_t extraCodeBytes() const { return needRot ? 3200 : 0; }
 
 private:
   struct Bind {

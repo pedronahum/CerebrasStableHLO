@@ -164,10 +164,23 @@ only when its code, constants and data end by 47 KB (§6).
     so it moves every link-decided group together — making it independent
     needs per-group refusal feedback from cslc's log, which does not
     identify the group.
-  - **Open:** a group rank's upper bound leaves out `sh_rot`'s code (now
-    estimated at 2400 bytes, counted for one-PE regions only); the fitted 6400-byte base
-    covers it (median slack 4.6 KB over the 36 regions), but a refit
-    after the helper grows should check it.
+  - **Measured (2026-12-24):** a group rank's upper bound leaves out
+    `sh_rot`'s code explicitly; the fitted 6400-byte base absorbs it.
+    The helper's compiled size is now measured, not estimated:
+    `tools/pe_size/rot_sizes.py` reads the `sh_rot` symbol in the
+    compiled ELFs of the 36 `calibrate_spmd.py` regions — 2512..3180
+    bytes (sh_dig/sh_inc/sh_skip/sh_seg/sh_ag_* inline into it), so the
+    old 2400-byte estimate was 4..26% low. The re-run calibration is
+    ALL OK: tightest margin of the upper bound over the real footprint
+    726 bytes (a rot-using region), median 5364. Rotations need rank
+    digits, so `needRot` never holds on a one-PE region (0 of 456
+    dumped one-PE regions emit rot code) — the one-PE branch's
+    `extraCodeBytes()` (now 3200, the measured maximum rounded up) is a
+    defensive bound only. Residual risk: an unmeasured program whose
+    footprint exceeds its upper bound is accepted in the default check
+    and fails loudly at cslc's link (the simulator's link check lets
+    cslc decide instead); widening `calibrate_spmd.py`'s cases is the
+    mitigation.
   - **For the pipelined all-gather (step 3):** `grp_bcast_seg` stores a
     round's block before passing it on (each rank's `@mov32` into memory
     completes before its send), so a round costs about seg · n cycles, not
