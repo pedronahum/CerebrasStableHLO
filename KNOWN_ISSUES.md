@@ -239,11 +239,35 @@ only when its code, constants and data end by 47 KB (§6).
       rotations pipelined 1089601 → 1118589; a 24-rank P=24 microbenchmark
       of 240 rounds of 64 words 697899 (plain) → 666603 cycles. With
       whole-group rotations pipelined the 24-rank GatedDelta program does
-      not finish (stopped after 40 min; plain: 97 s). Bisecting by call
-      (`CEREBRASSTABLEHLO_SPMD_PIPE_CALLS=a-b`, seven runs in parallel):
-      calls 9–15 alone finish (1116987 and 1116351 cycles vs 1103231 with
-      none), calls 0–8 and 16–19 had not finished after 12 min when
-      stopped; the cause is not found.
+      not finish (stopped after 40 min; plain: 97 s). Investigated
+      2026-12-24 (repro: `CEREBRASSTABLEHLO_SPMD_PIPE_WORDS=256
+      CEREBRASSTABLEHLO_SPMD_PIPE_KINDS=1` on
+      `test/spmd_gated_delta_simulator_test.py 24`: killed at 200 s;
+      plain: 75 s, ALL OK, max|diff| 1.27e-7). Two methodology traps found
+      first: a host-side `timeout` kill does NOT kill the VM-side
+      simulation — it survives in the Lima VM, holds the global simulator
+      flock and makes every later run time out without executing (clean
+      with `limactl shell cs_sdk -- bash -lc 'pkill -9 -f
+      "[s]imulator_run.py"'` after each timed-out run), which invalidates
+      the earlier seven-parallel-runs bisect; and `PIPE_CALLS=a-b` numbers
+      calls PER REGION (one PeGen per region), so "call k" is a different
+      rotation in each region. Clean bisect (`PIPE_WORDS` filters by block
+      size, `PIPE_CALLS` by per-region call index, VM cleaned after each
+      run; 13 configurations, two of them held-out predictions): a
+      pipelined WHOLE-GROUP rotation deadlocks iff a segmented broadcast
+      (`grp_bcast_seg`) or chain-reduction op (`grp_recv_prev` /
+      `grp_send_next`) occurs between it and the next rotation (or program
+      end) — 13/13 match. The same rotation (identical p-array, src, dst)
+      passes at one program point and hangs at another; pipelined
+      SEGMENTED rotations (`PIPE_KINDS=2`) pass in every tested
+      configuration; the skip arithmetic (sh_inc odometer vs sh_dig,
+      per-rank nb/own, stream lengths) checks out statically, so the
+      mechanism is the interaction of the pipelined path's async
+      microthread ops (ut 5/6, fabric queues 5/6) with a following
+      seg/chain op, not the rotation arithmetic. Pipelining stays off by
+      default; a fix likely means fencing those async ops before any
+      following seg/chain op, or clearing the pipelined flag where such an
+      op follows before the next rotation (emitter post-pass).
     - What a round really cost was the digit arithmetic: `sh_rot`
       recomputed `(s / place) % cnt` per digit and dimension with runtime
       divisors (software division on the PE), twice a round on every rank.
