@@ -545,10 +545,6 @@ struct HostInstruction {
   std::vector<int64_t> window_strides;
   std::vector<int64_t> window_padding_low;
   std::vector<int64_t> window_padding_high;
-  // Init scalar bytes for reduce_window (e.g. 0 for sum, -inf for max).
-  // Stored inline so the executor can read it without keeping the source
-  // operand alive across instructions.
-  std::vector<uint8_t> window_init_data;
   // For HostOp::Convolution. Layout info — physical axis indices in the
   // input/kernel/output. spatial_dims are in canonical order; window_strides
   // is per-spatial-dim.
@@ -3926,42 +3922,6 @@ std::string lowerOp(mlir::Operation &op,
     ins.window_strides = std::move(strides);
     ins.window_padding_low = std::move(pad_low);
     ins.window_padding_high = std::move(pad_high);
-    // Capture the init scalar's bytes for the executor to read at padded
-    // positions. The init operand is operand(1); we can't read its SSA
-    // buffer at lower time, but for a stablehlo.constant feeding the init
-    // we can grab the value directly. JAX emits exactly that pattern, but
-    // we generalize by stashing the bytes only when we can — otherwise
-    // leave empty and let the executor fall back to operand[1] at runtime.
-    if (auto cst = op.getOperand(1).getDefiningOp()) {
-      if (cst->getName().getStringRef() == "stablehlo.constant") {
-        if (auto v = cst->getAttrOfType<mlir::DenseElementsAttr>("value")) {
-          // Scalar; just take the raw bytes.
-          mlir::Type et =
-              mlir::cast<mlir::RankedTensorType>(v.getType()).getElementType();
-          PJRT_Buffer_Type pt = mlirElementToPjrtType(et);
-          size_t bpe = elementBytes(pt);
-          ins.window_init_data.resize(bpe);
-          if (isFloatLike(pt)) {
-            auto ap = *v.getValues<llvm::APFloat>().begin();
-            if (pt == PJRT_Buffer_Type_F32) {
-              float f = ap.convertToFloat();
-              std::memcpy(ins.window_init_data.data(), &f, 4);
-            } else if (pt == PJRT_Buffer_Type_F64) {
-              double d = ap.convertToDouble();
-              std::memcpy(ins.window_init_data.data(), &d, 8);
-            } else {
-              bool lossless;
-              ap.convert(llvm::APFloat::IEEEsingle(),
-                         llvm::APFloat::rmNearestTiesToEven, &lossless);
-              float f = ap.convertToFloat();
-              uint16_t bits = (pt == PJRT_Buffer_Type_F16) ? f32ToF16(f)
-                                                           : f32ToBF16(f);
-              std::memcpy(ins.window_init_data.data(), &bits, 2);
-            }
-          }
-        }
-      }
-    }
     break;
   }
   case OpShape::Convolution: {
