@@ -134,6 +134,21 @@ for src_dt, tag in ((jnp.float64, "f64"), (jnp.float32, "f32")):
                jnp.uint32, jnp.int64, jnp.uint64):
         a = np.asarray(src.astype(dt))
         out[f"f2i_{tag}_{np.dtype(dt).name}"] = {"dtype": str(a.dtype), "data": a.tolist()}
+
+# int->float convert table (Batch L): i64/u64 -> f32 rounds ONCE from the
+# integer (XLA SIToFP); the double-routed path double-rounds. Values are
+# the constructed double-rounding edge cases plus boundaries.
+i2f = [9007199791611905, 9007200865353727, 9007201939095553, 9007203012837375,
+       18014399583223809, 18014399583223810, (1 << 53) + (1 << 29) + 1,
+       (1 << 55) + (1 << 31) + 1, (1 << 60) + (1 << 36) + 1,
+       (1 << 62) + (1 << 38) + 3, 0, 1, -1, 2**24 - 1, 2**24, 2**24 + 1,
+       2**53 - 1, 2**53, 2**53 + 1, 2**63 - 1, -(2**63)]
+src = jnp.array([v for v in i2f if -(2**63) <= v < 2**63], dtype=jnp.int64)
+a = np.asarray(src.astype(jnp.float32))
+out["i2f_s64_f32"] = {"dtype": str(a.dtype), "data": a.tolist()}
+usrc = jnp.array([v % (1 << 64) for v in i2f], dtype=jnp.uint64)
+a = np.asarray(usrc.astype(jnp.float32))
+out["i2f_u64_f32"] = {"dtype": str(a.dtype), "data": a.tolist()}
 print(json.dumps(out))
 """
 
@@ -402,6 +417,36 @@ def main() -> int:
                 np.array([np.iinfo(np.int64).max, np.iinfo(np.int64).min], np.int64))
     check_exact("f2i_u64_sat", jnp.array([1e30]).astype(u64),
                 np.array([np.iinfo(np.uint64).max], np.uint64))
+
+    # --- int->float converts: i64/u64 -> f32 rounds ONCE from the integer
+    # (Batch L). The double-routed path double-rounds: 2^54+2^30+1 must
+    # give 2^54+2^31 (XLA SIToFP), not 2^54. Cross-checked bit-exactly
+    # against the CPU subprocess, plus hardcoded spot values below. ---
+    i2f_vals = [9007199791611905, 9007200865353727, 9007201939095553,
+                9007203012837375, 18014399583223809, 18014399583223810,
+                (1 << 53) + (1 << 29) + 1, (1 << 55) + (1 << 31) + 1,
+                (1 << 60) + (1 << 36) + 1, (1 << 62) + (1 << 38) + 3,
+                0, 1, -1, 2**24 - 1, 2**24, 2**24 + 1, 2**53 - 1, 2**53,
+                2**53 + 1, 2**63 - 1, -(2**63)]
+    for name, src_dt, vals in (
+            ("i2f_s64_f32", i64, [v for v in i2f_vals if -(2**63) <= v < 2**63]),
+            ("i2f_u64_f32", u64, [v % (1 << 64) for v in i2f_vals])):
+        r = ref.get(name)
+        if r is None:
+            continue
+        w = np.array(r["data"], dtype=np.float32)
+        check_exact(name, jnp.array(vals, src_dt).astype(jnp.float32), w)
+    # Hardcoded spot values (independent of the CPU subprocess): the
+    # double-routed path gave 2^53 / 2^54 for these; XLA rounds once.
+    check_exact("i2f_s64_f32_spot1",
+                jnp.array([9007199791611905], i64).astype(jnp.float32),
+                np.array([9007200328482816.0], np.float32))
+    check_exact("i2f_s64_f32_spot2",
+                jnp.array([18014399583223809], i64).astype(jnp.float32),
+                np.array([18014400656965632.0], np.float32))
+    check_exact("i2f_u64_f32_spot",
+                jnp.array([18014399583223809], u64).astype(jnp.float32),
+                np.array([18014400656965632.0], np.float32))
 
     # --- RNG vs XLA CPU (regression: double-routed threefry produced
     # duplicate, wrong values; ui32 keys came back as int32) ---

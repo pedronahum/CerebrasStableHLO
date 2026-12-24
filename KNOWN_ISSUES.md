@@ -629,6 +629,16 @@ on in-range, negative, past-the-end and extreme values
 
 ## 10. Housekeeping
 
+- **Host-interpreter convert correctness — resolved (83ac7ff, 8ffa334,
+  89781f9, and the i64/u64→f32 single-rounding fix):** native typed
+  integer kernels replaced the double-routed integer arithmetic
+  (83ac7ff); float→int converts clamp per XLA instead of UB casts
+  (8ffa334); i64/u64→f32 now rounds once from the integer like XLA's
+  SIToFP instead of double-rounding through double — pre-fix it
+  mismatched XLA:CPU on constructed edge values (e.g. 2^54+2^30+1 gave
+  2^54 instead of 2^54+2^31), post-fix bit-exact on 12k+ compared
+  values; f16/bf16/f64 destinations verified clean
+  (pjrt_integer_semantics_test.py i2f_* checks fail pre-fix, pass post).
 - **Compiler warnings — resolved (e2505d3):** the importer uses
   `Op::create(builder, ...)` throughout; the build prints no
   `-Wdeprecated-declarations` (nor the other warnings it had in

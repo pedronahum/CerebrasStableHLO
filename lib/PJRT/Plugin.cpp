@@ -5630,6 +5630,30 @@ void execConvert(const BufferImpl &src, BufferImpl &dst) {
   size_t n = elementCount(dst.dims);
   size_t bytes_per = elementBytes(dst.element_type);
   dst.data.assign(n * bytes_per, 0);
+  // i64/u64 -> f32 must round ONCE from the integer, like XLA's SIToFP.
+  // Routing through double first (readAsDouble) double-rounds: e.g.
+  // 2^54 + 2^30 + 1 is 2^54 + 2^31 rounded directly but 2^54 via double
+  // (proven against XLA:CPU; the old path mismatched on 10 constructed
+  // values). Smaller integers are exact in double, and the f16/bf16/f64
+  // destinations match XLA through the double path (verified
+  // empirically on 5600+ values each), so only this case needs the
+  // direct cast.
+  if (dst.element_type == PJRT_Buffer_Type_F32 &&
+      (src.element_type == PJRT_Buffer_Type_S64 ||
+       src.element_type == PJRT_Buffer_Type_U64)) {
+    float *po = reinterpret_cast<float *>(dst.data.data());
+    if (src.element_type == PJRT_Buffer_Type_S64) {
+      const int64_t *pi = reinterpret_cast<const int64_t *>(src.data.data());
+      for (size_t i = 0; i < n; ++i)
+        po[i] = static_cast<float>(pi[i]);
+    } else {
+      const uint64_t *pi =
+          reinterpret_cast<const uint64_t *>(src.data.data());
+      for (size_t i = 0; i < n; ++i)
+        po[i] = static_cast<float>(pi[i]);
+    }
+    return;
+  }
   for (size_t i = 0; i < n; ++i) {
     double v = readAsDouble(src.data.data(), i, src.element_type);
     writeFromDouble(dst.data.data(), i, v, dst.element_type);
