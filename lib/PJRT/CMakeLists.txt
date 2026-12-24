@@ -28,3 +28,10 @@ target_link_libraries(PJRTCerebrasStableHLO PRIVATE
   MLIRSupport
   MLIRFuncDialect
 )
+
+# Install next to the Simulator.h marker: repoRootFromBinary (Simulator.cpp)
+# walks up from the dylib to lib/PJRT/Simulator.h to find the repo root and
+# derives every helper path from there, so the header ships as the
+# path-derivation marker (README "Install layout").
+install(TARGETS PJRTCerebrasStableHLO LIBRARY DESTINATION lib/PJRT)
+install(FILES Simulator.h DESTINATION lib/PJRT)

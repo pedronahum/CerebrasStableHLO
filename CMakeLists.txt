@@ -70,3 +70,15 @@ add_subdirectory(tools/cerebrasstablehlo-opt)
 add_subdirectory(tools/cerebrasstablehlo-translate)
 add_subdirectory(tools/cerebrasstablehlo-sim-compile)
 add_subdirectory(test)
+
+# ---- Install layout (README "Install layout") -----------------------------
+# The installed tree mirrors the source layout on purpose: the plugin
+# derives its repo root by walking up from the dylib to the
+# lib/PJRT/Simulator.h marker and derives every helper path from there.
+install(DIRECTORY python/jax_plugins/cerebrasstablehlo
+        DESTINATION python/jax_plugins
+        FILES_MATCHING PATTERN "*.py"
+        PATTERN "__pycache__" EXCLUDE)
+install(FILES python/pyproject.toml DESTINATION python)
+install(FILES tools/sim_server.sh tools/prune_sim_workdirs.py
+        DESTINATION tools)

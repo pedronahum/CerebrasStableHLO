@@ -18,3 +18,7 @@ target_link_libraries(cerebrasstablehlo-translate
 )
 
 mlir_check_all_link_libraries(cerebrasstablehlo-translate)
+
+# Installed under build/bin to match the runtime's derived default
+# (<buildRoot>/bin/cerebrasstablehlo-translate; README "Install layout").
+install(TARGETS cerebrasstablehlo-translate RUNTIME DESTINATION build/bin)

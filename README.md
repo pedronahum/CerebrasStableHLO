@@ -254,6 +254,71 @@ python -c "import jax; print(jax.devices('cerebrasstablehlo'))"
 CEREBRASSTABLEHLO_BACKEND=simulator python my_program.py
 ```
 
+## Install layout
+
+`cmake --install build --prefix <dir>` lays out a self-contained tree that
+mirrors the source layout on purpose: the plugin derives its repo root by
+walking up from the dylib to the `lib/PJRT/Simulator.h` marker
+(`repoRootFromBinary`, Simulator.cpp), and every helper path — the
+`build/bin` translate binary, the `python/` helpers, the `../CerebrasHLO`
+sibling — is derived from that root.
+
+```
+<prefix>/                              # name the directory CerebrasStableHLO
+├── lib/PJRT/
+│   ├── libPJRTCerebrasStableHLO.dylib # the PJRT plugin
+│   └── Simulator.h                    # repo-root marker (path derivation)
+├── build/
+│   ├── bin/                           # cerebrasstablehlo-translate (the
+│   │                                  #   importer), -opt, -sim-compile
+│   ├── sim/                           # per-run work dirs (created at runtime)
+│   └── cslc_cache/                    # artifact cache (created at runtime)
+├── python/
+│   ├── pyproject.toml                 # pip install <prefix>/python
+│   └── jax_plugins/cerebrasstablehlo/ # entry point, helpers, VM runner
+└── tools/
+    ├── sim_server.sh                  # long-lived VM runner
+    └── prune_sim_workdirs.py          # age-based workdir pruning
+```
+
+(LLVM's `add_mlir_dialect_library` also installs the two dialect static
+libs under `lib/`, per MLIR convention; nothing at runtime reads them.)
+
+Placement rules:
+
+- **Name the prefix directory `CerebrasStableHLO` and keep it next to the
+  `CerebrasHLO` sibling checkout** (both repos private), as real
+  directories rather than symlinks escaping the common parent. The VM-side
+  cslc driver path `<repoParent>/CerebrasHLO/runtime/cerebrashlo/cslc_driver.py`
+  has no env override, the simulator runner defaults to
+  `<repoParent>/CerebrasStableHLO/python/…`, and `cs_python` bind-mounts
+  only the common parent into the Apptainer container — a symlinked
+  sibling dangles inside it (found end-to-end 2026-12-24).
+- **Keep the prefix under the home directory and writable**: the Lima VM
+  sees only the home dir, and per-run work dirs plus the cslc cache live in
+  `<prefix>/build`. For a read-only prefix, set
+  `CEREBRASSTABLEHLO_BUILD_ROOT` (writable, VM-visible scratch) plus
+  `CEREBRASSTABLEHLO_TRANSLATE` and `CEREBRASSTABLEHLO_CSLC_CACHE` to match.
+
+To use an installed tree from JAX:
+
+```sh
+pip install <prefix>/python              # registers the jax_plugins entry point
+export CEREBRASSTABLEHLO_PLUGIN_PATH=<prefix>/lib/PJRT/libPJRTCerebrasStableHLO.dylib
+python -c "import jax; print(jax.devices('cerebrasstablehlo'))"
+```
+
+(The wheel carries the Python package but not the dylib, hence
+`CEREBRASSTABLEHLO_PLUGIN_PATH`.) Every derived path also has an env
+override — `CEREBRASSTABLEHLO_BUILD_ROOT`, `_TRANSLATE`, `_CSLC_CACHE`,
+`_REPO_PARENT`, `_SIMULATOR_RUN`, `_PYTHON`, `_BYTECODE_TO_TEXT`,
+`_PLUGIN_PATH`, `_VM`, `_SDK_DIR` — so a non-mirror layout works when each
+is set; the mirror layout above needs none of them. Prerequisites are the
+same as for building (Requirements): the Lima VM `cs_sdk` with the SDK
+container, the `CerebrasHLO` sibling, Python ≥ 3.10 with jax 0.10.x. The
+dev/lane scripts (`tools/tlaloc_lane/`, `tools/pe_size/`) stay in the
+source checkout.
+
 ## Testing
 
 ```sh

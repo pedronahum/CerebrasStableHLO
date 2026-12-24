@@ -17,3 +17,5 @@ target_link_libraries(cerebrasstablehlo-opt
   )
 
 mlir_check_all_link_libraries(cerebrasstablehlo-opt)
+
+install(TARGETS cerebrasstablehlo-opt RUNTIME DESTINATION build/bin)

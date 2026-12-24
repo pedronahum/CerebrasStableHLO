@@ -260,7 +260,7 @@ int main(int argc, char **argv) {
            << cast<StringAttr>(d.get("dtype")).getValue() << "\", \"shape\": [";
         first = false;
         auto sh = cast<DenseI64ArrayAttr>(d.get("shape"));
-        for (size_t i = 0; i < sh.size(); ++i)
+        for (int64_t i = 0; i < sh.size(); ++i)
           js << (i ? ", " : "") << sh[i];
         js << "]}";
       }
