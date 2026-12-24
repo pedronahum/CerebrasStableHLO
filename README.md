@@ -187,6 +187,11 @@ Simulator backend:
 | `CEREBRASSTABLEHLO_SIMULATOR_LOCK=0` | Drop the machine-wide `flock` around `limactl` runs. |
 | `CEREBRASSTABLEHLO_SIMULATOR_RUN=<path>` | Override the `simulator_run.py` runner path. |
 | `CEREBRASSTABLEHLO_SIM_SERVER=<port>` | Send executes to a long-lived runner (`tools/sim_server.sh start`). |
+| `CEREBRASSTABLEHLO_SIM_SERVER_TOKEN=<secret>` | Shared secret between plugin and sim server: export it before `tools/sim_server.sh start` and the server rejects requests that do not carry it. |
+| `CEREBRASSTABLEHLO_SERVER_TIMEOUT=<s>` | Socket send/recv timeout for the sim server (default 3600; 0 = off). On timeout the plugin falls back to a direct `limactl` run. |
+| `CEREBRASSTABLEHLO_SUBPROCESS_TIMEOUT=<s>` | Kill a hung simulator subprocess (`limactl`/`cslc`) after s seconds (default 0: off — compiles legitimately run for hours). |
+| `CEREBRASSTABLEHLO_SIM_SERVER_READ_TIMEOUT=<s>` | Server-side bound on reading one request line (default 30; 0 = off), so a client that never sends cannot pin a forked child. |
+| `CEREBRASSTABLEHLO_SIM_SERVER_ALLOW_ROOTS=<a:b>` | Extra path prefixes the sim server accepts in request argv (default roots: the repo parent and `/tmp`). |
 | `CEREBRASSTABLEHLO_TIMING_LOG=<file>` | Append JSON timing lines. |
 | `CSLC_DRIVER_IDLE_TIMEOUT / _TIMEOUT / _RETRIES / _RETRY_LOG` | Passed through to `cslc_driver.py` inside the VM. |
 

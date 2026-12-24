@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <csignal>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -138,20 +139,68 @@ int runSubprocess(const std::vector<std::string> &argv, std::string &log) {
     std::fprintf(stderr, "execvp(%s) failed\n", cargv[0]);
     std::_Exit(127);
   }
-  // Parent: read from the pipe until EOF, then wait.
+  // Parent: poll the pipe and the child until exit or the deadline. The
+  // read end is nonblocking so a child that stops writing but stays alive
+  // cannot block us past the deadline. The deadline comes from
+  // CEREBRASSTABLEHLO_SUBPROCESS_TIMEOUT (seconds; default 0 = no deadline,
+  // preserving the historical behavior — compile workloads legitimately
+  // run for hours, so enable this knowingly).
   ::close(outFd[1]);
+  double timeoutSeconds = 0;
+  if (const char *e = std::getenv("CEREBRASSTABLEHLO_SUBPROCESS_TIMEOUT"))
+    timeoutSeconds = std::atof(e);
+  const double deadline =
+      timeoutSeconds > 0 ? nowSeconds() + timeoutSeconds : 0;
+  int flags = ::fcntl(outFd[0], F_GETFL, 0);
+  if (flags >= 0) ::fcntl(outFd[0], F_SETFL, flags | O_NONBLOCK);
   char buf[4096];
+  int status = 0;
+  bool exited = false;
+  bool timedOut = false;
+  while (true) {
+    ssize_t n = ::read(outFd[0], buf, sizeof(buf));
+    if (n > 0) {
+      log.append(buf, (size_t)n);
+      continue;
+    }
+    pid_t r = ::waitpid(pid, &status, WNOHANG);
+    if (r == pid) { exited = true; break; }
+    if (r < 0) {
+      log += "waitpid() failed\n";
+      ::close(outFd[0]);
+      return -1;
+    }
+    if (deadline > 0 && nowSeconds() >= deadline) {
+      timedOut = true;
+      break;
+    }
+    ::usleep(10000);  // no data / still running: poll at 100 Hz
+  }
+  // Drain anything left in the pipe.
   ssize_t n;
   while ((n = ::read(outFd[0], buf, sizeof(buf))) > 0)
-    log.append(buf, n);
+    log.append(buf, (size_t)n);
   ::close(outFd[0]);
-  int status = 0;
-  // Check waitpid itself: on failure `status` would stay 0, which reads as
-  // a clean exit(0) — a false success.
-  if (::waitpid(pid, &status, 0) < 0) {
-    log += "waitpid() failed\n";
+  if (timedOut) {
+    // Kill the direct child only (not its process group: the child shares
+    // the plugin's group so terminal Ctrl-C still reaches it during normal
+    // runs). A VM-side command usually dies with the dropped ssh channel.
+    ::kill(pid, SIGKILL);
+    ::waitpid(pid, &status, 0);
+    log += "subprocess timed out after " + std::to_string((int)timeoutSeconds) +
+           "s (CEREBRASSTABLEHLO_SUBPROCESS_TIMEOUT)\n";
     return -1;
   }
+  if (!exited) {
+    // Unreachable given the loop above, but never report an unwaited child
+    // as success.
+    if (::waitpid(pid, &status, 0) < 0) {
+      log += "waitpid() failed\n";
+      return -1;
+    }
+  }
+  // `status` is only meaningful after a successful waitpid above; WIFEXITED
+  // on a zeroed status would read as a clean exit(0) — a false success.
   if (WIFEXITED(status)) return WEXITSTATUS(status);
   if (WIFSIGNALED(status))
     log += "subprocess killed by signal " + std::to_string(WTERMSIG(status)) +
@@ -1141,10 +1190,34 @@ static int runOnServer(const std::string &where,
   int one = 1;
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
+  // Bound the wait for the server's answer: a server that accepts but never
+  // replies must not hang the execute forever. On timeout recv fails, the
+  // reply looks empty, and the caller falls back to a direct `limactl`
+  // run — so the default is generous (an hour) and only guards true hangs.
+  // CEREBRASSTABLEHLO_SERVER_TIMEOUT overrides (seconds; 0 = no timeout).
+  {
+    double secs = 3600;
+    if (const char *e = std::getenv("CEREBRASSTABLEHLO_SERVER_TIMEOUT"))
+      secs = std::atof(e);
+    if (secs > 0) {
+      struct timeval tv;
+      tv.tv_sec = (time_t)secs;
+      tv.tv_usec = (suseconds_t)((secs - (double)tv.tv_sec) * 1e6);
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+      setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    }
+  }
   std::string req = "{\"argv\": [";
   for (size_t i = 0; i < argv.size(); ++i)
     req += (i ? ", " : "") + jsonQuote(argv[i]);
-  req += "]}\n";
+  req += "]";
+  // Shared-secret auth when configured on both sides: the server enforces
+  // the token when started with --token-file (tools/sim_server.sh writes
+  // the Mac-side CEREBRASSTABLEHLO_SIM_SERVER_TOKEN to a 0600 file on the
+  // shared mount and passes it; cs_python scrubs env vars).
+  if (const char *tok = std::getenv("CEREBRASSTABLEHLO_SIM_SERVER_TOKEN"))
+    req += ", \"token\": " + jsonQuote(tok);
+  req += "}\n";
   for (size_t off = 0; off < req.size();) {
     ssize_t n = ::send(fd, req.data() + off, req.size() - off, 0);
     if (n <= 0) { ::close(fd); return kServerUnavailable; }
