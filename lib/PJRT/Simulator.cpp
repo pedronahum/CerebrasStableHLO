@@ -234,6 +234,13 @@ std::string readFileBytes(const std::string &path, bool &ok) {
   if (!ok) return "";
   std::stringstream ss;
   ss << f.rdbuf();
+  // The open succeeding says nothing about the read: a mid-read failure
+  // (truncated file, I/O error) must not hash or serve partial bytes as if
+  // they were complete.
+  if (f.bad()) {
+    ok = false;
+    return "";
+  }
   return ss.str();
 }
 
@@ -250,14 +257,19 @@ std::string cslcCacheRoot(const std::string &buildRoot) {
 /// The SDK the artifacts were built with: the name, size and mtime of each
 /// container image in CEREBRASSTABLEHLO_SDK_DIR (default
 /// <repoParent>/cerebras/sdk). An SDK upgrade changes every key.
+/// Failures are NOT memoized: an SDK directory that is briefly unreadable
+/// must not pin a wrong identity for the process lifetime, and stat errors
+/// are surfaced in the identity string rather than silently hashing as 0.
 std::string sdkIdentity(const std::string &repoParent) {
   static std::mutex mu;
   static std::map<std::string, std::string> memo;
   const char *e = std::getenv("CEREBRASSTABLEHLO_SDK_DIR");
   std::string dir = e && *e ? std::string(e) : repoParent + "/cerebras/sdk";
-  std::lock_guard<std::mutex> lock(mu);
-  auto it = memo.find(dir);
-  if (it != memo.end()) return it->second;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    auto it = memo.find(dir);
+    if (it != memo.end()) return it->second;
+  }
   std::vector<std::string> parts;
   std::error_code ec;
   for (fs::directory_iterator d(dir, ec), end; !ec && d != end;
@@ -265,18 +277,25 @@ std::string sdkIdentity(const std::string &repoParent) {
     if (d->path().extension() != ".sif") continue;
     std::error_code ec2;
     auto sz = fs::file_size(d->path(), ec2);
+    if (ec2) return "sdk-stat-error:" + d->path().filename().string();
     auto mt = fs::last_write_time(d->path(), ec2).time_since_epoch().count();
+    if (ec2) return "sdk-stat-error:" + d->path().filename().string();
     parts.push_back(d->path().filename().string() + ":" + std::to_string(sz) +
                     ":" + std::to_string((long long)mt));
   }
+  if (ec) return "sdk-dir-unreadable:" + dir;
   std::sort(parts.begin(), parts.end());
   std::string id;
   for (auto &p : parts) id += p + ";";
+  std::lock_guard<std::mutex> lock(mu);
   return memo[dir] = id;
 }
 
 /// The content key of one cslc compile: every .csl source the translator
-/// wrote, the cslc flags and the SDK.
+/// wrote, the cslc flags and the SDK. Returns "" when any input cannot be
+/// read — the caller treats that as "cache off" for this compile rather
+/// than hashing missing files into a key that could collide with a
+/// complete one (fail-closed).
 std::string cslcKey(const std::string &cslDir, const std::string &flags,
                     const std::string &repoParent) {
   std::vector<std::string> names;
@@ -285,13 +304,16 @@ std::string cslcKey(const std::string &cslDir, const std::string &flags,
        d.increment(ec))
     if (d->is_regular_file() && d->path().extension() == ".csl")
       names.push_back(d->path().filename().string());
+  if (ec) return "";
   std::sort(names.begin(), names.end());
   Sha256 h;
   h.field("cerebrasstablehlo-cslc-cache-v1").field(flags).field(
       sdkIdentity(repoParent));
   for (auto &n : names) {
     bool ok;
-    h.field(n).field(readFileBytes(cslDir + "/" + n, ok));
+    std::string bytes = readFileBytes(cslDir + "/" + n, ok);
+    if (!ok) return "";
+    h.field(n).field(bytes);
   }
   return h.hex();
 }
@@ -790,8 +812,11 @@ std::string compile(const std::string &mlirSource,
   tStep = nowSeconds();
   if (!cacheRoot.empty()) {
     contentKey = cslcKey(cslDir, cslcFlags, repoParent);
-    cachedDir = cacheRoot + "/" + contentKey;
-    if (fs::exists(cachedDir + "/out.json")) {
+    // "" means an input could not be read: cache off for this compile
+    // (cachedDir stays empty so nothing looks up or publishes under a
+    // keyless directory).
+    if (!contentKey.empty()) cachedDir = cacheRoot + "/" + contentKey;
+    if (!cachedDir.empty() && fs::exists(cachedDir + "/out.json")) {
       cacheHit = true;
       cslcS += nowSeconds() - tStep;
       if (timingEnabled()) {
@@ -1003,14 +1028,32 @@ static void memoStore(const std::string &mode, const Artifact &art,
   }
   if (mode == "disk") {
     std::string dir = memoDiskDir(art, key);
-    std::string tmp = dir + ".tmp_" + std::to_string(::getpid());
+    // Unique tmp per store: two concurrent stores of the same key in this
+    // process must not share a staging directory (interleaved writes would
+    // corrupt the entry).
+    static std::atomic<unsigned> tmpCounter{0};
+    std::string tmp = dir + ".tmp_" + std::to_string(::getpid()) + "_" +
+                      std::to_string(tmpCounter.fetch_add(1));
     std::error_code ec;
     fs::create_directories(tmp, ec);
+    if (ec) return;
+    bool writesOk = true;
     for (auto &f : files) {
       std::ofstream out(tmp + "/" + f.first, std::ios::binary);
       out.write(f.second.data(), (std::streamsize)f.second.size());
+      if (!out) { writesOk = false; break; }
     }
-    std::ofstream(tmp + "/complete") << "1\n";
+    // The complete marker is what memoLookup trusts: write it only when
+    // every output file landed intact.
+    if (writesOk) {
+      std::ofstream complete(tmp + "/complete");
+      complete << "1\n";
+      writesOk = (bool)complete;
+    }
+    if (!writesOk) {
+      fs::remove_all(tmp, ec);
+      return;
+    }
     fs::rename(tmp, dir, ec);
     if (ec) fs::remove_all(tmp, ec);
   }
@@ -1242,39 +1285,6 @@ std::string execute(const Artifact &art,
              ec.message();
   }
 
-  // The simulator is deterministic: the same artifact on the same input
-  // bytes gives the same outputs (the f64 twin of an f32 program narrows
-  // to the f32 program's inputs). Reuse them (KNOWN_ISSUES §5).
-  const std::string memoMode = execMemoMode();
-  std::string memoKey;
-  if (memoMode != "off" && !art.contentKey.empty()) {
-    Sha256 h;
-    bool ok = true;
-    h.field("cerebrasstablehlo-exec-memo-v1").field(art.contentKey);
-    h.field(readFileBytes(art.manifestPath, ok));
-    std::vector<std::string> names;
-    for (auto &d : fs::directory_iterator(inputDir))
-      names.push_back(d.path().filename().string());
-    std::sort(names.begin(), names.end());
-    for (auto &n : names) {
-      bool fileOk;
-      h.field(n).field(readFileBytes(inputDir + "/" + n, fileOk));
-      ok = ok && fileOk;
-    }
-    if (ok) memoKey = h.hex();
-  }
-  if (!memoKey.empty() && memoLookup(memoMode, art, memoKey, outputDir)) {
-    if (timingEnabled()) {
-      char buf[512];
-      std::snprintf(buf, sizeof buf,
-                    "{\"ev\":\"execute\",\"t\":%.3f,\"dir\":\"%s\","
-                    "\"memo\":\"hit\",\"total_s\":%.3f,\"py\":null}",
-                    tExec, art.cslDir.c_str(), nowSeconds() - tExec);
-      timingAppend(buf);
-    }
-    return readOutputs(art, outputDir, outputs);
-  }
-
   std::string vm = getEnvOr("CEREBRASSTABLEHLO_VM", "cs_sdk");
   std::string repoParent =
       getEnvOr("CEREBRASSTABLEHLO_REPO_PARENT", "/Users/pedro/programming");
@@ -1314,6 +1324,50 @@ std::string execute(const Artifact &art,
       if (!std::isdigit((unsigned char)c))
         return "simulator: CEREBRASSTABLEHLO_SIMFAB_THREADS must be a "
                "number, auto or default";
+
+  // The simulator is deterministic: the same artifact on the same input
+  // bytes gives the same outputs (the f64 twin of an f32 program narrows
+  // to the f32 program's inputs). Reuse them (KNOWN_ISSUES §5).
+  const std::string memoMode = execMemoMode();
+  std::string memoKey;
+  if (memoMode != "off" && !art.contentKey.empty()) {
+    Sha256 h;
+    bool ok = true;
+    h.field("cerebrasstablehlo-exec-memo-v1").field(art.contentKey);
+    // The runner configuration affects outputs as much as the inputs do:
+    // a simulator_run.py update, a different worker-thread count, or
+    // timing on/off must not serve outputs memoized under another
+    // configuration.
+    h.field(threads).field(timing ? "timing" : "notiming");
+    {
+      bool runnerOk;
+      std::string runnerBytes = readFileBytes(runner, runnerOk);
+      h.field(runnerOk ? runnerBytes : std::string("UNREADABLE_RUNNER"));
+      ok = ok && runnerOk;
+    }
+    h.field(readFileBytes(art.manifestPath, ok));
+    std::vector<std::string> names;
+    for (auto &d : fs::directory_iterator(inputDir))
+      names.push_back(d.path().filename().string());
+    std::sort(names.begin(), names.end());
+    for (auto &n : names) {
+      bool fileOk;
+      h.field(n).field(readFileBytes(inputDir + "/" + n, fileOk));
+      ok = ok && fileOk;
+    }
+    if (ok) memoKey = h.hex();
+  }
+  if (!memoKey.empty() && memoLookup(memoMode, art, memoKey, outputDir)) {
+    if (timingEnabled()) {
+      char buf[512];
+      std::snprintf(buf, sizeof buf,
+                    "{\"ev\":\"execute\",\"t\":%.3f,\"dir\":\"%s\","
+                    "\"memo\":\"hit\",\"total_s\":%.3f,\"py\":null}",
+                    tExec, art.cslDir.c_str(), nowSeconds() - tExec);
+      timingAppend(buf);
+    }
+    return readOutputs(art, outputDir, outputs);
+  }
   const double tStaged = nowSeconds();
   std::string log;
   int rc = -1;
