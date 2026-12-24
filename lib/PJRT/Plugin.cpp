@@ -2444,6 +2444,37 @@ std::string lowerOp(mlir::Operation &op,
   ins.elem_type = result_elem;
   ins.kind = recognized->kind;
 
+  // f64 on these ops would narrow through f32 at execution time (the
+  // convertToF32 round-trip in runProgram): silent precision loss with no
+  // typed f64 kernel behind it. Fail loudly at compile time instead
+  // (DESIGN.md C3). f16/bf16 round-trips are exact (f16⊂f32) or monotonic
+  // (sort), and integer ops have typed kernels — only f64 is affected.
+  // Elementwise f64 ops are fine: they route through readAsDouble /
+  // writeFromDouble natively.
+  if (result_elem == PJRT_Buffer_Type_F64) {
+    switch (recognized->kind) {
+    case HostOp::DotGeneral:
+    case HostOp::Convolution:
+    case HostOp::ReduceAdd:
+    case HostOp::ReduceMul:
+    case HostOp::ReduceMax:
+    case HostOp::ReduceMin:
+    case HostOp::ReduceWindowAdd:
+    case HostOp::ReduceWindowMul:
+    case HostOp::ReduceWindowMax:
+    case HostOp::ReduceWindowMin:
+    case HostOp::SortAsc:
+    case HostOp::SortDesc:
+      return "@" + funcName + ": '" + op_name.str() +
+             "' on f64 tensors is not supported (no typed f64 kernel; "
+             "execution would narrow through f32 and silently lose "
+             "precision) at " +
+             locString(&op);
+    default:
+      break;
+    }
+  }
+
   // Per-shape validation.
   switch (recognized->shape) {
   case OpShape::Constant: {

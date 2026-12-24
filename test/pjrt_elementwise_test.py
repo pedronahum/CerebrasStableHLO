@@ -2863,6 +2863,34 @@ def main(plugin_path: str) -> int:
     compile_expect_error(binary_mlir_i32("power"), "not supported")
     compile_expect_error(binary_mlir_i32("atan2"), "not supported")
 
+    # ---- case: f64 dot_general is a typed compile error (Batch E follow-up) ----
+    # No typed f64 kernel exists; execution would narrow through f32 and
+    # silently lose precision (measured rel error ~2e-7 vs XLA CPU's exact
+    # result). f64 elementwise ops are unaffected (double-routed natively).
+    print("case: stablehlo.dot_general on f64 — typed compile error expected")
+    DOT_F64_MLIR = (
+        b"module {\n"
+        b"  func.func @main(%a: tensor<4x4xf64>, %b: tensor<4x4xf64>) -> tensor<4x4xf64> {\n"
+        b"    %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0], precision = [DEFAULT, DEFAULT] : (tensor<4x4xf64>, tensor<4x4xf64>) -> tensor<4x4xf64>\n"
+        b"    return %0 : tensor<4x4xf64>\n"
+        b"  }\n"
+        b"}\n"
+    )
+    compile_expect_error(DOT_F64_MLIR, "f64")
+    # Positive control: the same op in f32 must still compile and run.
+    DOT_F32_MLIR = DOT_F64_MLIR.replace(b"f64", b"f32")
+    exe = compile_program(api, client, DOT_F32_MLIR)
+    ma = array.array("f", [float(i) for i in range(16)])
+    mb = array.array("f", [1.0] * 16)
+    ma_buf = make_buffer(api, client, ma, (4, 4))
+    mb_buf = make_buffer(api, client, mb, (4, 4))
+    out_buf = execute_one_output(api, exe, [ma_buf, mb_buf])
+    got = list(buffer_to_array(api, out_buf, 16))
+    want = [sum(ma[r * 4 + k] * mb[k * 4 + c] for k in range(4))
+            for r in range(4) for c in range(4)]
+    assert approx_equal(got, want), f"f32 dot_general control mismatch: {got} vs {want}"
+    print("  ✓ f32 dot_general control compiles and runs")
+
     # ---- case: embedding lookup gather ----
     print("case: gather — embedding lookup, emb[5,4] @ indices[3] -> [3,4]")
     V, D = 5, 4
