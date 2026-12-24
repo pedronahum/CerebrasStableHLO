@@ -508,7 +508,14 @@ Left: cslc per program (prewarm only parallelizes it), the qr / eigh
 program's 13.6M cycles, BoundedTraining's 12M (both step 4). The cslc
 cache, `build/sim` (per-run compile and exec directories) and the memo
 are never cleaned; delete `build/cslc_cache` after changing the SDK image
-by hand if its name, size and mtime stay the same.
+by hand if its name, size and mtime stay the same. The per-run directories
+cannot be deleted inline: publish moves only the artifact's `out/` into
+the cslc cache, while execute still reads the captured constants from
+`art.cslDir/constants/` and the manifest from the per-run directory
+(Simulator.cpp). The lifetime fix is to copy `constants/`, `manifest.json`
+and `jax_meta.json` into the cache entry at publish, point the artifact at
+the entry, and then prune per-run directories and age out cache entries
+(4.1 GB / 13.5k directories under `build/sim` as of 2026-12-24).
 
 ## 6. Code-size estimate is fitted, not measured — resolved
 

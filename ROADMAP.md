@@ -37,7 +37,13 @@ Total: about 1–2 weeks elapsed, mostly simulator time, with the Mac on.
 
 - Make CerebrasStableHLO and CerebrasHLO public (tlaloc's README already
   links them as "not public yet"), a short setup guide, ideally a prebuilt
-  plugin; Cerebras in a tlaloc release, not only on `main`.
+  plugin; Cerebras in a tlaloc release, not only on `main`. Today there
+  are no CMake `install()` rules and the python package installs editable
+  only: `jax_plugins/cerebrasstablehlo/__init__.py` locates the dylib via
+  `CEREBRASSTABLEHLO_PLUGIN_PATH` or build-tree-relative paths, so a wheel
+  would not carry the plugin. The decision this item needs is the
+  bundling layout (dylib, `cerebrasstablehlo-translate`, the helper
+  scripts, how the SDK / VM dependency is expressed).
 - Regular testing: a self-hosted runner (nightly simulator subset) plus a
   fast host-interpreter check per change; the SDK cannot run on hosted CI.
 - Real hardware: run on a CS-2 / CS-3 and check timing, memory and routing
@@ -46,7 +52,7 @@ Total: about 1–2 weeks elapsed, mostly simulator time, with the Mac on.
   spatial gemm / attention in the generic path), keep weights resident on
   the fabric between calls, share common subcomputations instead of
   recomputing them per result.
-- Small open items: `exp` about 54 ulps off near |x| = 64, `bessel_i1e`
+- Small open items: `exp` about 54 ulps off near |x| = 64
   (KNOWN_ISSUES §11).
 
 ## How to run the work
