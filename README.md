@@ -209,7 +209,7 @@ SPMD / generic-lowering debug knobs (see `GenericLowering.cpp` comments):
 | `CEREBRASSTABLEHLO_SPMD_PIPE_KINDS=<bits>` | Which collectives pipeline (default 3). |
 | `CEREBRASSTABLEHLO_SPMD_PIPE_CALLS=a-b` | Pipeline only calls in [a, b] (debugging aid). |
 | `CEREBRASSTABLEHLO_SPMD_REP_WORDS=<n>` | Override the replicated-value word threshold. |
-| `CEREBRASSTABLEHLO_SPMD_LINK_TRY=1` | Try further PE-fit candidates on link failure. |
+| `CEREBRASSTABLEHLO_SPMD_LINK_TRY=k` or `k0,k1,...` | Try further PE-fit candidates on link failure: a single `k` moves every link-decided group to its k-th candidate (legacy); a comma-separated list picks per group (the i-th link-decided group uses element i, later groups repeat the last), so a retry can move only the group cslc refused. |
 | `CEREBRASSTABLEHLO_SPMD_DEBUG=1` | SPMD debug output. |
 | `CEREBRASSTABLEHLO_SPMD_DEBUG_AXES=1` | Debug axis assignment. |
 | `CEREBRASSTABLEHLO_SPMD_NO_AXES=1` | Disable axis assignment. |

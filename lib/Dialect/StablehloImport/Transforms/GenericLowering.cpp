@@ -9942,13 +9942,43 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
                      [](const LinkCand &a, const LinkCand &b) {
                        return a.hi < b.hi;
                      });
+    // CEREBRASSTABLEHLO_SPMD_LINK_TRY selects which link candidate each
+    // link-decided group uses. A single integer k keeps the legacy meaning
+    // (every group picks its k-th candidate); a comma-separated list
+    // "k0,k1,..." gives per-group picks — the i-th link-decided group (in
+    // search order) uses element i, groups beyond the list repeat the last
+    // element — so a retry can move only the group cslc refused instead of
+    // moving every group at once (KNOWN_ISSUES §1).
+    static const std::vector<int> linkPicks = [] {
+      std::vector<int> v;
+      if (const char *t = std::getenv("CEREBRASSTABLEHLO_SPMD_LINK_TRY")) {
+        std::string s(t);
+        size_t start = 0;
+        while (true) {
+          size_t comma = s.find(',', start);
+          v.push_back(std::max(0, std::atoi(s.c_str() + start)));
+          if (comma == std::string::npos) break;
+          start = comma + 1;
+        }
+      }
+      return v;
+    }();
+    static unsigned linkGroupCounter = 0;  // link-decided groups seen this run
     size_t pick = 0;
-    if (const char *t = std::getenv("CEREBRASSTABLEHLO_SPMD_LINK_TRY"))
-      pick = std::max(0, std::atoi(t));
+    if (!linkPicks.empty()) {
+      if (linkPicks.size() == 1)
+        pick = (size_t)linkPicks[0];  // legacy: every group picks k
+      else
+        pick = (size_t)linkPicks[std::min(linkGroupCounter,
+                                         (unsigned)linkPicks.size() - 1)];
+    }
+    ++linkGroupCounter;
     if (pick >= linkCands.size()) {
       if (!linkCands.empty())
-        spErr = "none of the " + std::to_string(linkCands.size()) +
-                " group sizes left to cslc's link fits";
+        spErr = "link group " + std::to_string(linkGroupCounter - 1) + ": none of the " +
+                std::to_string(linkCands.size()) +
+                " group sizes left to cslc's link fits (pick " +
+                std::to_string(pick) + ")";
       return nullptr;
     }
     const LinkCand &c = linkCands[pick];
@@ -9962,7 +9992,8 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
     llvm::errs() << "note: --stablehlo-to-fabric: result " << idx[0]
                  << " needs " << c.lo << " to " << c.hi << " bytes on each of "
                  << c.P << " ranks; cslc's link decides (candidate "
-                 << pick + 1 << " of " << linkCands.size() << ")\n";
+                 << pick + 1 << " of " << linkCands.size() << ", link group "
+                 << linkGroupCounter - 1 << ")\n";
     return q;
   };
 

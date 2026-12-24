@@ -154,13 +154,16 @@ only when its code, constants and data end by 47 KB (§6).
     281, 277 under the link check; `calibrate_spmd.py` 36 group regions
     ALL OK (cslc results reused from its cache, the importer unchanged
     since).
-  - **Open:** `CEREBRASSTABLEHLO_SPMD_LINK_TRY=k` applies to every group
-    of a program that is left to the link. When a program has two such
-    groups (GatedDeltaOps' 200-token program: 24 and 384 ranks) a retry
-    moves both to their k-th candidate, and a group with fewer candidates
-    makes the whole import fail ("none of the N group sizes left to
-    cslc's link fits"); per-group indices (which group cslc refused) would
-    make the retries independent.
+  - **Partly fixed:** `CEREBRASSTABLEHLO_SPMD_LINK_TRY` now accepts a
+    comma-separated per-group pick list (`k0,k1,...`: the i-th link-decided
+    group uses element i, later groups repeat the last element), so a manual
+    retry can move only the group cslc refused; a single `k` keeps the legacy
+    every-group meaning. The importer's notes and the refusal error now name
+    the link group. **Still coupled:** the plugin's automatic retry
+    (Simulator.cpp, up to 4 attempts) still passes a single attempt number,
+    so it moves every link-decided group together — making it independent
+    needs per-group refusal feedback from cslc's log, which does not
+    identify the group.
   - **Open:** a group rank's upper bound leaves out `sh_rot`'s code (now
     estimated at 2400 bytes, counted for one-PE regions only); the fitted 6400-byte base
     covers it (median slack 4.6 KB over the 36 regions), but a refit
