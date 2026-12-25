@@ -733,12 +733,15 @@ on in-range, negative, past-the-end and extreme values
   seen against a real hang: check the retry log after long runs. Still
   open: a test killed on its own timeout can orphan the driver in the VM;
   the watchdog now ends a hung orphan, but a working one runs to the end.
-- **Simulator runs share a working directory:** the plugin runs the
-  simulator in the repo parent, where it writes `sim.log`,
-  `simfab_traces` and `wio_flows_tmpdir.*`; a lock serializes the
-  plugin's runs. A simulator started by hand in the same directory
-  (outside the lock) can trample a running one; run hand-made
-  simulations elsewhere or not at all while a suite runs.
+- **Simulator runs share a working directory (stale — superseded):** this
+  entry predates the per-run work directories (Batch N, commit 7cfd39b).
+  Every execute now works in its own directory under `build/sim/` with its
+  own copy of the artifact's `generated/`; runs through the sim server need
+  no lock, while direct `limactl` runs keep the machine-wide flock (Rosetta
+  trips on concurrent `cs_python` starts). The remaining valid warning:
+  a simulator started by hand outside the plugin's lock can still trample
+  a running one — run hand-made simulations elsewhere or not at all while
+  a suite runs.
 
 ## 11. Transcendental accuracy on the PE
 

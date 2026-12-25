@@ -1,7 +1,7 @@
 # CerebrasStableHLO — Design Document
 
 **Status:** S0–S4 done; generic lowering and SPMD groups (§3.4, §3.5) since. README.md has the measured status.
-**Last updated:** 2026-05-22
+**Last updated:** 2026-12-25
 **Repository:** `/Users/pedro/programming/CerebrasStableHLO` (standalone, sibling to `CerebrasHLO/` and `MetalHLO/`)
 
 CerebrasStableHLO is the **StableHLO + PJRT front door** to the Cerebras Wafer-Scale Engine. It registers as a JAX plugin (`jax_plugins.cerebrasstablehlo`), receives StableHLO bytecode from `jax.jit`, lowers it to the existing CerebrasHLO Fabric dialect, and runs it on the WSE via CerebrasHLO's CSL emitter + cslc driver + SdkRuntime wrapper.
@@ -33,7 +33,7 @@ See `SCOPING.md` for the initial investigation that informed these decisions.
        │  jax.jit(...) → VHLO bytecode (StableHLO portable artifact)
        ▼
   ┌─────────────────────────────────────────────────────────────────┐
-  │  PJRT plugin  (libPJRTCerebrasStableHLO.so)                       │
+  │  PJRT plugin  (libPJRTCerebrasStableHLO.dylib)                    │
   │  Client / Device / Buffer / Executable / Compile / Execute         │
   └─────────────────────────┬───────────────────────────────────────┘
                             ▼
@@ -344,7 +344,9 @@ the long tail of elementwise math — goes to a second lowering
     pick in (key, −index) order: floats in IEEE totalOrder, unsigned
     integers unsigned, ties by increasing index — XLA's order — with no
     scratch buffer.
-  - `bessel_i1e` and the other chlo ops stay typed errors.
+  - CHLO ops outside the supported list (those JAX does not emit as
+    such) and complex types stay typed errors. `bessel_i1e` is
+    implemented (Cephes Clenshaw fits, Batch J) — see COVERAGE.md.
 - **Narrow, unsigned and 64-bit element types** are computed in the
   device word of their family and rounded back to the type after every op
   that makes new values:
@@ -659,7 +661,7 @@ python/
     └── bytecode_to_text.py  — VHLO bytecode → MLIR text (JAX's own deserializer)
 ```
 
-`pip install -e python/` from the repo root puts the entry point on the JAX plugin path; `import jax` then auto-discovers it. The plugin's `library_path` resolves the built `libPJRTCerebrasStableHLO.so` from `build/lib/` (cmake build dir) or `$CEREBRASSTABLEHLO_PLUGIN_PATH`.
+`pip install -e python/` from the repo root puts the entry point on the JAX plugin path; `import jax` then auto-discovers it. The plugin's `library_path` resolves the built `libPJRTCerebrasStableHLO.dylib` from `build/lib/PJRT/` (cmake build dir) or `$CEREBRASSTABLEHLO_PLUGIN_PATH`.
 
 ---
 

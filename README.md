@@ -219,6 +219,8 @@ SPMD / generic-lowering debug knobs (see `GenericLowering.cpp` comments):
 | `CEREBRASSTABLEHLO_SPMD_DEBUG=1` | SPMD debug output. |
 | `CEREBRASSTABLEHLO_SPMD_DEBUG_AXES=1` | Debug axis assignment. |
 | `CEREBRASSTABLEHLO_SPMD_NO_AXES=1` | Disable axis assignment. |
+| `CEREBRASSTABLEHLO_F64=error` | Make any f64 a typed compile error (default: f64 computes in f32). |
+| `CEREBRASSTABLEHLO_VECTOR_DSD=1` | Experimental: emit DSD vector intrinsics (`@fadds`/`@fmuls`) for contiguous f32 add/multiply on single-PE regions instead of scalar loops. Off by default; not yet validated on the simulator. CSL has no `@fsubs`/`@fdivs` DSD ops. |
 
 ## Requirements
 
