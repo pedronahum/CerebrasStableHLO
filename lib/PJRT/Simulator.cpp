@@ -536,8 +536,14 @@ std::string findJsonString(const std::string &json, const std::string &key) {
 
 /// Parse a list-of-objects under "inputs" or "outputs" — extracting each
 /// object's "name", "shape", "dtype", and optional "pe".
+/// When validateName is true (manifest.json inputs/outputs), the name must
+/// be non-empty and free of path separators — it is concatenated into
+/// cache/work-dir paths. When false (jax_meta.json jax_inputs/jax_outputs),
+/// entries are positional dtype/shape metadata with no name field; the name
+/// is never used for file paths so no validation is needed.
 bool parseBufferList(const std::string &json, const std::string &key,
-                     std::vector<BufferSpec> &out, std::string &err) {
+                     std::vector<BufferSpec> &out, std::string &err,
+                     bool validateName = true) {
   std::string needle = "\"" + key + "\"";
   size_t i = json.find(needle);
   if (i == std::string::npos) { err = "no " + key + " field"; return false; }
@@ -564,11 +570,13 @@ bool parseBufferList(const std::string &json, const std::string &key,
     BufferSpec b;
     b.name = findJsonString(obj, "name");
     b.hostDtype = findJsonString(obj, "dtype");
-    // Validate the buffer name: it is concatenated into cache/work-dir
-    // paths, so it must not contain path separators or traversal sequences.
-    if (b.name.empty() || b.name.find('/') != std::string::npos ||
-        b.name.find('\\') != std::string::npos ||
-        b.name.find("..") != std::string::npos) {
+    // Validate the buffer name only when the caller requires it (manifest.json
+    // inputs/outputs, where names become file paths). jax_meta.json entries
+    // are positional and have no name field.
+    if (validateName &&
+        (b.name.empty() || b.name.find('/') != std::string::npos ||
+         b.name.find('\\') != std::string::npos ||
+         b.name.find("..") != std::string::npos)) {
       err = "manifest buffer name '" + b.name +
             "' is empty or contains path separators / '..'";
       return false;
@@ -1238,10 +1246,12 @@ std::string compile(const std::string &mlirSource,
     }
     std::string ioErr;
     if (metaJson.find("\"jax_inputs\"") != std::string::npos &&
-        !parseBufferList(metaJson, "jax_inputs", out.jaxInputs, ioErr))
+        !parseBufferList(metaJson, "jax_inputs", out.jaxInputs, ioErr,
+                         /*validateName=*/false))
       return "jax_meta.json: " + ioErr;
     if (metaJson.find("\"jax_outputs\"") != std::string::npos &&
-        !parseBufferList(metaJson, "jax_outputs", out.jaxOutputs, ioErr))
+        !parseBufferList(metaJson, "jax_outputs", out.jaxOutputs, ioErr,
+                         /*validateName=*/false))
       return "jax_meta.json: " + ioErr;
     if (!out.jaxOutputs.empty() &&
         out.jaxOutputs.size() != out.outputs.size())
