@@ -29,10 +29,23 @@ jobs:
           path: CerebrasHLO
           # Pin to a known-compatible revision; update when CerebrasHLO
           # changes require a matching StableHLO update.
-          ref: main
+          ref: 90a24ebb35c120557eacaf92859d48038941738b
           # For private repos, configure a read-only PAT as the
           # CEREBRASHLO_CHECKOUT_TOKEN secret in the repo settings.
           token: ${{ secrets.CEREBRASHLO_CHECKOUT_TOKEN }}
+      - name: Preflight
+        run: |
+          set -e
+          # Verify LLVM 22 is available
+          /opt/homebrew/opt/llvm/bin/llvm-config --version | grep -q '^22\.' || {
+            echo "ERROR: LLVM 22 not found at /opt/homebrew/opt/llvm"
+            exit 1
+          }
+          # Verify Ninja is available
+          which ninja || { echo "ERROR: ninja not found"; exit 1; }
+          # Verify CMake is available
+          which cmake || { echo "ERROR: cmake not found"; exit 1; }
+          echo "Preflight OK: LLVM $(/opt/homebrew/opt/llvm/bin/llvm-config --version), ninja $(ninja --version), cmake $(cmake --version | head -1)"
       - name: Configure
         working-directory: CerebrasStableHLO
         run: |
@@ -59,8 +72,18 @@ jobs:
         with:
           repository: pedronahum/CerebrasHLO
           path: CerebrasHLO
-          ref: main
+          ref: 90a24ebb35c120557eacaf92859d48038941738b
           token: ${{ secrets.CEREBRASHLO_CHECKOUT_TOKEN }}
+      - name: Preflight
+        run: |
+          set -e
+          /opt/homebrew/opt/llvm/bin/llvm-config --version | grep -q '^22\.' || {
+            echo "ERROR: LLVM 22 not found at /opt/homebrew/opt/llvm"
+            exit 1
+          }
+          which ninja || { echo "ERROR: ninja not found"; exit 1; }
+          which cmake || { echo "ERROR: cmake not found"; exit 1; }
+          echo "Preflight OK"
       - name: Configure + Build
         working-directory: CerebrasStableHLO
         run: |

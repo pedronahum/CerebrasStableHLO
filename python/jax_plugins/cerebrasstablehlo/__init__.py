@@ -9,6 +9,8 @@ structure, name swaps and a `.so` instead of `.dylib` for the Linux build
 that runs inside the `cs_sdk` Lima VM.
 """
 
+__version__ = "0.0.1"
+
 import os
 import sys
 import jax._src.xla_bridge as xb

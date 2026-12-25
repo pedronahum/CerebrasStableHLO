@@ -21,7 +21,7 @@ See `SCOPING.md` for the initial investigation that informed these decisions.
 | C3 | Coverage philosophy | **Loud-fail** on unsupported StableHLO patterns at compile time, with source-mapped diagnostics. No silent fallthrough to a generic per-PE path beyond the explicit elementwise allow-list | Ratified 2026-05-22 |
 | C4 | Implementation language | **C++/MLIR** for the importer + PJRT plugin (matches CerebrasHLO); Python for the JAX entry point and the bytecode→text helper (matches MetalHLO) | Implied by C1 |
 | C5 | StableHLO ingestion | **VHLO portable artifact in → MLIR text** via a Python subprocess that calls JAX's own `_stablehlo.deserialize_portable_artifact()` (matches MetalHLO `bytecode_to_text.py`) | From MetalHLO precedent |
-| C6 | Sharding | **Single device for v1.** The wafer presents as one PJRT device; CerebrasHLO already handles within-wafer spatial distribution. `pjit`/`shard_map` are not supported in v1 (matches MetalHLO posture) | Matches MetalHLO |
+| C6 | Sharding | **Single device for v1.** The wafer presents as one PJRT device; CerebrasHLO already handles within-wafer spatial distribution. Multi-device sharding semantics (`pjit`/`shard_map` with non-trivial mesh) are not supported in v1 — sharding annotations are stripped and programs lower as single-device (matches MetalHLO posture) | Matches MetalHLO |
 | C7 | Build | Out-of-tree MLIR (Homebrew LLVM 22) — same toolchain as CerebrasHLO so `add_subdirectory` is ABI-clean | Inherited from CerebrasHLO |
 
 ---
@@ -101,7 +101,7 @@ The Xern importer in CerebrasHLO works because Xern MLIR carries semantic struct
 | Elementwise `add`, `multiply`, `subtract`, `negate`, `exp`, `log`, `sqrt`, `tanh`, `rsqrt`, `compare`, `select` | per-PE generic kernel | The only path that *isn't* a hand-tuned kernel |
 | `stablehlo.broadcast_in_dim`, `stablehlo.reshape`, `stablehlo.transpose`, `stablehlo.slice` | encoded into the consuming kernel's layout, or a `fabric.redist` | Layout-only when possible |
 | `stablehlo.reduce` with sum/max/min over an axis | `fabric.kernel @reduce` (new template if not present) | |
-| `stablehlo.convert` (dtype cast) | layout note + bridge in §5.4 precision policy | f32/f16/bf16 only for v1 |
+| `stablehlo.convert` (dtype cast) | layout note + bridge in §3.4 precision policy | f32/f16/bf16 only for v1 |
 
 ### 3.2 Pattern matchers (the load-bearing part)
 
@@ -625,7 +625,7 @@ small programs onto 4 and 6 ranks (tensors of more than 8 words split) and
 checks every path above against XLA:CPU, uneven blocks and idle ranks
 included.
 
-### 3.3 Sharding (deferred per C6)
+### 3.3 Sharding (annotations stripped; multi-device deferred per C6)
 
 For v1, any `sdy.mesh` / `#sdy.sharding` attribute in the input is stripped at `bytecode_to_text.py` (the MetalHLO helper already does this). `pjit` programs lower the same as `jit` programs. Multi-device sharding is a follow-up phase, and the semantic mapping to Cerebras's weight-streaming + pure-data-parallelism model is non-trivial (see CerebrasHLO/DESIGN.md §17.2).
 
@@ -681,7 +681,7 @@ S0 is the gate. As with CerebrasHLO's P0, doing the plumbing end-to-end before a
 
 ## 7. Out of scope for v1
 
-- **Multi-device / sharding** (C6) — `pjit`, `shard_map`, `nn.partitioning` are not supported. The wafer is one PJRT device.
+- **Multi-device / sharding** (C6) — multi-device sharding semantics are not supported: `pjit`/`shard_map`/`nn.partitioning` annotations are stripped at `bytecode_to_text.py` and programs lower as single-device (the wafer is one PJRT device). See §3.3.
 - **Training** — JAX runs `grad` before producing StableHLO, so the importer "supports training" in the sense that the backward pass is just more forward ops; but the *runtime model* for resident weights and multi-step orchestration is CerebrasHLO P5/§11 work, not ours.
 - **Quantization, `custom_vjp`, dynamic shapes.** Mirrors MetalHLO's exclusions.
 - **Hardware** — v1 is the WSE simulator only (inherited from CerebrasHLO).

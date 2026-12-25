@@ -3156,8 +3156,9 @@ struct StablehloToFabricPass
         //
         // The kernel sees flat memory of size B*M*K (LHS), B*K*N (RHS),
         // B*M*N (result), with the original N-D shape carried in the
-        // dtensor type for the manifest. For B>1 the kernel needs to
-        // iterate per batch — not yet supported, so we require B==1.
+        // dtensor type for the manifest. B>1 is passed as the gemm_b
+        // attribute; the CSL emitter validates buffer sizes against
+        // B*M*K / B*K*N / B*M*N.
         if (op.getNumOperands() != 2) {
           op.emitError() << "--stablehlo-to-fabric: stablehlo.dot_general "
                             "expects 2 operands";

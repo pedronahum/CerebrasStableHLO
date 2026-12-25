@@ -581,15 +581,20 @@ PE with more than 40 KB of buffers however small its code.
 - **Done (3e43b23):** what links is now known exactly — a PE links when
   the end of its .bss is at most 48128 bytes (probe: links at 48128, fails
   4 bytes later; the 1 KB task table goes at the next 1 KB boundary). The
-  importer bounds each PE: at least buffers + 3072 bytes; at most buffers
-  + 5120 + 24 per statement line + the cslc-measured size of each helper,
-  math function and compiler-rt routine called (`PeHelperSizes.inc`).
-  Below the upper bound: accepted. Above the lower bound: typed error. In
-  between: typed error by default; under the simulator backend
-  (`CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link`) accepted with a note, and
-  cslc's link decides — a failed link is a typed "does not fit in PE
-  memory" error. So the simulator path never rejects a PE that links and
-  never runs one that does not.
+  importer computes a lower bound (buffers + 3072 bytes — the minimum a PE
+  could need) and an upper bound (buffers + 5120 + 24 per statement line +
+  the cslc-measured size of each helper, math function and compiler-rt
+  routine called, from `PeHelperSizes.inc` — the maximum). The decision
+  rule compares these against the ~47 KB a PE links with:
+  - Upper bound fits within available memory → accepted (even the worst
+    case fits).
+  - Lower bound exceeds available memory → typed error (even the best
+    case does not fit).
+  - In between (uncertain) → typed error by default; under the simulator
+    backend (`CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link`) accepted with a
+    note, and cslc's link decides — a failed link is a typed "does not
+    fit in PE memory" error. So the simulator path never rejects a PE
+    that links and never runs one that does not.
 - **Measured:** all 418 corpus PEs lie inside their bounds
   (`tools/pe_size/calibrate.py`: upper bound 620–10064 bytes above the
   footprint, median 2476; lower bound 284–17268 below). An 11000-element

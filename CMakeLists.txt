@@ -12,7 +12,9 @@
 #     [-DCEREBRAS_HLO_SOURCE_DIR=/path/to/CerebrasHLO]
 #   cmake --build build
 cmake_minimum_required(VERSION 3.20)
-project(CerebrasStableHLO LANGUAGES CXX C)
+# Version is single-sourced from python/jax_plugins/cerebrasstablehlo/__init__.py
+# (__version__). Keep this in sync when bumping.
+project(CerebrasStableHLO VERSION 0.0.1 LANGUAGES CXX C)
 
 set(CMAKE_CXX_STANDARD 17 CACHE STRING "C++ standard")
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

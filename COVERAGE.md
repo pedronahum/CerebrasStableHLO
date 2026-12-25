@@ -167,6 +167,11 @@ sharing them runs its own rounds at once.
 
 ### tlaloc device suite on the simulator
 
+> **Historical snapshot** — measured 2026-10-13. Some failures listed below
+> (notably `PjrtGatedDeltaOpsTest` and `PjrtBlockwisePagedAttentionTest`)
+> have since been resolved by SPMD group support and PE-memory improvements.
+> Re-run `tools/tlaloc_lane/regress.sh` on the Lima VM for current counts.
+
 Measured 2026-10-13 with `TLALOC_TEST_PJRT_TARGET=cerebras
 CEREBRASSTABLEHLO_BACKEND=simulator`, over the whole of tlaloc's
 `runtime-pjrt` jvmTest, one Gradle call per class (`PjrtVmapTest` one per

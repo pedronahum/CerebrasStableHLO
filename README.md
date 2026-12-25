@@ -114,14 +114,15 @@ CerebrasHLO: placement, routes, colors, CSL emit → cslc (Lima VM) → WSE simu
 
 - **Pattern lowering** (DESIGN.md §3.1–3.2): matchers recognise the long
   chains JAX emits for RMSNorm, LayerNorm, GELU, softmax, scaled-dot-product
-  attention and SwiGLU, plus batched `dot_general`, and map each to one
-  hand-written CerebrasHLO kernel.
+  attention and SwiGLU, plus `dot_general` (standard 2-D matmul, B==1),
+  and map each to one hand-written CerebrasHLO kernel. Batched
+  `dot_general` (B>1) falls through to the generic lowering.
 - **Generic lowering** (§3.4): every other program becomes straight-line
   CSL, one PE per result. It covers the long tail: integer, boolean and
   narrow float types (f64 is computed in f32), compare / select, gather /
   scatter / dynamic slices, while / if / case, sort, cholesky,
-  triangular_solve, convolution, reduce_window, RNG and the chlo special
-  functions.
+  triangular_solve, convolution, reduce_window and the chlo special
+  functions. (RNG ops are not yet supported — they are typed errors.)
 - **SPMD groups** (§3.5): a result whose PE would not fit the 47 KB link
   limit (48 KB of PE memory minus the 1 KB task table) runs on a group of
   PEs, each holding a block of every large value.
