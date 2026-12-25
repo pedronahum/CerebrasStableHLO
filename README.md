@@ -59,7 +59,7 @@ tlaloc rows are from October 2026.
 | tlaloc corpus (281 StableHLO programs) accepted by the importer | 270 (277 with `CEREBRASSTABLEHLO_PE_MEMORY_CHECK=link`) |
 | tlaloc device suite on the simulator | 134 pass, 68 skip, 11 fail at the last full run; since then GatedDeltaOps (4 / 4) and BlockwisePagedAttention (4 pass, 1 skip) pass, which leaves MoeExperts, Qwen35MoeParity and CausalLmTraining |
 | Simulator time, tlaloc Linalg / BoundedTraining / Vmap (KNOWN_ISSUES §5) | 842 / 828 / 2232 s before the speed work; 191 / 209 / 428 s on a cold cache with `prewarm.sh`, 70 / 160 / 353 s warm |
-| lit | 39 / 39 |
+| lit | 43 / 43 |
 
 Compile-time failures are typed errors naming the op or the limit
 (DESIGN.md C3) — including the unsupported-dtype and unsupported-op cases
@@ -154,7 +154,8 @@ publishes its execute-time files (`manifest.json`, `jax_meta.json`,
 `constants/`) into the cache under `meta/<key>` and deletes its per-run
 directory; a successful execute deletes its working directory too
 (`CEREBRASSTABLEHLO_SIM_KEEP_EXEC=1` keeps them for debugging, and
-`tools/prune_sim_workdirs.py` ages out what older runs left). The simulator
+`tools/prune_sim_workdirs.py` ages out what older runs left, including
+`cslc_cache` entries past `--cache-days N` — default 7). The simulator
 gets one worker thread on small fabrics (`CEREBRASSTABLEHLO_SIMFAB_THREADS=
 auto|default|<n>`). `tools/sim_server.sh start` starts a long-lived runner
 in the VM; with `CEREBRASSTABLEHLO_SIM_SERVER=47110` each execute goes to
@@ -199,6 +200,8 @@ Simulator backend:
 | `CEREBRASSTABLEHLO_SIM_SERVER=<port>` | Send executes to a long-lived runner (`tools/sim_server.sh start`). |
 | `CEREBRASSTABLEHLO_SIM_SERVER_TOKEN=<secret>` | Shared secret between plugin and sim server: export it before `tools/sim_server.sh start` and the server rejects requests that do not carry it. |
 | `CEREBRASSTABLEHLO_SERVER_TIMEOUT=<s>` | Socket send/recv timeout for the sim server (default 3600; 0 = off). On timeout the plugin falls back to a direct `limactl` run. |
+| `CEREBRASSTABLEHLO_CONNECT_TIMEOUT=<s>` | Bound on establishing the sim-server connection itself (default 5; 0 = block). The socket timeout above does not cover this phase. |
+| `CEREBRASSTABLEHLO_SIM_SERVER_EXEC_TIMEOUT=<s>` | Server-side per-execute deadline (default 3600; 0 = off): an execute that runs past it fails with a timeout. The client-side `CEREBRASSTABLEHLO_SERVER_TIMEOUT` is the hard backstop. |
 | `CEREBRASSTABLEHLO_SUBPROCESS_TIMEOUT=<s>` | Kill a hung simulator subprocess (`limactl`/`cslc`) after s seconds (default 0: off — compiles legitimately run for hours). |
 | `CEREBRASSTABLEHLO_SIM_SERVER_READ_TIMEOUT=<s>` | Server-side bound on reading one request line (default 30; 0 = off), so a client that never sends cannot pin a forked child. |
 | `CEREBRASSTABLEHLO_SIM_SERVER_ALLOW_ROOTS=<a:b>` | Extra path prefixes the sim server accepts in request argv (default roots: the repo parent and `/tmp`). |
@@ -290,8 +293,8 @@ libs under `lib/`, per MLIR convention; nothing at runtime reads them.)
 Placement rules:
 
 - **Name the prefix directory `CerebrasStableHLO` and keep it next to the
-  `CerebrasHLO` sibling checkout** (both repos private), as real
-  directories rather than symlinks escaping the common parent. The VM-side
+  `CerebrasHLO` sibling checkout**, as real directories rather than symlinks
+  escaping the common parent. The VM-side
   cslc driver path `<repoParent>/CerebrasHLO/runtime/cerebrashlo/cslc_driver.py`
   has no env override, the simulator runner defaults to
   `<repoParent>/CerebrasStableHLO/python/…`, and `cs_python` bind-mounts
@@ -311,9 +314,11 @@ export CEREBRASSTABLEHLO_PLUGIN_PATH=<prefix>/lib/PJRT/libPJRTCerebrasStableHLO.
 python -c "import jax; print(jax.devices('cerebrasstablehlo'))"
 ```
 
-(The wheel carries the Python package but not the dylib, hence
-`CEREBRASSTABLEHLO_PLUGIN_PATH`.) Every derived path also has an env
-override — `CEREBRASSTABLEHLO_BUILD_ROOT`, `_TRANSLATE`, `_CSLC_CACHE`,
+(The wheel carries the Python package but not the dylib; the loader also
+searches `<prefix>/lib/PJRT/`, so in this mirror layout the export above is
+optional — set `CEREBRASSTABLEHLO_PLUGIN_PATH` for a non-mirror layout.)
+Every derived path also has an env override — `CEREBRASSTABLEHLO_BUILD_ROOT`,
+`_TRANSLATE`, `_CSLC_CACHE`,
 `_REPO_PARENT`, `_SIMULATOR_RUN`, `_PYTHON`, `_BYTECODE_TO_TEXT`,
 `_PLUGIN_PATH`, `_VM`, `_SDK_DIR` — so a non-mirror layout works when each
 is set; the mirror layout above needs none of them. Prerequisites are the
