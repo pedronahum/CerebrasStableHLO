@@ -1204,21 +1204,29 @@ static double xlaSignF64(double x) {
 // mode (std::nearbyint honors the caller's rounding mode).
 static float roundTiesEvenF32(float x) {
   if (!std::isfinite(x)) return x;
-  float r = std::floor(x);
-  float diff = x - r;
-  if (diff > 0.5f) return r + 1.0f;
-  if (diff < 0.5f) return r;
-  // Exactly halfway: round to even.
-  return std::fmod(r, 2.0f) == 0.0f ? r : r + 1.0f;
+  // Round the magnitude and restore the sign with copysign. The previous
+  // floor-based approach computed -1 + 1 = +0 for x = -0.5, losing the
+  // negative-zero sign that IEEE 754 roundTiesToEven preserves.
+  float ax = std::fabs(x);
+  float r = std::floor(ax);
+  float diff = ax - r;
+  float result;
+  if (diff > 0.5f) result = r + 1.0f;
+  else if (diff < 0.5f) result = r;
+  else result = std::fmod(r, 2.0f) == 0.0f ? r : r + 1.0f;
+  return std::copysign(result, x);
 }
 
 static double roundTiesEvenF64(double x) {
   if (!std::isfinite(x)) return x;
-  double r = std::floor(x);
-  double diff = x - r;
-  if (diff > 0.5) return r + 1.0;
-  if (diff < 0.5) return r;
-  return std::fmod(r, 2.0) == 0.0 ? r : r + 1.0;
+  double ax = std::fabs(x);
+  double r = std::floor(ax);
+  double diff = ax - r;
+  double result;
+  if (diff > 0.5) result = r + 1.0;
+  else if (diff < 0.5) result = r;
+  else result = std::fmod(r, 2.0) == 0.0 ? r : r + 1.0;
+  return std::copysign(result, x);
 }
 
 PJRT_Buffer *makeBuffer(ClientImpl *client, std::vector<int64_t> dims,

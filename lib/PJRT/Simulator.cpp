@@ -1503,15 +1503,33 @@ static int runOnServer(const std::string &where,
   return rc;
 }
 
+/// Checked element-count product for manifest shapes. Returns false on
+/// overflow or negative dimension — manifest values are untrusted input.
+static bool checkedElementCount(const std::vector<int64_t> &shape,
+                                size_t &out) {
+  size_t n = 1;
+  for (int64_t d : shape) {
+    if (d < 0) return false;
+    if (d != 0 && n > SIZE_MAX / (size_t)d) return false;
+    n *= (size_t)d;
+  }
+  out = n;
+  return true;
+}
+
 /// Read each output back from `outputDir` (shapes from the manifest) and
 /// convert it to the host dtype.
 static std::string readOutputs(const Artifact &art, const std::string &outputDir,
                         std::vector<std::vector<uint8_t>> &outputs) {
   outputs.resize(art.outputs.size());
   for (size_t i = 0; i < art.outputs.size(); ++i) {
-    int64_t n = 1;
-    for (int64_t d : art.outputs[i].shape) n *= d;
-    size_t bytes = (size_t)n * 4;  // f32 only for now
+    size_t n;
+    if (!checkedElementCount(art.outputs[i].shape, n))
+      return "simulator: output " + art.outputs[i].name +
+             " has invalid or overflowing shape";
+    if (n > SIZE_MAX / 4)
+      return "simulator: output " + art.outputs[i].name + " byte size overflows";
+    size_t bytes = n * 4;  // f32 only for now
     std::ifstream f(outputDir + "/" + art.outputs[i].name + ".bin",
                     std::ios::binary);
     if (!f) return "simulator: missing output " + art.outputs[i].name;
@@ -1522,8 +1540,8 @@ static std::string readOutputs(const Artifact &art, const std::string &outputDir
              " short read (" + std::to_string(f.gcount()) + "/" +
              std::to_string(bytes) + ")";
     if (i < art.jaxOutputs.size() && art.jaxOutputs[i].hostDtype == "f64") {
-      std::vector<uint8_t> wide((size_t)n * 8);
-      for (int64_t k = 0; k < n; ++k) {
+      std::vector<uint8_t> wide(n * 8);
+      for (size_t k = 0; k < n; ++k) {
         float w;
         std::memcpy(&w, outputs[i].data() + 4 * k, 4);
         double d = w;
@@ -1537,8 +1555,8 @@ static std::string readOutputs(const Artifact &art, const std::string &outputDir
       continue;
     }
     if (i < art.jaxOutputs.size() && art.jaxOutputs[i].hostDtype == "pred") {
-      std::vector<uint8_t> packed((size_t)n);
-      for (int64_t k = 0; k < n; ++k) {
+      std::vector<uint8_t> packed(n);
+      for (size_t k = 0; k < n; ++k) {
         int32_t w;
         std::memcpy(&w, outputs[i].data() + 4 * k, 4);
         packed[k] = w != 0;
@@ -1587,9 +1605,15 @@ std::string execute(const Artifact &art,
     std::string name = "in" + std::to_string(i);
     if (i < art.jaxInputs.size()) {
       const std::string &dt = art.jaxInputs[i].hostDtype;
-      size_t elems = 1;
-      for (int64_t d : art.jaxInputs[i].shape) elems *= (size_t)d;
-      size_t want = elems * hostElementBytes(dt);
+      size_t elems;
+      if (!checkedElementCount(art.jaxInputs[i].shape, elems))
+        return "simulator execute: argument " + std::to_string(i) +
+               " has invalid or overflowing shape";
+      size_t hb = hostElementBytes(dt);
+      if (hb != 0 && elems > SIZE_MAX / hb)
+        return "simulator execute: argument " + std::to_string(i) +
+               " byte size overflows";
+      size_t want = elems * hb;
       if (inputs[i].size() != want)
         return "simulator execute: argument " + std::to_string(i) + " has " +
                std::to_string(inputs[i].size()) + " bytes; its " + dt +
