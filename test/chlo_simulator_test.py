@@ -45,6 +45,11 @@ def main() -> int:
             inf = np.isinf(w)
             ok = ok and np.array_equal(g[inf], w[inf])
             fin = ~nan & ~inf
+            # Combined tolerance: ulps*spacing dominates for normal-sized
+            # values, atol dominates near zero (where spacing is tiny).
+            # This is the standard floating-point comparison — separating
+            # them into independent gates would wrongly fail near-zero
+            # values on the ULP gate and large values on the atol gate.
             tol = ulps * np.spacing(np.abs(w[fin]).astype(np.float32)) + atol
             err = np.abs(g[fin] - w[fin])
             if ulps == 0 and atol == 0.0:
@@ -159,9 +164,11 @@ def main() -> int:
 }}) : () -> ()
 '''
     got, want = raw(btext, bess)
-    check("chlo.bessel_i1e", got[0], want[0], ulps=16, atol=1e-7)
+    # COVERAGE.md documents bessel_i1e within 7 ulps of XLA:CPU; the
+    # simulator measures 6.0 worst-case. Was ulps=16 (too loose).
+    check("chlo.bessel_i1e", got[0], want[0], ulps=7, atol=1e-7)
     got, want = both(lambda x: jax.scipy.special.i1e(x), bess)
-    check("jax i1e", got, want, ulps=16, atol=1e-7)
+    check("jax i1e", got, want, ulps=7, atol=1e-7)
 
     print("\n--- through jax.jit ---")
     got, want = both(lambda x, u, b: (lax.erf(x), lax.erfc(x), lax.erf_inv(u),
