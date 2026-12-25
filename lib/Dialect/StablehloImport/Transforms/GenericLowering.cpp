@@ -3096,9 +3096,50 @@ bool PeGen::lowerOpLocal(mlir::Operation *op, const std::string &ind,
     if (t.n == 1) {
       code += ind + r.p + "[0] = " + expr + ";\n";
     } else {
-      code += ind + forRange(t.n) + " |xe| {\n" + ind + "  " +
-              sto(r.p, "xe") + " = " + expr + ";\n" +
-              ind + "}\n";
+      // Experimental DSD vectorization (Item 10 proof-of-concept):
+      // contiguous f32 elementwise binary ops (add/subtract/multiply) on
+      // same-size plain arrays emit one DSD intrinsic instead of a scalar
+      // loop. Gated behind CEREBRASSTABLEHLO_VECTOR_DSD=1 — the scalar path
+      // remains the default until this is validated on the simulator.
+      static const bool vectorDsd = [] {
+        const char *e = std::getenv("CEREBRASSTABLEHLO_VECTOR_DSD");
+        return e && std::string(e) == "1";
+      }();
+      bool usedDsd = false;
+      if (vectorDsd && !strided && t.et == ET::F32 && t.nk == NK::None &&
+          t.n >= 4 && op->getNumOperands() == 2 && grp == 1) {
+        llvm::StringRef opName = nm;
+        const char *dsdIntr = nullptr;
+        if (opName == "stablehlo.add") dsdIntr = "@fadds";
+        else if (opName == "stablehlo.subtract") dsdIntr = "@fsubs";
+        else if (opName == "stablehlo.multiply") dsdIntr = "@fmuls";
+        if (dsdIntr) {
+          PV a0 = operand(0), a1 = operand(1);
+          // Both operands must be plain contiguous f32 arrays of the same
+          // size as the result, not splats, not aliased with the result.
+          if (isPlain(a0) && isPlain(a1) && !a0.splat && !a1.splat &&
+              a0.t.n == t.n && a1.t.n == t.n && a0.t.et == ET::F32 &&
+              a1.t.et == ET::F32 && a0.p != r.p && a1.p != r.p &&
+              isContiguous(a0) && isContiguous(a1)) {
+            std::string n = std::to_string(t.n);
+            code += ind + "{\n";
+            code += ind + "  var mdst = @get_dsd(mem1d_dsd, .{ .base_address = &" +
+                    r.p + ", .extent = " + n + " });\n";
+            code += ind + "  var msrc0 = @get_dsd(mem1d_dsd, .{ .base_address = &" +
+                    a0.p + ", .extent = " + n + " });\n";
+            code += ind + "  var msrc1 = @get_dsd(mem1d_dsd, .{ .base_address = &" +
+                    a1.p + ", .extent = " + n + " });\n";
+            code += ind + "  " + dsdIntr + "(mdst, msrc0, msrc1);\n";
+            code += ind + "}\n";
+            usedDsd = true;
+          }
+        }
+      }
+      if (!usedDsd) {
+        code += ind + forRange(t.n) + " |xe| {\n" + ind + "  " +
+                sto(r.p, "xe") + " = " + expr + ";\n" +
+                ind + "}\n";
+      }
     }
     // `xe` is reused by every flat loop; make sure it never collides with a
     // generated name (fresh() never yields it).
