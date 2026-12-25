@@ -1648,6 +1648,84 @@ module {
 """
 
 
+# ---- Tier 3: regression test MLIR for audit fixes ----
+
+EMPTY_SORT_MLIR = b"""\
+module @empty_sort {
+  func.func @main(%x: tensor<0xf32>) -> tensor<0xf32> {
+    %r = "stablehlo.sort"(%x) ({
+    ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+      %c = "stablehlo.compare"(%a, %b) {compare_type = "FLOAT", comparison_direction = "LT"} : (tensor<f32>, tensor<f32>) -> tensor<i1>
+      "stablehlo.return"(%c) : (tensor<i1>) -> ()
+    }) {dimension = 0 : i64, is_stable = true} : (tensor<0xf32>) -> tensor<0xf32>
+    "func.return"(%r) : (tensor<0xf32>) -> ()
+  }
+}
+"""
+
+EMPTY_REDUCE_MLIR = b"""\
+module @empty_reduce {
+  func.func @main(%x: tensor<2x0xf32>, %init: tensor<f32>) -> tensor<2xf32> {
+    %r = "stablehlo.reduce"(%x, %init) ({
+    ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+      %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+      "stablehlo.return"(%s) : (tensor<f32>) -> ()
+    }) {dimensions = array<i64: 1>} : (tensor<2x0xf32>, tensor<f32>) -> tensor<2xf32>
+    "func.return"(%r) : (tensor<2xf32>) -> ()
+  }
+}
+"""
+
+RNE_NEG_MLIR = b"""\
+module @rne_neg {
+  func.func @main(%x: tensor<6xf32>) -> tensor<6xf32> {
+    %r = "stablehlo.round_nearest_even"(%x) : (tensor<6xf32>) -> tensor<6xf32>
+    "func.return"(%r) : (tensor<6xf32>) -> ()
+  }
+}
+"""
+
+SORT_REVERSED_MLIR = b"""\
+module @sort_reversed {
+  func.func @main(%x: tensor<5xf32>) -> tensor<5xf32> {
+    %r = "stablehlo.sort"(%x) ({
+    ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+      %c = "stablehlo.compare"(%b, %a) {compare_type = "FLOAT", comparison_direction = "LT"} : (tensor<f32>, tensor<f32>) -> tensor<i1>
+      "stablehlo.return"(%c) : (tensor<i1>) -> ()
+    }) {dimension = 0 : i64, is_stable = true} : (tensor<5xf32>) -> tensor<5xf32>
+    "func.return"(%r) : (tensor<5xf32>) -> ()
+  }
+}
+"""
+
+MAXIMUM_MLIR = b"""\
+module @maximum_test {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %r = "stablehlo.maximum"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+    "func.return"(%r) : (tensor<4xf32>) -> ()
+  }
+}
+"""
+
+MINIMUM_MLIR = b"""\
+module @minimum_test {
+  func.func @main(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {
+    %r = "stablehlo.minimum"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+    "func.return"(%r) : (tensor<4xf32>) -> ()
+  }
+}
+"""
+
+SIGN_MLIR = b"""\
+module @sign_test {
+  func.func @main(%x: tensor<5xf32>) -> tensor<5xf32> {
+    %r = "stablehlo.sign"(%x) : (tensor<5xf32>) -> tensor<5xf32>
+    "func.return"(%r) : (tensor<5xf32>) -> ()
+  }
+}
+"""
+
+
 def main(plugin_path: str) -> int:
     print(f"loading {plugin_path}")
     lib = ctypes.CDLL(plugin_path)
@@ -3352,6 +3430,112 @@ def main(plugin_path: str) -> int:
     # Add body: out0 = init0 + row sums of x, out1 = init1 + row sums of y.
     run_variadic_reduce(REDUCE_VARIADIC_ADD_MLIR,
                         [106.0, 115.0], [1060.0, 1150.0], "add body")
+
+    # ==== Tier 3: regression tests for audit fixes ====
+
+    # ---- Tier 1.1: empty tensor sort (must not crash) ----
+    print("case: empty tensor sort (0 elements)")
+    exe = compile_program(api, client, EMPTY_SORT_MLIR)
+    in_buf = make_buffer(api, client, array.array("f", []), (0,))
+    out_buf = execute_one_output(api, exe, [in_buf])
+    print("  ✓ empty sort did not crash")
+
+    # ---- Tier 1.1: empty reduce (zero-length reduced axis) ----
+    print("case: empty reduce (shape [2,0], reduce axis 1)")
+    exe = compile_program(api, client, EMPTY_REDUCE_MLIR)
+    x_buf = make_buffer(api, client, array.array("f", []), (2, 0))
+    init_buf = make_buffer(api, client, array.array("f", [42.0]), ())
+    out_buf = execute_one_output(api, exe, [x_buf, init_buf])
+    out = buffer_to_array(api, out_buf, 2)
+    assert list(out) == [42.0, 42.0], (
+        f"empty reduce mismatch: got {list(out)} want [42.0, 42.0]"
+    )
+    print(f"  ✓ {list(out)}")
+
+    # ---- Tier 1.5: round_nearest_even negative ties and negative zero ----
+    print("case: round_nearest_even negative ties")
+    rne_in = array.array("f", [-0.5, -1.5, -2.5, -0.1, 0.5, 1.5])
+    exe = compile_program(api, client, RNE_NEG_MLIR)
+    in_buf = make_buffer(api, client, rne_in, (6,))
+    out_buf = execute_one_output(api, exe, [in_buf])
+    out = buffer_to_array(api, out_buf, 6)
+    # -0.5 → -0.0, -1.5 → -2.0, -2.5 → -2.0, -0.1 → -0.0, 0.5 → 0.0, 1.5 → 2.0
+    import struct as _struct
+    rne_want = [-0.0, -2.0, -2.0, -0.0, 0.0, 2.0]
+    for i, (g, w) in enumerate(zip(out, rne_want)):
+        gb = _struct.pack("f", g)
+        wb = _struct.pack("f", w)
+        assert gb == wb, (
+            f"rne[{i}]: got {g!r} ({gb.hex()}) want {w!r} ({wb.hex()})"
+        )
+    print(f"  ✓ {list(out)}")
+
+    # ---- Tier 1.7: sort with reversed comparator operands ----
+    print("case: sort with reversed comparator (LT %b, %a = descending)")
+    sort_in = array.array("f", [3.0, 1.0, 4.0, 1.0, 5.0])
+    exe = compile_program(api, client, SORT_REVERSED_MLIR)
+    in_buf = make_buffer(api, client, sort_in, (5,))
+    out_buf = execute_one_output(api, exe, [in_buf])
+    out = buffer_to_array(api, out_buf, 5)
+    expected = [5.0, 4.0, 3.0, 1.0, 1.0]
+    assert list(out) == expected, (
+        f"sort reversed mismatch: got {list(out)} want {expected}"
+    )
+    print(f"  ✓ {list(out)}")
+
+    # ---- Tier 2: maximum NaN propagation and signed zero ----
+    print("case: maximum NaN propagation and signed zero")
+    nan = float("nan")
+    mm_a = array.array("f", [nan, 1.0, -0.0, 2.0])
+    mm_b = array.array("f", [1.0, nan, 0.0, -0.0])
+    exe = compile_program(api, client, MAXIMUM_MLIR)
+    a_buf = make_buffer(api, client, mm_a, (4,))
+    b_buf = make_buffer(api, client, mm_b, (4,))
+    out_buf = execute_one_output(api, exe, [a_buf, b_buf])
+    out = buffer_to_array(api, out_buf, 4)
+    # max(NaN,1)=NaN, max(1,NaN)=NaN, max(-0,+0)=+0, max(2,-0)=2
+    for i, (g, w) in enumerate(zip(out, [nan, nan, 0.0, 2.0])):
+        if math.isnan(w):
+            assert math.isnan(g), f"maximum[{i}]: got {g!r} want NaN"
+        else:
+            gb = _struct.pack("f", g)
+            wb = _struct.pack("f", w)
+            assert gb == wb, f"maximum[{i}]: got {g!r} want {w!r}"
+    print(f"  ✓ {list(out)}")
+
+    # ---- Tier 2: minimum NaN propagation and signed zero ----
+    print("case: minimum NaN propagation and signed zero")
+    exe = compile_program(api, client, MINIMUM_MLIR)
+    a_buf = make_buffer(api, client, mm_a, (4,))
+    b_buf = make_buffer(api, client, mm_b, (4,))
+    out_buf = execute_one_output(api, exe, [a_buf, b_buf])
+    out = buffer_to_array(api, out_buf, 4)
+    # min(NaN,1)=NaN, min(1,NaN)=NaN, min(-0,+0)=-0, min(2,-0)=-0
+    for i, (g, w) in enumerate(zip(out, [nan, nan, -0.0, -0.0])):
+        if math.isnan(w):
+            assert math.isnan(g), f"minimum[{i}]: got {g!r} want NaN"
+        else:
+            gb = _struct.pack("f", g)
+            wb = _struct.pack("f", w)
+            assert gb == wb, f"minimum[{i}]: got {g!r} want {w!r}"
+    print(f"  ✓ {list(out)}")
+
+    # ---- Tier 2: sign NaN and negative zero ----
+    print("case: sign NaN and negative zero preservation")
+    sign_in = array.array("f", [nan, -0.0, 0.0, 3.0, -7.0])
+    exe = compile_program(api, client, SIGN_MLIR)
+    in_buf = make_buffer(api, client, sign_in, (5,))
+    out_buf = execute_one_output(api, exe, [in_buf])
+    out = buffer_to_array(api, out_buf, 5)
+    # sign(NaN)=NaN, sign(-0)=-0, sign(+0)=+0, sign(3)=1, sign(-7)=-1
+    for i, (g, w) in enumerate(zip(out, [nan, -0.0, 0.0, 1.0, -1.0])):
+        if math.isnan(w):
+            assert math.isnan(g), f"sign[{i}]: got {g!r} want NaN"
+        else:
+            gb = _struct.pack("f", g)
+            wb = _struct.pack("f", w)
+            assert gb == wb, f"sign[{i}]: got {g!r} ({gb.hex()}) want {w!r} ({wb.hex()})"
+    print(f"  ✓ {list(out)}")
 
     print("OK")
     return 0
