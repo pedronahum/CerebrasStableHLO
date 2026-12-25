@@ -7,6 +7,12 @@
 
 add_library(PJRTCerebrasStableHLO SHARED Plugin.cpp Simulator.cpp)
 
+# Preserve the build RPATH on install. Without this, CMake strips the
+# Homebrew LLVM path from the installed dylib and it cannot find the
+# MLIR/LLVM dylibs at load time. Derive the LLVM lib dir from LLVM_DIR
+# (<prefix>/lib/cmake/llvm -> <prefix>/lib).
+get_filename_component(LLVM_LIB_DIR "${LLVM_DIR}/../.." ABSOLUTE)
+
 set_target_properties(PJRTCerebrasStableHLO PROPERTIES
   CXX_STANDARD 17
   CXX_STANDARD_REQUIRED ON
@@ -15,6 +21,8 @@ set_target_properties(PJRTCerebrasStableHLO PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   PREFIX "lib"
   OUTPUT_NAME "PJRTCerebrasStableHLO"
+  INSTALL_RPATH "${LLVM_LIB_DIR}"
+  BUILD_WITH_INSTALL_RPATH FALSE
 )
 
 target_include_directories(PJRTCerebrasStableHLO PRIVATE
