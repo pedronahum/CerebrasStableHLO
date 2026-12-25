@@ -1814,6 +1814,20 @@ std::vector<mlir::Value> collectRegionCaptures(mlir::Region &region) {
 // `depth` bounds recursive inlining: a recursive func.call cycle would
 // otherwise recurse until stack exhaustion instead of producing a typed
 // error.
+//
+// A thread_local counter is shared between inlineFuncCall and the
+// stablehlo.composite decomposition path inside lowerOp, so that
+// func.call/composite cycles cannot reset the budget by alternating
+// between the two paths.
+thread_local int g_inlineDepth = 0;
+constexpr int kMaxInlineDepth = 64;
+
+struct InlineDepthGuard {
+  InlineDepthGuard() { ++g_inlineDepth; }
+  ~InlineDepthGuard() { --g_inlineDepth; }
+  bool exceeded() const { return g_inlineDepth > kMaxInlineDepth; }
+};
+
 std::string inlineFuncCall(mlir::func::CallOp call,
                            llvm::DenseMap<mlir::Value, int> &localSsa,
                            const std::string &fname,
@@ -1921,10 +1935,13 @@ std::string inlineFuncCall(mlir::func::CallOp call,
                            const std::string &fname,
                            ProgramFragment &program,
                            int depth) {
-  // Bound recursive inlining: a func.call cycle (direct or mutual
-  // recursion) would otherwise recurse until stack exhaustion.
-  if (depth > 64)
-    return "@" + fname + ": func.call inlining depth exceeds 64 (recursive "
+  // Bound recursive inlining using the shared thread_local counter. This
+  // covers both direct func.call recursion and func.call/composite cycles
+  // (the composite path inside lowerOp uses the same counter).
+  InlineDepthGuard depthGuard;
+  if (depthGuard.exceeded())
+    return "@" + fname + ": func.call inlining depth exceeds " +
+           std::to_string(kMaxInlineDepth) + " (recursive "
            "or mutually recursive functions are not supported) at " +
            locString(call.getOperation());
   // Walk up to the enclosing module to look up the callee by symbol.
@@ -2447,6 +2464,14 @@ std::string lowerOp(mlir::Operation &op,
   // names a `decomposition` function with the explicit implementation.
   // Treat it as a func.call into that decomposition.
   if (op_name == "stablehlo.composite") {
+    // Use the same shared depth counter as inlineFuncCall so that
+    // func.call/composite cycles cannot reset the inlining budget.
+    InlineDepthGuard depthGuard;
+    if (depthGuard.exceeded())
+      return "@" + funcName + ": composite decomposition inlining depth "
+             "exceeds " + std::to_string(kMaxInlineDepth) +
+             " (recursive decomposition is not supported) at " +
+             locString(&op);
     auto sym = op.getAttrOfType<mlir::FlatSymbolRefAttr>("decomposition");
     if (!sym)
       return "@" + funcName + ": 'stablehlo.composite' missing 'decomposition' "
@@ -7269,6 +7294,24 @@ std::string runProgram(const ProgramFragment &program,
         ins_init[k] = ssa_view[ins.operand_ssa[N + k]];
       }
 
+      // Empty input (any dim is 0): every output is the init value.
+      // Without this guard the while(true) loop below would read
+      // ins_in[k]->data.begin() + 0 .. + bpe on an empty buffer (OOB).
+      if (elementCount(in_dims) == 0) {
+        for (size_t k = 0; k < N; ++k) {
+          size_t bpe = elementBytes(outs[k]->element_type);
+          const uint8_t *init_bytes = ins_init[k]->data.data();
+          for (size_t i = 0; i < n_out; ++i)
+            std::memcpy(outs[k]->data.data() + i * bpe, init_bytes, bpe);
+        }
+        for (size_t k = 0; k < N; ++k) {
+          int sid = ins.result_ssas[k];
+          ssa_view[sid] = outs[k].get();
+          ssa_owned[sid] = std::move(outs[k]);
+        }
+        continue;
+      }
+
       // Per-iteration scalar buffers for body inputs (2N) and outputs (N).
       // We allocate them once per output position and reuse byte storage by
       // overwriting data each step.
@@ -8029,16 +8072,17 @@ std::string runProgram(const ProgramFragment &program,
           uint64_t lov = readIntBits(lo.data.data(), lo_scalar ? 0 : i, lo.element_type);
           uint64_t hiv = readIntBits(hi.data.data(), hi_scalar ? 0 : i, hi.element_type);
           uint64_t v   = readIntBits(xv.data.data(), i, xv.element_type);
-          bool lt, gt;
+          // Sequential min(max(x, lo), hi), matching the float path below.
+          // Computing both comparisons before updating v would give the
+          // wrong result for reversed bounds (x=-1, lo=10, hi=0 → 10
+          // instead of 0).
           if (is_signed) {
-            lt = (int64_t)v < (int64_t)lov;
-            gt = (int64_t)v > (int64_t)hiv;
+            if ((int64_t)v < (int64_t)lov) v = lov;
+            if ((int64_t)v > (int64_t)hiv) v = hiv;
           } else {
-            lt = v < lov;
-            gt = v > hiv;
+            if (v < lov) v = lov;
+            if (v > hiv) v = hiv;
           }
-          if (lt) v = lov;
-          if (gt) v = hiv;
           writeIntBits(result->data.data(), i, v, t);
         }
       } else {

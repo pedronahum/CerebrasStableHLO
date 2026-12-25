@@ -1857,8 +1857,12 @@ bool scalarExpr(mlir::Operation *op, llvm::ArrayRef<std::string> a,
         return std::string("@bitcast(") + u + ", " + p + ") < @bitcast(" + u +
                ", " + q + ")";
       };
-      out = "(if (" + lt(a[1], a[0]) + ") " + a[0] + " else (if (" +
-            lt(a[2], a[1]) + ") " + a[2] + " else " + a[1] + "))";
+      // clamp(lo, x, hi) = min(max(x, lo), hi). When lo > hi (reversed
+      // bounds), max(x,lo) >= lo > hi so the result is always hi. Check
+      // this first; otherwise the x < lo branch would wrongly return lo.
+      out = "(if (" + lt(a[2], a[0]) + ") " + a[2] + " else (if (" +
+            lt(a[1], a[0]) + ") " + a[0] + " else (if (" +
+            lt(a[2], a[1]) + ") " + a[2] + " else " + a[1] + ")))";
     } else {
       return unsupported("on i1 is not supported");
     }
