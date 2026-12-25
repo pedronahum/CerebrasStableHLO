@@ -77,6 +77,10 @@ case $cmd in
       printf -v rt_q '%q' "$CEREBRASSTABLEHLO_SIM_SERVER_READ_TIMEOUT"
       server_args="$server_args --read-timeout $rt_q"
     fi
+    if [[ -n "${CEREBRASSTABLEHLO_SIM_SERVER_EXEC_TIMEOUT:-}" ]]; then
+      printf -v et_q '%q' "$CEREBRASSTABLEHLO_SIM_SERVER_EXEC_TIMEOUT"
+      server_args="$server_args --exec-timeout $et_q"
+    fi
     if [[ -n "${CEREBRASSTABLEHLO_SIM_SERVER_ALLOW_ROOTS:-}" ]]; then
       printf -v ar_q '%q' "$CEREBRASSTABLEHLO_SIM_SERVER_ALLOW_ROOTS"
       server_args="$server_args --allow-roots $ar_q"

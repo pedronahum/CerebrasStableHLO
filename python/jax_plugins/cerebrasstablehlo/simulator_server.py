@@ -45,6 +45,7 @@ import argparse
 import hmac
 import json
 import os
+import signal
 import socketserver
 import sys
 import time
@@ -69,6 +70,7 @@ PATH_ARGS = ("--artifact", "--manifest", "--input-dir", "--output-dir",
 # Set by main() before serve_forever(); forked children inherit them.
 TOKEN = ""
 READ_TIMEOUT = 30.0
+EXEC_TIMEOUT = 3600.0  # per-run execution deadline (seconds; 0 = off)
 ALLOWED_ROOTS = [ROOT, "/tmp"]
 
 
@@ -188,7 +190,29 @@ class Handler(socketserver.StreamRequestHandler):
             os.dup2(fd, 1)
             os.dup2(fd, 2)
             os.close(fd)
-            rc = simulator_run.main(argv, t0=t0)
+            # Per-run execution deadline: a simulator run that hangs (e.g.
+            # cslc waiting on a lock) must not pin a forked child forever.
+            # Best-effort: SIGALRM interrupts Python code between bytecodes;
+            # a child blocked in a C extension may not respond until the C
+            # call returns. The client-side CEREBRASSTABLEHLO_SERVER_TIMEOUT
+            # is the hard backstop.
+            if EXEC_TIMEOUT > 0:
+                def _on_alarm(signum, frame):
+                    raise TimeoutError("execution deadline exceeded")
+                signal.signal(signal.SIGALRM, _on_alarm)
+                signal.setitimer(signal.ITIMER_REAL, EXEC_TIMEOUT)
+            try:
+                rc = simulator_run.main(argv, t0=t0)
+            finally:
+                if EXEC_TIMEOUT > 0:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+        except TimeoutError:
+            rc = 3
+            try:
+                with open(log_path, "a") as f:
+                    f.write(f"\nEXEC TIMEOUT after {EXEC_TIMEOUT}s\n")
+            except OSError:
+                pass
         except SystemExit as e:
             rc = e.code if isinstance(e.code, int) else 1
         except BaseException:
@@ -220,13 +244,15 @@ class Server(socketserver.ForkingMixIn, socketserver.TCPServer):
 
 
 def main() -> int:
-    global TOKEN, READ_TIMEOUT, ALLOWED_ROOTS
+    global TOKEN, READ_TIMEOUT, EXEC_TIMEOUT, ALLOWED_ROOTS
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=47110)
     ap.add_argument("--token-file", default=None,
                     help="file holding the shared secret requests must carry")
     ap.add_argument("--read-timeout", type=float, default=None,
                     help="seconds to read one request line (default 30; 0=off)")
+    ap.add_argument("--exec-timeout", type=float, default=None,
+                    help="seconds before a run is killed (default 3600; 0=off)")
     ap.add_argument("--allow-roots", default=None,
                     help="extra allowed path prefixes, colon-separated")
     args = ap.parse_args()
@@ -254,6 +280,15 @@ def main() -> int:
         except ValueError:
             READ_TIMEOUT = 30.0
 
+    if args.exec_timeout is not None:
+        EXEC_TIMEOUT = args.exec_timeout
+    else:
+        try:
+            EXEC_TIMEOUT = float(os.environ.get(
+                "CEREBRASSTABLEHLO_SIM_SERVER_EXEC_TIMEOUT", "3600"))
+        except ValueError:
+            EXEC_TIMEOUT = 3600.0
+
     extra = args.allow_roots
     if extra is None:
         extra = os.environ.get("CEREBRASSTABLEHLO_SIM_SERVER_ALLOW_ROOTS", "")
@@ -272,6 +307,7 @@ def main() -> int:
                   "CEREBRASSTABLEHLO_SIM_SERVER_TOKEN on the Mac before "
                   "`sim_server.sh start` to require auth", flush=True)
         print(f"simulator server: read timeout {READ_TIMEOUT}s, "
+              f"exec timeout {EXEC_TIMEOUT}s, "
               f"allowed roots: {', '.join(ALLOWED_ROOTS)}", flush=True)
         srv.serve_forever()
     return 0
