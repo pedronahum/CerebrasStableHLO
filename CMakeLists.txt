@@ -80,5 +80,6 @@ install(DIRECTORY python/jax_plugins/cerebrasstablehlo
         FILES_MATCHING PATTERN "*.py"
         PATTERN "__pycache__" EXCLUDE)
 install(FILES python/pyproject.toml DESTINATION python)
-install(FILES tools/sim_server.sh tools/prune_sim_workdirs.py
+install(FILES LICENSE DESTINATION .)
+install(PROGRAMS tools/sim_server.sh tools/prune_sim_workdirs.py
         DESTINATION tools)

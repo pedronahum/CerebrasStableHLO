@@ -7,6 +7,7 @@ name = "jax-cerebrasstablehlo"
 version = "0.0.1"
 description = "CerebrasStableHLO PJRT plugin for JAX — StableHLO execution on the Cerebras Wafer-Scale Engine"
 requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
 # The plugin imports private jax/jaxlib APIs (jax._src.xla_bridge,
 # jax._src.interpreters.mlir, jaxlib.mlir._mlir_libs._stablehlo), so the
 # dependency is bounded to the tested series rather than left open-ended.
