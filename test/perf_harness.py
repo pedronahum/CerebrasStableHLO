@@ -14,15 +14,18 @@ For each model we print:
     cpu_ms_med      median wall time for the same shape on CPU
     speedup         cpu_med / sim_med — strictly informational
 
-The harness disables PJRT artifact caching across model variants so
-each compile time measurement is independent (set
-CEREBRASSTABLEHLO_NO_CACHE=1 if/when that knob exists; today every
-invocation goes through a fresh build dir).
+The harness disables the execute memo and cslc cache so each measurement
+reflects real compile + simulate time, not a cache hit (Tier 7.4). Set
+CEREBRASSTABLEHLO_PERF_WARM=1 to measure warm/cache-hit performance
+instead.
 """
 from __future__ import annotations
 
 import os
 os.environ.setdefault("JAX_PLATFORMS", "cpu,cerebrasstablehlo")
+if not os.environ.get("CEREBRASSTABLEHLO_PERF_WARM"):
+    os.environ["CEREBRASSTABLEHLO_EXEC_MEMO"] = "off"
+    os.environ["CEREBRASSTABLEHLO_CSLC_CACHE"] = "off"
 os.environ.setdefault("CEREBRASSTABLEHLO_BACKEND", "simulator")
 os.environ.setdefault("CEREBRASSTABLEHLO_FABRIC_DIMS", "200,40")
 

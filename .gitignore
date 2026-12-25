@@ -7,8 +7,13 @@ build/
 .cache/
 .DS_Store
 compile_commands.json
-python/*.egg-info/
+*.egg-info/
 python/build/
 python/dist/
 __pycache__/
 *.pyc
+/out/
+*.whl
+.pytest_cache/
+.coverage
+htmlcov/
