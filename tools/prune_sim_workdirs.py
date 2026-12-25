@@ -103,25 +103,42 @@ def main():
     ap.add_argument("--apply", action="store_true")
     args = ap.parse_args()
 
+    # Tier 2.3: resolve the build root and reject symlinked roots.
+    # Every candidate path must resolve inside the real build root —
+    # otherwise a symlinked build/sim or build/cslc_cache/memo could make
+    # the pruner delete files outside the intended tree.
+    build_root = os.path.realpath(args.build_root)
+    if os.path.islink(args.build_root):
+        print(f"BAD: --build-root {args.build_root} is a symlink; refusing "
+              f"to prune through it", file=sys.stderr)
+        return 2
+
+    def _contained(path):
+        """True when path's realpath is inside the real build root."""
+        rp = os.path.realpath(path)
+        return rp == build_root or rp.startswith(build_root + os.sep)
+
     now = time.time()
     total_freed = 0
 
     if args.days > 0:
-        sim = os.path.join(args.build_root, "sim")
+        sim = os.path.join(build_root, "sim")
         cands = []
-        if os.path.isdir(sim):
+        if os.path.isdir(sim) and not os.path.islink(sim) and _contained(sim):
             for name in sorted(os.listdir(sim)):
                 p = os.path.join(sim, name)
-                if not os.path.isdir(p) or os.path.islink(p):
+                if not os.path.isdir(p) or os.path.islink(p) or not _contained(p):
                     continue
                 if name.startswith(("compile_", "exec_")):
                     cands.append((p, "workdir"))
                 # exec dirs of older versions nested inside compile dirs
                 nested = os.path.join(p, "sim")
-                if name.startswith("compile_") and os.path.isdir(nested):
+                if name.startswith("compile_") and os.path.isdir(nested) \
+                        and not os.path.islink(nested) and _contained(nested):
                     for n2 in sorted(os.listdir(nested)):
                         p2 = os.path.join(nested, n2)
-                        if n2.startswith("exec_") and os.path.isdir(p2):
+                        if n2.startswith("exec_") and os.path.isdir(p2) \
+                                and not os.path.islink(p2) and _contained(p2):
                             cands.append((p2, "workdir"))
         paths = {p for p, _ in cands}
         cands = [(p, k) for p, k in cands
@@ -132,13 +149,13 @@ def main():
         total_freed += freed
 
     if args.memo_days > 0:
-        memo = os.path.join(args.build_root, "cslc_cache", "memo")
+        memo = os.path.join(build_root, "cslc_cache", "memo")
         cands = []
-        if os.path.isdir(memo):
+        if os.path.isdir(memo) and not os.path.islink(memo) and _contained(memo):
             for name in sorted(os.listdir(memo)):
                 p = os.path.join(memo, name)
                 if os.path.isdir(p) and not os.path.islink(p) \
-                        and not name.startswith(".tmp"):
+                        and _contained(p) and not name.startswith(".tmp"):
                     cands.append((p, "memo"))
         paths = {p for p, _ in cands}
         cands = [(p, k) for p, k in cands

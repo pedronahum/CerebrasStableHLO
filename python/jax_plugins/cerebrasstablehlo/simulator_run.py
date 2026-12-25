@@ -32,7 +32,11 @@ def main(argv=None, t0=None) -> int:
     """One run. `argv`: the command line (default sys.argv[1:]); `t0`: when
     the run started (default this process's start of main), for the phase
     times. simulator_server.py calls it in a forked child per request."""
-    p = argparse.ArgumentParser()
+    # allow_abbrev=False (Tier 2.1): the sim server validates argv option
+    # names exactly, but argparse's default allow_abbrev=True would accept
+    # `--output-d` as `--output-dir`, bypassing the server's path
+    # confinement. Disable abbreviations so validation and parsing agree.
+    p = argparse.ArgumentParser(allow_abbrev=False)
     p.add_argument("--artifact", required=True,
                    help="cslc output directory (contains bin/, out.json, …)")
     p.add_argument("--manifest", required=True,
@@ -60,6 +64,25 @@ def main(argv=None, t0=None) -> int:
         os.environ["CEREBRASHLO_SIMFAB_THREADS"] = str(threads)
 
     manifest = json.loads(Path(args.manifest).read_text())
+
+    # Tier 2.2: validate manifest buffer names before using them in paths.
+    # The C++ side (Simulator.cpp parseBufferList) validates names too, but
+    # this Python runner reads the manifest independently — a name with
+    # '../' or '/' would escape input_dir/output_dir.
+    def _validate_name(name):
+        if not isinstance(name, str) or not name:
+            return "empty or non-string"
+        if "/" in name or "\\" in name or ".." in name:
+            return "contains path separator or '..'"
+        return None
+
+    for section in ("inputs", "outputs"):
+        for spec in manifest.get(section, []):
+            err = _validate_name(spec.get("name", ""))
+            if err:
+                print(f"  BAD: manifest {section} name {spec.get('name')!r} "
+                      f"{err}", file=sys.stderr)
+                return 2
 
     # Apptainer-bound location for the cerebrashlo Python package. The
     # caller is expected to `cd` to the common parent of CerebrasHLO and
