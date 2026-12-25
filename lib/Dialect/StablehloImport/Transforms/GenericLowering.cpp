@@ -9737,6 +9737,94 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err,
     copyAll(xo, rv, ind);
   }
 
+  // Post-pass (KNOWN_ISSUES §1, step 3): a pipelined WHOLE-GROUP rotation
+  // (sh_rot with seg=0, pipe=true) deadlocks iff a chain-reduction op
+  // (grp_recv_prev / grp_send_next) or a segmented rotation (sh_rot with
+  // seg>0, which calls grp_bcast_seg internally) occurs between it and the
+  // next whole-group rotation (or program end). The async microthread ops
+  // of the pipelined path interact badly with the following seg/chain op.
+  // Fix: clear the pipe flag on any pipelined whole-group rotation that
+  // has such an op before the next whole-group rotation.
+  if (fifoWords > 0 && needRot) {
+    // Parse the trailing "KIND, SEG, PIPE);" of a sh_rot call.
+    // Returns (seg, pipe) or (-1, false) on parse failure.
+    auto parseRotArgs = [](const std::string &call) -> std::pair<int, bool> {
+      size_t end = call.rfind(");");
+      if (end == std::string::npos) return {-1, false};
+      // Walk back over "PIPE" (true/false), then ", ", then "SEG" (digits).
+      size_t p = end;
+      // Skip whitespace before );
+      while (p > 0 && std::isspace((unsigned char)call[p - 1])) --p;
+      bool pipe = false;
+      if (p >= 4 && call.substr(p - 4, 4) == "true") { pipe = true; p -= 4; }
+      else if (p >= 5 && call.substr(p - 5, 5) == "false") { p -= 5; }
+      else return {-1, false};
+      // Skip ", "
+      while (p > 0 && std::isspace((unsigned char)call[p - 1])) --p;
+      if (p == 0 || call[p - 1] != ',') return {-1, false};
+      --p;
+      while (p > 0 && std::isspace((unsigned char)call[p - 1])) --p;
+      // Parse SEG (integer, possibly negative)
+      size_t segEnd = p;
+      while (p > 0 && (std::isdigit((unsigned char)call[p - 1]) || call[p - 1] == '-')) --p;
+      if (p == segEnd) return {-1, false};
+      int seg = std::atoi(call.substr(p, segEnd - p).c_str());
+      return {seg, pipe};
+    };
+
+    std::string fixed;
+    llvm::StringRef rest(code);
+    while (true) {
+      size_t a = rest.find("sh_rot@@PE@@(");
+      if (a == llvm::StringRef::npos) {
+        fixed += rest.str();
+        break;
+      }
+      fixed += rest.substr(0, a).str();
+      rest = rest.substr(a);
+      size_t callEnd = rest.find(");\n");
+      if (callEnd == llvm::StringRef::npos) {
+        fixed += rest.str();
+        break;
+      }
+      std::string call = rest.substr(0, callEnd + 3).str();
+      auto [seg, pipe] = parseRotArgs(call);
+      if (seg == 0 && pipe) {
+        // Pipelined whole-group rotation: scan forward for danger.
+        llvm::StringRef ahead = rest.substr(callEnd + 3);
+        size_t nextRot = ahead.find("sh_rot@@PE@@(");
+        size_t scanEnd = (nextRot == llvm::StringRef::npos)
+                             ? ahead.size()
+                             : nextRot;
+        llvm::StringRef segment = ahead.substr(0, scanEnd);
+        bool danger = false;
+        if (segment.find("grp_recv_prev(") != llvm::StringRef::npos ||
+            segment.find("grp_send_next(") != llvm::StringRef::npos)
+          danger = true;
+        // Check for a segmented sh_rot (seg != 0) in the scanned region.
+        if (!danger) {
+          size_t sg = 0;
+          while ((sg = segment.find("sh_rot@@PE@@(", sg)) != llvm::StringRef::npos) {
+            size_t ce = segment.find(");\n", sg);
+            if (ce == llvm::StringRef::npos) break;
+            std::string c2 = segment.substr(sg, ce - sg + 3).str();
+            auto [seg2, pipe2] = parseRotArgs(c2);
+            if (seg2 != 0) { danger = true; break; }
+            sg = ce + 3;
+          }
+        }
+        if (danger) {
+          size_t tp = call.rfind(", true);");
+          if (tp != std::string::npos)
+            call = call.substr(0, tp) + ", false);" + call.substr(tp + 8);
+        }
+      }
+      fixed += call;
+      rest = rest.substr(callEnd + 3);
+    }
+    code = fixed;
+  }
+
   code = hdr + symInit + code;
   decls = symDecls + decls;
   if (needRot) {
