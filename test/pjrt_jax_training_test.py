@@ -100,6 +100,15 @@ def main() -> int:
         params = step(params, tokens, targets, jnp.float32(0.1))
     final_loss = float(loss_fn(params, tokens, targets))
     print(f"final loss:   {final_loss:.4f}")
+    # NaN/inf losses must fail: NaN > x is False, so a NaN final loss would
+    # silently pass the decrease check below.
+    import math
+    if not math.isfinite(initial_loss) or initial_loss <= 0:
+        print(f"  BAD: initial loss is not finite and positive: {initial_loss}")
+        return 1
+    if not math.isfinite(final_loss):
+        print(f"  BAD: final loss is not finite: {final_loss}")
+        return 1
     if final_loss > initial_loss * 0.1:
         print(f"  BAD: loss didn't decrease enough "
               f"(want <= {initial_loss * 0.1:.4f})")

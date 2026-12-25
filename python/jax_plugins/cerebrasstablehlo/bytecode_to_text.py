@@ -54,6 +54,25 @@ def main():
     text = re.sub(
         r"^\s*sdy\.mesh\s+@\S+\s*=\s*<[^>]*>\s*$", "", text, flags=re.MULTILINE
     )
+    # C3 loud-fail: detect non-identity sharding before stripping. Identity
+    # (replicated) sharding is a no-op on a single device; anything else
+    # silently changes semantics and must be rejected, not stripped.
+    # A replicated sharding looks like #sdy.sharding<@mesh, [{}, {}, ...]>
+    # (empty per-dimension sharding lists). Any non-empty dimension list
+    # means real sharding.
+    for m in re.finditer(r"#sdy\.sharding<[^>]*>", text):
+        s = m.group(0)
+        # Extract the per-dimension sharding lists [{...}, {...}, ...]
+        # Non-empty inner dicts mean non-identity sharding.
+        inner = re.findall(r"\{([^}]*)\}", s)
+        for dim_sharding in inner:
+            if dim_sharding.strip():
+                sys.stderr.write(
+                    "error: non-identity sdy.sharding detected: " + s + "\n"
+                    "CerebrasStableHLO v1 is single-device (DESIGN.md C6); "
+                    "pjit/shard_map with real sharding is not supported.\n"
+                )
+                sys.exit(1)
     # `{sdy.sharding = #sdy.sharding<...>}` standalone (e.g. as a list entry
     # in arg_attrs/res_attrs) → `{}` so the list arity is preserved. Empty
     # string would leave `[, , ]` which fails the MLIR parser.
@@ -63,6 +82,32 @@ def main():
     text = re.sub(r",\s*sdy\.sharding\s*=\s*#sdy\.sharding<[^>]*>", "", text)
     text = re.sub(
         r"sdy\.sharding\s*=\s*#sdy\.sharding<[^>]*>\s*,?\s*", "", text)
+    # C3 loud-fail: detect non-default precision before stripping. The
+    # default is DEFAULT; HIGHEST/HIGH would silently change numerics if
+    # stripped. In generic op form the values appear as enum attributes:
+    #   precision_config = [#stablehlo<precision DEFAULT>, ...]
+    # or as plain strings in the pretty form:
+    #   precision_config = ["DEFAULT", "DEFAULT"]
+    def _check_precision(attr_name, match):
+        for raw in match.group(1).split(","):
+            v = raw.strip()
+            # Enum form: #stablehlo<precision DEFAULT> → DEFAULT
+            em = re.match(r"#stablehlo<precision\s+(\w+)>", v)
+            if em:
+                v = em.group(1)
+            else:
+                v = v.strip('"')
+            if v and v != "DEFAULT":
+                sys.stderr.write(
+                    f"error: non-default dot precision '{v}' detected\n"
+                    "CerebrasStableHLO does not implement precision_config; "
+                    "only DEFAULT is supported (DESIGN.md C3 loud-fail).\n"
+                )
+                sys.exit(1)
+    for m in re.finditer(r"precision_config\s*=\s*\[([^\]]*)\]", text):
+        _check_precision("precision_config", m)
+    for m in re.finditer(r"(?<!config_)precision\s*=\s*\[([^\]]*)\]", text):
+        _check_precision("precision", m)
     # Strip precision_config (not relevant for our compile path)
     text = re.sub(r",\s*precision_config\s*=\s*\[[^\]]*\]", "", text)
     text = re.sub(r",\s*precision\s*=\s*\[[^\]]*\]", "", text)

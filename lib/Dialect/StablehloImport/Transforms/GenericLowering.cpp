@@ -2878,6 +2878,14 @@ bool PeGen::regionScalar(mlir::Region &r, llvm::ArrayRef<std::string> args,
       std::string e2;
       if (!scalarExpr(&op, a, aet, rt.et, expr, e2))
         return fail("in a reduction body: " + e2);
+      // Round narrow results to their type, matching the elementwise path
+      // (which applies snapExpr via its rnd lambda). Without this, an i8
+      // comparator computing x*2 compares the unwrapped i32 product instead
+      // of the wrapped i8 result, changing sort order.
+      bool exact = nm == "stablehlo.select" || nm == "stablehlo.maximum" ||
+                   nm == "stablehlo.minimum" || nm == "stablehlo.clamp";
+      if (rt.nk != NK::None && !exact)
+        expr = snapExpr(rt.nk, expr);
     } else {
       return fail("reduction body op '" + nm.str() +
                   "' is not supported by the generic lowering");
@@ -6668,8 +6676,20 @@ bool PeGen::lowerOpSpmd(mlir::Operation *op, const std::string &ind,
       return false;
     auto da = mlir::dyn_cast_or_null<mlir::DenseElementsAttr>(
         getAttr(op, "value"));
-    if (!da || da.isSplat() || smallT(g))
+    if (!da || da.isSplat())
       return lowerOpLocal(op, ind, dying);
+    if (smallT(g)) {
+      // A small non-splat dense constant is a captured host input just
+      // like a big one: lowerOpLocal registers it in ps.captures and
+      // operandIdx, so it must also be in hostIdxOf or the SPMD metadata
+      // (built from hostIdxOf) will default-insert a zero entry for it.
+      if (!lowerOpLocal(op, ind, dying))
+        return false;
+      auto ci = ps.captureIdx.find(op);
+      if (ci != ps.captureIdx.end())
+        hostIdxOf[op->getResult(0)] = ci->second;
+      return true;
+    }
     // A big dense constant is a captured host input: split like an
     // argument, by its first reader.
     if (!lowerOpLocal(op, ind, dying))
@@ -7349,6 +7369,13 @@ bool PeGen::spmdDot(mlir::Operation *op, const std::string &ind,
                     llvm::DenseSet<mlir::Value> &dying) {
   mlir::Value L = op->getOperand(0), R = op->getOperand(1),
               res = op->getResult(0);
+  // Aliased operands (the same SSA value as both lhs and rhs) cannot hold
+  // two different SPMD placements at once: bindOperand deduplicates by
+  // value and vals[] stores one placement per value. Reject loudly rather
+  // than silently compute with both operands reading the same block.
+  if (L == R)
+    return fail("stablehlo.dot_general: aliased operands (the same value "
+                "as both lhs and rhs) are not supported on SPMD groups");
   TT gl, gr, go;
   if (!typeOf(L, gl, true) || !typeOf(R, gr, true) || !typeOf(res, go, true))
     return false;

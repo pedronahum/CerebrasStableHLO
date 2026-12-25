@@ -260,6 +260,11 @@ void releaseBufferDataIfOrphaned(BufferImpl *buf) {
 // parked here and released at process exit rather than left dangling.
 std::mutex g_orphaned_buffer_data_mu;
 std::vector<std::vector<uint8_t>> g_orphaned_buffer_data;
+// BufferImpl objects parked by Destroy when external references were
+// outstanding. Freeing them would cause a use-after-free if a late
+// DecreaseExternalReferenceCount dereferences the impl. They are small
+// (~200 bytes each) and released at process exit.
+std::vector<BufferImpl *> g_orphaned_buffer_impls;
 
 // Host-side bytecode the executable carries. Each `HostInstruction` names a
 // recognized stablehlo op kind plus the SSA indices it reads/writes. The
@@ -1147,6 +1152,75 @@ size_t elementCount(const std::vector<int64_t> &dims) {
   return n;
 }
 
+// XLA-compatible scalar helpers for the host interpreter.
+// XLA's maximum/minimum propagate NaN and treat -0.0 < +0.0; std::max/min
+// are operand-order dependent for NaN and ignore signed zero.
+static float xlaMaxF32(float a, float b) {
+  if (std::isnan(a)) return a;
+  if (std::isnan(b)) return b;
+  if (a == 0.0f && b == 0.0f)
+    return std::signbit(a) ? b : a;  // -0.0 < +0.0
+  return a > b ? a : b;
+}
+
+static float xlaMinF32(float a, float b) {
+  if (std::isnan(a)) return a;
+  if (std::isnan(b)) return b;
+  if (a == 0.0f && b == 0.0f)
+    return std::signbit(a) ? a : b;  // -0.0 wins for min
+  return a < b ? a : b;
+}
+
+static double xlaMaxF64(double a, double b) {
+  if (std::isnan(a)) return a;
+  if (std::isnan(b)) return b;
+  if (a == 0.0 && b == 0.0)
+    return std::signbit(a) ? b : a;
+  return a > b ? a : b;
+}
+
+static double xlaMinF64(double a, double b) {
+  if (std::isnan(a)) return a;
+  if (std::isnan(b)) return b;
+  if (a == 0.0 && b == 0.0)
+    return std::signbit(a) ? a : b;
+  return a < b ? a : b;
+}
+
+// XLA's sign: NaN propagates, -0.0 maps to -0.0, +0.0 maps to +0.0.
+static float xlaSignF32(float x) {
+  if (std::isnan(x)) return x;
+  if (x == 0.0f) return x;  // preserves -0.0
+  return x > 0.0f ? 1.0f : -1.0f;
+}
+
+static double xlaSignF64(double x) {
+  if (std::isnan(x)) return x;
+  if (x == 0.0) return x;
+  return x > 0.0 ? 1.0 : -1.0;
+}
+
+// Explicit ties-to-even rounding, independent of the process FP rounding
+// mode (std::nearbyint honors the caller's rounding mode).
+static float roundTiesEvenF32(float x) {
+  if (!std::isfinite(x)) return x;
+  float r = std::floor(x);
+  float diff = x - r;
+  if (diff > 0.5f) return r + 1.0f;
+  if (diff < 0.5f) return r;
+  // Exactly halfway: round to even.
+  return std::fmod(r, 2.0f) == 0.0f ? r : r + 1.0f;
+}
+
+static double roundTiesEvenF64(double x) {
+  if (!std::isfinite(x)) return x;
+  double r = std::floor(x);
+  double diff = x - r;
+  if (diff > 0.5) return r + 1.0;
+  if (diff < 0.5) return r;
+  return std::fmod(r, 2.0) == 0.0 ? r : r + 1.0;
+}
+
 PJRT_Buffer *makeBuffer(ClientImpl *client, std::vector<int64_t> dims,
                         PJRT_Buffer_Type type, std::vector<uint8_t> data) {
   auto *impl = new BufferImpl();
@@ -1268,10 +1342,25 @@ PJRT_Error *pjrt_buffer_destroy(PJRT_Buffer_Destroy_Args *args) {
   // come first), but the raw bytes may still be pointed at by NumPy /
   // DLPack users — park them until process exit rather than leave them
   // dangling.
+  //
+  // CRITICAL: do NOT delete `impl` while external references remain. A
+  // later DecreaseExternalReferenceCount on this buffer would dereference
+  // the freed impl (use-after-free). Instead, park both the data and the
+  // impl until process exit. The impl is small (~200 bytes); leaking it
+  // in this contract-violation case is safer than a UAF.
   if (impl->external_refs.load() > 0) {
-    TRACE("Buffer_Destroy with outstanding external references — parking data");
+    TRACE("Buffer_Destroy with outstanding external references — parking data and impl");
     std::lock_guard<std::mutex> lk(g_orphaned_buffer_data_mu);
-    g_orphaned_buffer_data.push_back(std::move(impl->data));
+    // Only move the data if it has not already been released by Delete /
+    // Decrease (data_released guards against a double release racing with
+    // this move).
+    if (!impl->data_released.load()) {
+      impl->data_released.store(true);
+      g_orphaned_buffer_data.push_back(std::move(impl->data));
+    }
+    g_orphaned_buffer_impls.push_back(impl);
+    delete args->buffer;
+    return nullptr;
   }
   delete impl;
   delete args->buffer;
@@ -1722,10 +1811,14 @@ std::vector<mlir::Value> collectRegionCaptures(mlir::Region &region) {
 // map at the call's result Values. Returns "" on success. This is shared
 // between the top-level @main walker and lowerRegion so func.call works
 // inside while/case/reduce bodies too.
+// `depth` bounds recursive inlining: a recursive func.call cycle would
+// otherwise recurse until stack exhaustion instead of producing a typed
+// error.
 std::string inlineFuncCall(mlir::func::CallOp call,
                            llvm::DenseMap<mlir::Value, int> &localSsa,
                            const std::string &fname,
-                           ProgramFragment &program);
+                           ProgramFragment &program,
+                           int depth = 0);
 
 // Like lowerRegion but also accepts implicit captures: the region may
 // reference outer SSA values. Captures get pre-bound to inner SSA slots
@@ -1826,7 +1919,14 @@ std::string lowerRegionWithCaptures(
 std::string inlineFuncCall(mlir::func::CallOp call,
                            llvm::DenseMap<mlir::Value, int> &localSsa,
                            const std::string &fname,
-                           ProgramFragment &program) {
+                           ProgramFragment &program,
+                           int depth) {
+  // Bound recursive inlining: a func.call cycle (direct or mutual
+  // recursion) would otherwise recurse until stack exhaustion.
+  if (depth > 64)
+    return "@" + fname + ": func.call inlining depth exceeds 64 (recursive "
+           "or mutually recursive functions are not supported) at " +
+           locString(call.getOperation());
   // Walk up to the enclosing module to look up the callee by symbol.
   mlir::Operation *parent = call.getOperation();
   while (parent && !mlir::isa<mlir::ModuleOp>(parent))
@@ -1862,7 +1962,8 @@ std::string inlineFuncCall(mlir::func::CallOp call,
     if (mlir::isa<mlir::func::ReturnOp>(&cop)) { term = &cop; break; }
     if (auto nested = mlir::dyn_cast<mlir::func::CallOp>(&cop)) {
       if (auto e = inlineFuncCall(nested, calleeSsa,
-                                  callee.getName().str(), program);
+                                  callee.getName().str(), program,
+                                  depth + 1);
           !e.empty()) return e;
       continue;
     }
@@ -3992,6 +4093,11 @@ std::string lowerOp(mlir::Operation &op,
                ") at " + locString(&op);
       strides.assign(r.begin(), r.end());
     }
+    for (int64_t i = 0; i < S; ++i)
+      if (strides[i] < 1)
+        return "@" + funcName + ": 'stablehlo.convolution' window_strides["
+               + std::to_string(i) + "] = " + std::to_string(strides[i])
+               + " must be >= 1 at " + locString(&op);
     // Reject anything we don't support in v1.
     auto rejectIfNonDefault = [&](const char *attr,
                                   int64_t default_v) -> std::string {
@@ -4067,7 +4173,11 @@ std::string lowerOp(mlir::Operation &op,
       int64_t k_size = kr_dims[k_sp[i]];
       int64_t out_size = result_dims[out_sp[i]];
       int64_t padded = in_size + conv_pad_low[i] + conv_pad_high[i];
-      int64_t expected = (padded - k_size) / strides[i] + 1;
+      // When padded < k_size the window never fits: the extent is 0, not
+      // what C++ truncating division would give ((padded-k_size)/strides+1
+      // could be 1 for padded=1, k_size=3, stride=3).
+      int64_t expected =
+          padded < k_size ? 0 : (padded - k_size) / strides[i] + 1;
       if (out_size != expected)
         return "@" + funcName + ": 'stablehlo.convolution' result spatial "
                "extent " + std::to_string(i) + " = " + std::to_string(out_size)
@@ -5154,10 +5264,10 @@ void execBinaryF32(const BufferImpl &a, const BufferImpl &b, BufferImpl &out,
     for (size_t i = 0; i < n; ++i) po[i] = pa[i] / pb[i];
     break;
   case HostOp::Maximum:
-    for (size_t i = 0; i < n; ++i) po[i] = std::max(pa[i], pb[i]);
+    for (size_t i = 0; i < n; ++i) po[i] = xlaMaxF32(pa[i], pb[i]);
     break;
   case HostOp::Minimum:
-    for (size_t i = 0; i < n; ++i) po[i] = std::min(pa[i], pb[i]);
+    for (size_t i = 0; i < n; ++i) po[i] = xlaMinF32(pa[i], pb[i]);
     break;
   case HostOp::Power:
     for (size_t i = 0; i < n; ++i) po[i] = std::pow(pa[i], pb[i]);
@@ -5226,12 +5336,12 @@ void execBinaryFloat(const BufferImpl &a, const BufferImpl &b,
     break;
   case HostOp::Maximum:
     execBinaryFloatGeneric(a, b, out, [](double x, double y) {
-      return std::max(x, y);
+      return xlaMaxF64(x, y);
     });
     break;
   case HostOp::Minimum:
     execBinaryFloatGeneric(a, b, out, [](double x, double y) {
-      return std::min(x, y);
+      return xlaMinF64(x, y);
     });
     break;
   case HostOp::Power:
@@ -5278,9 +5388,7 @@ void execUnaryFloat(const BufferImpl &a, BufferImpl &out, HostOp kind) {
     execUnaryFloatGeneric(a, out, [](double x) { return std::sqrt(x); });
     break;
   case HostOp::Sign:
-    execUnaryFloatGeneric(a, out, [](double x) {
-      return (x > 0.0) - (x < 0.0);
-    });
+    execUnaryFloatGeneric(a, out, [](double x) { return xlaSignF64(x); });
     break;
   case HostOp::Floor:
     execUnaryFloatGeneric(a, out, [](double x) { return std::floor(x); });
@@ -5315,7 +5423,7 @@ void execUnaryFloat(const BufferImpl &a, BufferImpl &out, HostOp kind) {
     break;
   case HostOp::RoundNearestEven:
     execUnaryFloatGeneric(a, out,
-                          [](double x) { return std::nearbyint(x); });
+                          [](double x) { return roundTiesEvenF64(x); });
     break;
   case HostOp::RoundNearestAfz:
     execUnaryFloatGeneric(a, out, [](double x) { return std::round(x); });
@@ -5416,7 +5524,7 @@ void execUnaryF32(const BufferImpl &a, BufferImpl &out, HostOp kind) {
     break;
   case HostOp::Sign:
     for (size_t i = 0; i < n; ++i)
-      po[i] = (pa[i] > 0.0f) - (pa[i] < 0.0f);
+      po[i] = xlaSignF32(pa[i]);
     break;
   case HostOp::Floor:
     for (size_t i = 0; i < n; ++i) po[i] = std::floor(pa[i]);
@@ -5451,7 +5559,7 @@ void execUnaryF32(const BufferImpl &a, BufferImpl &out, HostOp kind) {
     for (size_t i = 0; i < n; ++i) po[i] = std::erf(pa[i]);
     break;
   case HostOp::RoundNearestEven:
-    for (size_t i = 0; i < n; ++i) po[i] = std::nearbyint(pa[i]);
+    for (size_t i = 0; i < n; ++i) po[i] = roundTiesEvenF32(pa[i]);
     break;
   case HostOp::RoundNearestAfz:
     for (size_t i = 0; i < n; ++i) po[i] = std::round(pa[i]);
@@ -5918,6 +6026,10 @@ void execSortF32(const BufferImpl &input, BufferImpl &out, int64_t axis,
   int64_t L = dims[axis];
   // The "block size" for one full (kept-axes) iteration is L * inner.
   size_t block = (size_t)L * inner;
+  // Empty tensor (any dim is 0): nothing to sort, the copy above is the
+  // result. Guard against division by zero when block == 0.
+  if (block == 0 || n == 0)
+    return;
   size_t n_blocks = n / block;
   std::vector<float> buf((size_t)L);
   for (size_t b = 0; b < n_blocks; ++b) {
@@ -6060,8 +6172,8 @@ void execReduceWindowF32(const BufferImpl &input, const BufferImpl &init,
         switch (kind) {
         case HostOp::ReduceWindowAdd: acc = acc + v; break;
         case HostOp::ReduceWindowMul: acc = acc * v; break;
-        case HostOp::ReduceWindowMax: acc = std::max(acc, v); break;
-        case HostOp::ReduceWindowMin: acc = std::min(acc, v); break;
+        case HostOp::ReduceWindowMax: acc = xlaMaxF32(acc, v); break;
+        case HostOp::ReduceWindowMin: acc = xlaMinF32(acc, v); break;
         default: break;
         }
       }
@@ -6737,6 +6849,15 @@ void execReduceF32(const BufferImpl &input, const BufferImpl &init,
                    HostOp kind) {
   const auto &in_dims = input.dims;
   int64_t R = (int64_t)in_dims.size();
+  size_t n_out = elementCount(out.dims);
+  out.data.assign(n_out * sizeof(float), 0);
+  // Empty input (any dim is 0): every output is the init value.
+  if (elementCount(in_dims) == 0) {
+    float init_val = reinterpret_cast<const float *>(init.data.data())[0];
+    float *po = reinterpret_cast<float *>(out.data.data());
+    for (size_t i = 0; i < n_out; ++i) po[i] = init_val;
+    return;
+  }
   // Build is_reduce mask + per-axis lists of kept / reduced axis indices.
   std::vector<bool> is_reduce(R, false);
   for (int64_t d : reduce_dims) is_reduce[d] = true;
@@ -6746,8 +6867,6 @@ void execReduceF32(const BufferImpl &input, const BufferImpl &init,
 
   const float *pi = reinterpret_cast<const float *>(input.data.data());
   const float init_val = reinterpret_cast<const float *>(init.data.data())[0];
-  size_t n_out = elementCount(out.dims);
-  out.data.assign(n_out * sizeof(float), 0);
   float *po = reinterpret_cast<float *>(out.data.data());
 
   // Iterate output (kept-axis) positions, then for each one iterate the
@@ -6773,8 +6892,8 @@ void execReduceF32(const BufferImpl &input, const BufferImpl &init,
       switch (kind) {
       case HostOp::ReduceAdd: acc = acc + v; break;
       case HostOp::ReduceMul: acc = acc * v; break;
-      case HostOp::ReduceMax: acc = std::max(acc, v); break;
-      case HostOp::ReduceMin: acc = std::min(acc, v); break;
+      case HostOp::ReduceMax: acc = xlaMaxF32(acc, v); break;
+      case HostOp::ReduceMin: acc = xlaMinF32(acc, v); break;
       default: break;
       }
       // Increment red_idx; break out when it overflows.
@@ -6813,18 +6932,25 @@ void execReduceInt(const BufferImpl &input, const BufferImpl &init,
                    HostOp kind) {
   const auto &in_dims = input.dims;
   int64_t R = (int64_t)in_dims.size();
+  PJRT_Buffer_Type t = input.element_type;
+  size_t bpe = elementBytes(t);
+  size_t n_out = elementCount(out.dims);
+  out.data.assign(n_out * bpe, 0);
+  // Empty input (any dim is 0): every output is the init value.
+  if (elementCount(in_dims) == 0) {
+    uint64_t init_val = readIntBits(init.data.data(), 0, t);
+    for (size_t i = 0; i < n_out; ++i)
+      writeIntBits(out.data.data(), i, init_val, t);
+    return;
+  }
   std::vector<bool> is_reduce(R, false);
   for (int64_t d : reduce_dims) is_reduce[d] = true;
   std::vector<int64_t> kept_axes, red_axes;
   for (int64_t i = 0; i < R; ++i)
     (is_reduce[i] ? red_axes : kept_axes).push_back(i);
 
-  PJRT_Buffer_Type t = input.element_type;
   bool is_signed = (t == PJRT_Buffer_Type_S8 || t == PJRT_Buffer_Type_S16 ||
                     t == PJRT_Buffer_Type_S32 || t == PJRT_Buffer_Type_S64);
-  size_t bpe = elementBytes(t);
-  size_t n_out = elementCount(out.dims);
-  out.data.assign(n_out * bpe, 0);
 
   auto laneMax = [&](uint64_t a, uint64_t b) -> uint64_t {
     if (is_signed) return (int64_t)a > (int64_t)b ? a : b;
@@ -7893,15 +8019,39 @@ std::string runProgram(const ProgramFragment &program,
       result->data.assign(n * bpe, 0);
       bool lo_scalar = lo.dims.empty();
       bool hi_scalar = hi.dims.empty();
-      for (size_t i = 0; i < n; ++i) {
-        double lov = readAsDouble(lo.data.data(), lo_scalar ? 0 : i,
-                                  lo.element_type);
-        double hiv = readAsDouble(hi.data.data(), hi_scalar ? 0 : i,
-                                  hi.element_type);
-        double v   = readAsDouble(xv.data.data(), i, xv.element_type);
-        if (v < lov) v = lov;
-        if (v > hiv) v = hiv;
-        writeFromDouble(result->data.data(), i, v, result->element_type);
+      if (isIntegerLike(result->element_type)) {
+        // Integer clamp: compare natively to avoid double round-trip
+        // precision loss above 2^53.
+        PJRT_Buffer_Type t = result->element_type;
+        bool is_signed = (t == PJRT_Buffer_Type_S8 || t == PJRT_Buffer_Type_S16 ||
+                          t == PJRT_Buffer_Type_S32 || t == PJRT_Buffer_Type_S64);
+        for (size_t i = 0; i < n; ++i) {
+          uint64_t lov = readIntBits(lo.data.data(), lo_scalar ? 0 : i, lo.element_type);
+          uint64_t hiv = readIntBits(hi.data.data(), hi_scalar ? 0 : i, hi.element_type);
+          uint64_t v   = readIntBits(xv.data.data(), i, xv.element_type);
+          bool lt, gt;
+          if (is_signed) {
+            lt = (int64_t)v < (int64_t)lov;
+            gt = (int64_t)v > (int64_t)hiv;
+          } else {
+            lt = v < lov;
+            gt = v > hiv;
+          }
+          if (lt) v = lov;
+          if (gt) v = hiv;
+          writeIntBits(result->data.data(), i, v, t);
+        }
+      } else {
+        for (size_t i = 0; i < n; ++i) {
+          double lov = readAsDouble(lo.data.data(), lo_scalar ? 0 : i,
+                                    lo.element_type);
+          double hiv = readAsDouble(hi.data.data(), hi_scalar ? 0 : i,
+                                    hi.element_type);
+          double v   = readAsDouble(xv.data.data(), i, xv.element_type);
+          if (v < lov) v = lov;
+          if (v > hiv) v = hiv;
+          writeFromDouble(result->data.data(), i, v, result->element_type);
+        }
       }
       break;
     }

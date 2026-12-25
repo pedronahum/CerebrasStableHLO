@@ -157,24 +157,39 @@ int runSubprocess(const std::vector<std::string> &argv, std::string &log) {
   int status = 0;
   bool exited = false;
   bool timedOut = false;
+  // Cap the log so a noisy child cannot grow it without bound.
+  const size_t kMaxLogBytes = 16 * 1024 * 1024;
   while (true) {
-    ssize_t n = ::read(outFd[0], buf, sizeof(buf));
-    if (n > 0) {
-      log.append(buf, (size_t)n);
-      continue;
-    }
-    pid_t r = ::waitpid(pid, &status, WNOHANG);
-    if (r == pid) { exited = true; break; }
-    if (r < 0) {
-      log += "waitpid() failed\n";
-      ::close(outFd[0]);
-      return -1;
-    }
+    // Check the deadline on EVERY iteration, even when data arrives
+    // continuously — a noisy child must not be able to postpone the
+    // timeout forever.
     if (deadline > 0 && nowSeconds() >= deadline) {
       timedOut = true;
       break;
     }
-    ::usleep(10000);  // no data / still running: poll at 100 Hz
+    ssize_t n = ::read(outFd[0], buf, sizeof(buf));
+    if (n > 0) {
+      if (log.size() < kMaxLogBytes) {
+        size_t room = kMaxLogBytes - log.size();
+        log.append(buf, std::min((size_t)n, room));
+      }
+      // Fall through to waitpid + sleep so the child is reaped promptly
+      // and the deadline is re-checked, instead of `continue` which
+      // skipped both.
+    }
+    pid_t r;
+    do {
+      r = ::waitpid(pid, &status, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+    if (r == pid) { exited = true; break; }
+    if (r < 0) {
+      log += "waitpid() failed\n";
+      ::kill(pid, SIGKILL);
+      ::waitpid(pid, &status, 0);
+      ::close(outFd[0]);
+      return -1;
+    }
+    ::usleep(10000);  // poll at 100 Hz
   }
   // Drain anything left in the pipe.
   ssize_t n;
@@ -549,6 +564,15 @@ bool parseBufferList(const std::string &json, const std::string &key,
     BufferSpec b;
     b.name = findJsonString(obj, "name");
     b.hostDtype = findJsonString(obj, "dtype");
+    // Validate the buffer name: it is concatenated into cache/work-dir
+    // paths, so it must not contain path separators or traversal sequences.
+    if (b.name.empty() || b.name.find('/') != std::string::npos ||
+        b.name.find('\\') != std::string::npos ||
+        b.name.find("..") != std::string::npos) {
+      err = "manifest buffer name '" + b.name +
+            "' is empty or contains path separators / '..'";
+      return false;
+    }
     // Parse shape = [ ... ]
     {
       size_t s = obj.find("\"shape\"");
@@ -560,7 +584,25 @@ bool parseBufferList(const std::string &json, const std::string &key,
         std::string num;
         while (std::getline(ss, num, ',')) {
           num = trim(num);
-          if (!num.empty()) b.shape.push_back(std::stoll(num));
+          if (num.empty()) continue;
+          // Safe parsing: std::stoll throws on invalid input, which would
+          // escape the C-API boundary as an uncaught exception.
+          try {
+            size_t pos = 0;
+            int64_t v = std::stoll(num, &pos);
+            if (pos != num.size()) {
+              err = "manifest shape value '" + num + "' is not a valid integer";
+              return false;
+            }
+            if (v < 0) {
+              err = "manifest shape value " + std::to_string(v) + " is negative";
+              return false;
+            }
+            b.shape.push_back(v);
+          } catch (const std::exception &) {
+            err = "manifest shape value '" + num + "' is not a valid integer";
+            return false;
+          }
         }
       }
     }
@@ -576,7 +618,19 @@ bool parseBufferList(const std::string &json, const std::string &key,
         std::vector<int> coords;
         while (std::getline(ss, num, ',')) {
           num = trim(num);
-          if (!num.empty()) coords.push_back(std::stoi(num));
+          if (num.empty()) continue;
+          try {
+            size_t pos = 0;
+            int v = std::stoi(num, &pos);
+            if (pos != num.size()) {
+              err = "manifest pe value '" + num + "' is not a valid integer";
+              return false;
+            }
+            coords.push_back(v);
+          } catch (const std::exception &) {
+            err = "manifest pe value '" + num + "' is not a valid integer";
+            return false;
+          }
         }
         if (coords.size() == 2) { b.pe_x = coords[0]; b.pe_y = coords[1]; }
       }
@@ -1319,6 +1373,11 @@ static void memoStore(const std::string &mode, const Artifact &art,
 
 /// runOnServer's result when no server answered (the caller falls back).
 static const int kServerUnavailable = -1000;
+/// runOnServer's result when the server accepted the request but did not
+/// reply in time. The server-side child may still be running and writing
+/// to the work directories, so the caller must NOT fall back to a direct
+/// run with the same directories.
+static const int kServerTimeout = -1001;
 
 static std::string jsonQuote(const std::string &v) {
   std::string o = "\"";
@@ -1392,18 +1451,28 @@ static int runOnServer(const std::string &where,
     if (n <= 0) { ::close(fd); return kServerUnavailable; }
     off += (size_t)n;
   }
+  // The request was fully sent: the server has accepted it. From here on,
+  // a missing/timed-out reply means the server-side child may still be
+  // running — report kServerTimeout so the caller does not fall back to a
+  // direct run with the same work directories.
   std::string reply;
   char buf[4096];
   ssize_t n;
+  const size_t kMaxReplyBytes = 16 * 1024 * 1024;
   while ((n = ::recv(fd, buf, sizeof buf, 0)) > 0) {
+    if (reply.size() + (size_t)n > kMaxReplyBytes) {
+      ::close(fd);
+      return kServerTimeout;
+    }
     reply.append(buf, (size_t)n);
     if (reply.find('\n') != std::string::npos) break;
   }
   ::close(fd);
   // Lima's port forwarder accepts even with nothing behind it: an empty
-  // answer means no server.
+  // answer before any request was sent means no server. But we already
+  // sent the request above, so an empty answer now means timeout.
   size_t p = reply.find("\"rc\":");
-  if (p == std::string::npos) return kServerUnavailable;
+  if (p == std::string::npos) return kServerTimeout;
   int rc = std::atoi(reply.c_str() + p + 5);
   if (rc != 0) {
     size_t l = reply.find("\"log\":");
@@ -1672,6 +1741,15 @@ std::string execute(const Artifact &art,
     }
     rc = runOnServer(server, argv, log);
   }
+  if (rc == kServerTimeout) {
+    // The server accepted the request but did not reply in time. Its
+    // child may still be running and writing to workDir/inputDir/
+    // outputDir — falling back to a direct run with the same directories
+    // would race. Report the timeout instead.
+    return "simulator: server timeout (the server accepted the execute but "
+           "did not reply; its child may still be running — check the VM "
+           "before retrying):\n" + log;
+  }
   if (rc == kServerUnavailable || rc == -1) {
     log.clear();
     rc = runSubprocess(
@@ -1688,11 +1766,12 @@ std::string execute(const Artifact &art,
   const double tRan = nowSeconds();
   if (rc != 0)
     return "simulator: run failed (exit " + std::to_string(rc) + "):\n" + log;
-  if (!memoKey.empty())
-    memoStore(memoMode, art, memoKey, outputDir);
-
+  // Read and validate outputs BEFORE publishing the memo entry: a
+  // truncated or corrupt output must not become a persistent memo hit.
   if (auto e = readOutputs(art, outputDir, outputs); !e.empty())
     return e;
+  if (!memoKey.empty())
+    memoStore(memoMode, art, memoKey, outputDir);
   if (timing) {
     std::string py = "null";
     if (std::ifstream tf{timingJson}) {

@@ -20,6 +20,13 @@ for t in pjrt_jax_simulator pjrt_simulator_types backward_pass transformer_block
   echo "$t rc=$rc $(tail -1 "$logs/$t.log" | cut -c1-80)"
   [ "$rc" -eq 0 ] || failed=1
 done
+# Flax probe (31 cases: Linen + NNX) — a probe script, not a *_test.py file.
+if [ ! -f "test/flax_probe.py" ]; then echo "flax_probe MISSING"; failed=1; else
+  .venv/bin/python test/flax_probe.py > "$logs/flax_probe.log" 2>&1
+  rc=$?
+  echo "flax_probe rc=$rc $(tail -1 "$logs/flax_probe.log" | cut -c1-80)"
+  [ "$rc" -eq 0 ] || failed=1
+fi
 if [ "$failed" -ne 0 ]; then
   echo "regress.sh: FAILURES — see $logs"
   exit 1

@@ -1,0 +1,75 @@
+# CI: lit suite + host-interpreter Python tests (no Lima VM required).
+# Simulator tests need the cs_sdk Lima VM and run manually via
+# tools/tlaloc_lane/regress.sh — see ONBOARDING.md.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lit:
+    # The lit suite needs Homebrew LLVM/MLIR 22 and the CerebrasHLO sibling
+    # checkout. Runs on a self-hosted macOS runner with those preinstalled.
+    runs-on: [self-hosted, macOS, arm64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: CerebrasStableHLO
+      - uses: actions/checkout@v4
+        with:
+          repository: pedronahum/CerebrasHLO
+          path: CerebrasHLO
+      - name: Configure
+        working-directory: CerebrasStableHLO
+        run: |
+          cmake -G Ninja -B build \
+            -DMLIR_DIR=/opt/homebrew/opt/llvm/lib/cmake/mlir \
+            -DLLVM_DIR=/opt/homebrew/opt/llvm/lib/cmake/llvm
+      - name: Build
+        working-directory: CerebrasStableHLO
+        run: cmake --build build
+      - name: Lit suite
+        working-directory: CerebrasStableHLO
+        run: cmake --build build --target check-cerebrasstablehlo
+
+  host-python:
+    # Host-interpreter Python suites: no Lima VM needed.
+    runs-on: [self-hosted, macOS, arm64]
+    needs: lit
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: CerebrasStableHLO
+      - uses: actions/checkout@v4
+        with:
+          repository: pedronahum/CerebrasHLO
+          path: CerebrasHLO
+      - name: Configure + Build
+        working-directory: CerebrasStableHLO
+        run: |
+          cmake -G Ninja -B build \
+            -DMLIR_DIR=/opt/homebrew/opt/llvm/lib/cmake/mlir \
+            -DLLVM_DIR=/opt/homebrew/opt/llvm/lib/cmake/llvm
+          cmake --build build
+      - name: Set up Python
+        working-directory: CerebrasStableHLO
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -e 'python/[test]'
+      - name: Host-interpreter suites
+        working-directory: CerebrasStableHLO
+        run: |
+          set -e
+          for t in pjrt_smoke pjrt_compile pjrt_elementwise pjrt_roundtrip \
+                   pjrt_jax pjrt_jax_coverage pjrt_integer_semantics \
+                   pjrt_buffer_lifetime pjrt_jax_training pjrt_jax_transformer; do
+            echo "=== $t ==="
+            env -u CEREBRASSTABLEHLO_BACKEND .venv/bin/python "test/${t}_test.py"
+          done
