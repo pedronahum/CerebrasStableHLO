@@ -9969,6 +9969,33 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
                   384, 512})
       if (p <= maxRanks)
         cands.push_back(p);
+  // CEREBRASSTABLEHLO_SPMD_LINK_TRY selects which link candidate each
+  // link-decided group uses. A single integer k keeps the legacy meaning
+  // (every group picks its k-th candidate); a comma-separated list
+  // "k0,k1,..." gives per-group picks — the i-th link-decided group (in
+  // search order) uses element i, groups beyond the list repeat the last
+  // element — so a retry can move only the group cslc refused instead of
+  // moving every group at once (KNOWN_ISSUES §1).
+  // These live in the enclosing scope (not function-local statics inside
+  // searchGroup) so they reset for each translation pass but persist across
+  // searchGroup calls within one pass. Function-local statics would leak
+  // the counter and the cached env value across separate translations in
+  // one process (e.g. multiple PJRT compile requests).
+  const std::vector<int> linkPicks = [] {
+    std::vector<int> v;
+    if (const char *t = std::getenv("CEREBRASSTABLEHLO_SPMD_LINK_TRY")) {
+      std::string s(t);
+      size_t start = 0;
+      while (true) {
+        size_t comma = s.find(',', start);
+        v.push_back(std::max(0, std::atoi(s.c_str() + start)));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+      }
+    }
+    return v;
+  }();
+  unsigned linkGroupCounter = 0;  // link-decided groups seen this pass
   // The smallest group computing results `idx` whose ranks each fit; null
   // (and why in `spErr`) when none does.
   auto searchGroup = [&](const std::vector<unsigned> &idx,
@@ -10026,27 +10053,7 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
                        return a.hi < b.hi;
                      });
     // CEREBRASSTABLEHLO_SPMD_LINK_TRY selects which link candidate each
-    // link-decided group uses. A single integer k keeps the legacy meaning
-    // (every group picks its k-th candidate); a comma-separated list
-    // "k0,k1,..." gives per-group picks — the i-th link-decided group (in
-    // search order) uses element i, groups beyond the list repeat the last
-    // element — so a retry can move only the group cslc refused instead of
-    // moving every group at once (KNOWN_ISSUES §1).
-    static const std::vector<int> linkPicks = [] {
-      std::vector<int> v;
-      if (const char *t = std::getenv("CEREBRASSTABLEHLO_SPMD_LINK_TRY")) {
-        std::string s(t);
-        size_t start = 0;
-        while (true) {
-          size_t comma = s.find(',', start);
-          v.push_back(std::max(0, std::atoi(s.c_str() + start)));
-          if (comma == std::string::npos) break;
-          start = comma + 1;
-        }
-      }
-      return v;
-    }();
-    static unsigned linkGroupCounter = 0;  // link-decided groups seen this run
+    // link-decided group uses (parsed in the enclosing scope; see there).
     size_t pick = 0;
     if (!linkPicks.empty()) {
       if (linkPicks.size() == 1)

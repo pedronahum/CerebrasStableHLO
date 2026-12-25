@@ -50,11 +50,13 @@ def main() -> int:
     cpu = jax.devices("cpu")[0]
     only = set(sys.argv[1:])
     failures = 0
+    executed = set()
 
     def check(name, ranks, fn, *args, rtol=1e-5, text=None):
         nonlocal failures
         if only and name not in only:
             return
+        executed.add(name)
         os.environ["CEREBRASSTABLEHLO_SPMD_RANKS"] = str(ranks)
         try:
             if text is not None:
@@ -233,6 +235,16 @@ def main() -> int:
               a, b, left_side=True, lower=True),
           lower_unit(16) + 3.0 * np.eye(16, dtype=np.float32), f32(16, 4),
           rtol=1e-4)
+
+    # Fail if any requested name was not executed (typo in the filter).
+    missing = only - executed
+    if missing:
+        print(f"BAD: requested but not executed: {sorted(missing)}")
+        failures += 1
+    # Fail if a filter was given but zero tests matched.
+    if only and not executed:
+        print("BAD: filter matched zero tests")
+        failures += 1
 
     print("ALL OK" if failures == 0 else f"{failures} BAD")
     return 0 if failures == 0 else 1
