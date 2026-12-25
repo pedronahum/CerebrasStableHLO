@@ -10244,6 +10244,9 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
                      });
     // CEREBRASSTABLEHLO_SPMD_LINK_TRY selects which link candidate each
     // link-decided group uses (parsed in the enclosing scope; see there).
+    // linkGroupCounter counts only groups that actually selected a
+    // candidate — a failed search (pick >= linkCands.size()) must not
+    // advance it, or the next group would skip a link pick.
     size_t pick = 0;
     if (!linkPicks.empty()) {
       if (linkPicks.size() == 1)
@@ -10252,15 +10255,16 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
         pick = (size_t)linkPicks[std::min(linkGroupCounter,
                                          (unsigned)linkPicks.size() - 1)];
     }
-    ++linkGroupCounter;
     if (pick >= linkCands.size()) {
       if (!linkCands.empty())
-        spErr = "link group " + std::to_string(linkGroupCounter - 1) + ": none of the " +
+        spErr = "link group " + std::to_string(linkGroupCounter) + ": none of the " +
                 std::to_string(linkCands.size()) +
                 " group sizes left to cslc's link fits (pick " +
                 std::to_string(pick) + ")";
       return nullptr;
     }
+    // Only count this group after a candidate is confirmed selected.
+    unsigned thisGroup = linkGroupCounter++;
     const LinkCand &c = linkCands[pick];
     gRepWords = c.rw;
     auto q = std::make_unique<PeGen>(ps, c.P);
@@ -10273,7 +10277,7 @@ mlir::LogicalResult lowerGeneric(mlir::ModuleOp module,
                  << " needs " << c.lo << " to " << c.hi << " bytes on each of "
                  << c.P << " ranks; cslc's link decides (candidate "
                  << pick + 1 << " of " << linkCands.size() << ", link group "
-                 << linkGroupCounter - 1 << ")\n";
+                 << thisGroup << ")\n";
     return q;
   };
 

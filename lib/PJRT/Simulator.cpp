@@ -360,15 +360,25 @@ std::string cslcCacheRoot(const std::string &buildRoot) {
 /// Failures are NOT memoized: an SDK directory that is briefly unreadable
 /// must not pin a wrong identity for the process lifetime, and stat errors
 /// are surfaced in the identity string rather than silently hashing as 0.
+/// The memo key includes the directory's own mtime: swapping SDK .sif
+/// files updates the directory mtime, so a long-lived process (e.g. the
+/// simulator server) sees the new identity instead of a stale memoized one.
 std::string sdkIdentity(const std::string &repoParent) {
   static std::mutex mu;
-  static std::map<std::string, std::string> memo;
+  static std::map<std::string, std::pair<long long, std::string>> memo;
   const char *e = std::getenv("CEREBRASSTABLEHLO_SDK_DIR");
   std::string dir = e && *e ? std::string(e) : repoParent + "/cerebras/sdk";
+  // Cheap freshness check: the directory's own mtime changes when .sif
+  // files are added, removed or renamed (an SDK swap).
+  std::error_code dec;
+  long long dirMtime =
+      (long long)fs::last_write_time(dir, dec).time_since_epoch().count();
+  if (dec) dirMtime = -1;  // unreadable — fall through to full scan
   {
     std::lock_guard<std::mutex> lock(mu);
     auto it = memo.find(dir);
-    if (it != memo.end()) return it->second;
+    if (it != memo.end() && it->second.first == dirMtime)
+      return it->second.second;
   }
   std::vector<std::string> parts;
   std::error_code ec;
@@ -388,7 +398,8 @@ std::string sdkIdentity(const std::string &repoParent) {
   std::string id;
   for (auto &p : parts) id += p + ";";
   std::lock_guard<std::mutex> lock(mu);
-  return memo[dir] = id;
+  memo[dir] = {dirMtime, id};
+  return id;
 }
 
 /// The content key of one cslc compile: every .csl source the translator

@@ -14,12 +14,15 @@ regress is in flight — the age threshold is the only protection for a
 running process's fresh directories.
 
 usage: prune_sim_workdirs.py [--build-root DIR] [--days N] [--memo-days N]
-                             [--apply]
+                             [--cache-days N] [--apply]
   --build-root  simulator build root (default: <repo>/build)
   --days        age threshold in days for build/sim work dirs (default 1;
                 0 disables)
   --memo-days   age threshold in days for cslc_cache/memo entries
                 (default 7; 0 disables)
+  --cache-days  age threshold in days for cslc_cache content-hash entries
+                and meta/ sidecars (default 7; 0 disables). Pruning these
+                only causes cache misses on the next compile — safe.
 """
 import argparse
 import os
@@ -100,6 +103,7 @@ def main():
     ap.add_argument("--build-root", default=os.path.join(repo, "build"))
     ap.add_argument("--days", type=float, default=1.0)
     ap.add_argument("--memo-days", type=float, default=7.0)
+    ap.add_argument("--cache-days", type=float, default=7.0)
     ap.add_argument("--apply", action="store_true")
     args = ap.parse_args()
 
@@ -163,6 +167,39 @@ def main():
         cutoff = now - args.memo_days * 86400
         _, freed = prune(cands, cutoff, args.apply,
                          f"cslc_cache/memo entries older than {args.memo_days}d")
+        total_freed += freed
+
+    if args.cache_days > 0:
+        cache = os.path.join(build_root, "cslc_cache")
+        cands = []
+        if os.path.isdir(cache) and not os.path.islink(cache) \
+                and _contained(cache):
+            for name in sorted(os.listdir(cache)):
+                p = os.path.join(cache, name)
+                if not os.path.isdir(p) or os.path.islink(p) \
+                        or not _contained(p):
+                    continue
+                # Content-hash entries: 64-char hex directory names.
+                # These are cached compile outputs keyed by content hash;
+                # pruning only causes a cache miss on the next compile.
+                if len(name) == 64 and all(c in "0123456789abcdef"
+                                           for c in name):
+                    cands.append((p, "cache"))
+                # meta/ sidecars: keyed by their own content hash.
+                elif name == "meta":
+                    for n2 in sorted(os.listdir(p)):
+                        p2 = os.path.join(p, n2)
+                        if os.path.isdir(p2) and not os.path.islink(p2) \
+                                and _contained(p2) \
+                                and not n2.startswith(".tmp"):
+                            cands.append((p2, "meta"))
+        paths = {p for p, _ in cands}
+        cands = [(p, k) for p, k in cands
+                 if not has_candidate_ancestor(p, paths)]
+        cutoff = now - args.cache_days * 86400
+        _, freed = prune(cands, cutoff, args.apply,
+                         f"cslc_cache content-hash + meta entries older than "
+                         f"{args.cache_days}d")
         total_freed += freed
 
     print(f"total: {total_freed / 2**20:.1f} MiB"
