@@ -28,11 +28,9 @@ jobs:
           repository: pedronahum/CerebrasHLO
           path: CerebrasHLO
           # Pin to a known-compatible revision; update when CerebrasHLO
-          # changes require a matching StableHLO update.
+          # changes require a matching StableHLO update. Public repo: no
+          # token needed.
           ref: 90a24ebb35c120557eacaf92859d48038941738b
-          # For private repos, configure a read-only PAT as the
-          # CEREBRASHLO_CHECKOUT_TOKEN secret in the repo settings.
-          token: ${{ secrets.CEREBRASHLO_CHECKOUT_TOKEN }}
       - name: Preflight
         run: |
           set -e
@@ -73,7 +71,6 @@ jobs:
           repository: pedronahum/CerebrasHLO
           path: CerebrasHLO
           ref: 90a24ebb35c120557eacaf92859d48038941738b
-          token: ${{ secrets.CEREBRASHLO_CHECKOUT_TOKEN }}
       - name: Preflight
         run: |
           set -e
