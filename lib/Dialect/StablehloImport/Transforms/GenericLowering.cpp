@@ -9888,6 +9888,28 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err,
       rest = rest.substr(callEnd + 3);
     }
     code = fixed;
+
+    // Recompute fifoWords from surviving pipelined calls. The post-pass
+    // may have cleared every pipe flag; leaving fifoWords > 0 would still
+    // emit the pipelined helper code and allocate the xgq FIFO, wasting
+    // PE memory (and potentially causing a link OOM on tight regions).
+    {
+      bool anyPipe = false;
+      llvm::StringRef scan(code);
+      while (true) {
+        size_t a = scan.find("sh_rot@@PE@@(");
+        if (a == llvm::StringRef::npos) break;
+        size_t ce = scan.find(");\n", a);
+        if (ce == llvm::StringRef::npos) break;
+        std::string c = scan.substr(a, ce - a + 3).str();
+        if (parseRotArgs(c).second) {
+          anyPipe = true;
+        }
+        scan = scan.substr(ce + 3);
+      }
+      if (!anyPipe)
+        fifoWords = 0;
+    }
   }
 
   code = hdr + symInit + code;

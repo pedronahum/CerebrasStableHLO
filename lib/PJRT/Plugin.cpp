@@ -3692,6 +3692,24 @@ std::string lowerOp(mlir::Operation &op,
                        term->getNumOperands() == 1 &&
                        term->getOperand(0) == inner_only->getResult(0);
     if (simple_body) {
+      // Verify the compare reads the block arguments in order (a, b).
+      // A reversed compare (LT %b, %a) means a > b, i.e. descending —
+      // treating it as ascending would silently sort the wrong way.
+      if (inner_only->getNumOperands() != 2 ||
+          inner_only->getOperand(0) != body.getArgument(0) ||
+          inner_only->getOperand(1) != body.getArgument(1))
+        simple_body = false;
+      // TOTALORDER has different NaN/signed-zero semantics than the
+      // native comparison std::sort uses — fall through to the generic
+      // body-execution path for those.
+      if (simple_body) {
+        if (auto ctAttr = inner_only->getAttrOfType<mlir::StringAttr>(
+                "compare_type"))
+          if (ctAttr.getValue() == "TOTALORDER")
+            simple_body = false;
+      }
+    }
+    if (simple_body) {
       auto dirAttr = inner_only->getAttrOfType<mlir::StringAttr>(
           "comparison_direction");
       if (!dirAttr)
