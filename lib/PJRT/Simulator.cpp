@@ -1457,7 +1457,7 @@ static int runOnServer(const std::string &where,
   // direct run with the same work directories.
   std::string reply;
   char buf[4096];
-  ssize_t n;
+  ssize_t n = 0;
   const size_t kMaxReplyBytes = 16 * 1024 * 1024;
   while ((n = ::recv(fd, buf, sizeof buf, 0)) > 0) {
     if (reply.size() + (size_t)n > kMaxReplyBytes) {
@@ -1468,9 +1468,18 @@ static int runOnServer(const std::string &where,
     if (reply.find('\n') != std::string::npos) break;
   }
   ::close(fd);
-  // Lima's port forwarder accepts even with nothing behind it: an empty
-  // answer before any request was sent means no server. But we already
-  // sent the request above, so an empty answer now means timeout.
+  // Distinguish "no server behind the port forwarder" from "server
+  // accepted but timed out":
+  // - recv returned 0 (EOF): the peer closed the connection without
+  //   sending anything. Lima's port forwarder does this when nothing is
+  //   listening — safe to fall back to a direct run.
+  // - recv returned -1 (timeout/error): the server may have accepted the
+  //   request and still be running — do NOT fall back (double-execution
+  //   race on the shared work directories).
+  // - reply has data but no "rc:": server sent a malformed reply — do NOT
+  //   fall back (the request was accepted).
+  if (reply.empty() && n == 0)
+    return kServerUnavailable;
   size_t p = reply.find("\"rc\":");
   if (p == std::string::npos) return kServerTimeout;
   int rc = std::atoi(reply.c_str() + p + 5);

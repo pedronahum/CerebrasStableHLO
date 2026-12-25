@@ -3097,41 +3097,47 @@ bool PeGen::lowerOpLocal(mlir::Operation *op, const std::string &ind,
       code += ind + r.p + "[0] = " + expr + ";\n";
     } else {
       // Experimental DSD vectorization (Item 10 proof-of-concept):
-      // contiguous f32 elementwise binary ops (add/subtract/multiply) on
-      // same-size plain arrays emit one DSD intrinsic instead of a scalar
-      // loop. Gated behind CEREBRASSTABLEHLO_VECTOR_DSD=1 — the scalar path
+      // contiguous f32 elementwise binary ops (add/multiply) on same-size
+      // plain arrays emit one DSD intrinsic instead of a scalar loop.
+      // Gated behind CEREBRASSTABLEHLO_VECTOR_DSD=1 — the scalar path
       // remains the default until this is validated on the simulator.
-      static const bool vectorDsd = [] {
-        const char *e = std::getenv("CEREBRASSTABLEHLO_VECTOR_DSD");
-        return e && std::string(e) == "1";
-      }();
+      // NOTE: CSL has @fadds/@fmuls/@fmacs DSD ops but NOT @fsubs/@fdivs
+      // (documented in CerebrasHLO kernels/spatial_gemm_subrect/), so
+      // subtract and divide always fall through to the scalar loop.
+      // The env var is read fresh each time (not cached in a static) so
+      // it can be toggled between compile requests in one process.
       bool usedDsd = false;
-      if (vectorDsd && !strided && t.et == ET::F32 && t.nk == NK::None &&
-          t.n >= 4 && op->getNumOperands() == 2 && grp == 1) {
-        llvm::StringRef opName = nm;
-        const char *dsdIntr = nullptr;
-        if (opName == "stablehlo.add") dsdIntr = "@fadds";
-        else if (opName == "stablehlo.subtract") dsdIntr = "@fsubs";
-        else if (opName == "stablehlo.multiply") dsdIntr = "@fmuls";
-        if (dsdIntr) {
-          PV a0 = operand(0), a1 = operand(1);
-          // Both operands must be plain contiguous f32 arrays of the same
-          // size as the result, not splats, not aliased with the result.
-          if (isPlain(a0) && isPlain(a1) && !a0.splat && !a1.splat &&
-              a0.t.n == t.n && a1.t.n == t.n && a0.t.et == ET::F32 &&
-              a1.t.et == ET::F32 && a0.p != r.p && a1.p != r.p &&
-              isContiguous(a0) && isContiguous(a1)) {
-            std::string n = std::to_string(t.n);
-            code += ind + "{\n";
-            code += ind + "  var mdst = @get_dsd(mem1d_dsd, .{ .base_address = &" +
-                    r.p + ", .extent = " + n + " });\n";
-            code += ind + "  var msrc0 = @get_dsd(mem1d_dsd, .{ .base_address = &" +
-                    a0.p + ", .extent = " + n + " });\n";
-            code += ind + "  var msrc1 = @get_dsd(mem1d_dsd, .{ .base_address = &" +
-                    a1.p + ", .extent = " + n + " });\n";
-            code += ind + "  " + dsdIntr + "(mdst, msrc0, msrc1);\n";
-            code += ind + "}\n";
-            usedDsd = true;
+      {
+        const char *vd = std::getenv("CEREBRASSTABLEHLO_VECTOR_DSD");
+        bool vectorDsd = vd && std::string(vd) == "1";
+        if (vectorDsd && !strided && t.et == ET::F32 && t.nk == NK::None &&
+            op->getNumOperands() == 2 && grp == 1 &&
+            t.n <= 65535) {  // DSD length field is u16 (@bitcast(u16, n))
+          llvm::StringRef opName = nm;
+          const char *dsdIntr = nullptr;
+          if (opName == "stablehlo.add") dsdIntr = "@fadds";
+          else if (opName == "stablehlo.multiply") dsdIntr = "@fmuls";
+          // NOTE: no @fsubs/@fdivs in CSL — subtract/divide use scalar loop.
+          if (dsdIntr) {
+            PV a0 = operand(0), a1 = operand(1);
+            // Both operands must be plain contiguous f32 arrays of the same
+            // size as the result, not splats, not aliased with the result.
+            if (isPlain(a0) && isPlain(a1) && !a0.splat && !a1.splat &&
+                a0.t.n == t.n && a1.t.n == t.n && a0.t.et == ET::F32 &&
+                a1.t.et == ET::F32 && a0.p != r.p && a1.p != r.p &&
+                isContiguous(a0) && isContiguous(a1)) {
+              std::string n = std::to_string(t.n);
+              code += ind + "{\n";
+              code += ind + "  var mdst = @get_dsd(mem1d_dsd, .{ .base_address = &" +
+                      r.p + ", .extent = " + n + " });\n";
+              code += ind + "  var msrc0 = @get_dsd(mem1d_dsd, .{ .base_address = &" +
+                      a0.p + ", .extent = " + n + " });\n";
+              code += ind + "  var msrc1 = @get_dsd(mem1d_dsd, .{ .base_address = &" +
+                      a1.p + ", .extent = " + n + " });\n";
+              code += ind + "  " + dsdIntr + "(mdst, msrc0, msrc1);\n";
+              code += ind + "}\n";
+              usedDsd = true;
+            }
           }
         }
       }
@@ -9832,27 +9838,41 @@ bool PeGen::run(mlir::Block &body, mlir::Value result, std::string &err,
       auto [seg, pipe] = parseRotArgs(call);
       if (seg == 0 && pipe) {
         // Pipelined whole-group rotation: scan forward for danger.
+        // Danger = a chain op (grp_recv_prev/grp_send_next) or a
+        // SEGMENTED sh_rot (which calls grp_bcast_seg internally) before
+        // the next WHOLE-GROUP sh_rot (seg==0) or program end.
         llvm::StringRef ahead = rest.substr(callEnd + 3);
-        size_t nextRot = ahead.find("sh_rot@@PE@@(");
-        size_t scanEnd = (nextRot == llvm::StringRef::npos)
-                             ? ahead.size()
-                             : nextRot;
-        llvm::StringRef segment = ahead.substr(0, scanEnd);
         bool danger = false;
-        if (segment.find("grp_recv_prev(") != llvm::StringRef::npos ||
-            segment.find("grp_send_next(") != llvm::StringRef::npos)
-          danger = true;
-        // Check for a segmented sh_rot (seg != 0) in the scanned region.
-        if (!danger) {
-          size_t sg = 0;
-          while ((sg = segment.find("sh_rot@@PE@@(", sg)) != llvm::StringRef::npos) {
-            size_t ce = segment.find(");\n", sg);
-            if (ce == llvm::StringRef::npos) break;
-            std::string c2 = segment.substr(sg, ce - sg + 3).str();
-            auto [seg2, pipe2] = parseRotArgs(c2);
-            if (seg2 != 0) { danger = true; break; }
-            sg = ce + 3;
+        size_t scanPos = 0;
+        while (scanPos < ahead.size()) {
+          // Find the next interesting token: chain op or sh_rot call.
+          size_t chainRecv = ahead.find("grp_recv_prev(", scanPos);
+          size_t chainSend = ahead.find("grp_send_next(", scanPos);
+          size_t nextRot = ahead.find("sh_rot@@PE@@(", scanPos);
+          size_t chainMin = std::min(chainRecv, chainSend);
+          // If a chain op comes before the next sh_rot, that's danger.
+          if (chainMin != llvm::StringRef::npos &&
+              (nextRot == llvm::StringRef::npos || chainMin < nextRot)) {
+            danger = true;
+            break;
           }
+          if (nextRot == llvm::StringRef::npos) {
+            // No more sh_rot calls: scan the rest for chain ops.
+            if (chainMin != llvm::StringRef::npos) danger = true;
+            break;
+          }
+          // Found the next sh_rot: parse its seg value.
+          size_t ce = ahead.find(");\n", nextRot);
+          if (ce == llvm::StringRef::npos) break;
+          std::string nextCall = ahead.substr(nextRot, ce - nextRot + 3).str();
+          auto [nextSeg, nextPipe] = parseRotArgs(nextCall);
+          if (nextSeg != 0) {
+            // Segmented rotation: calls grp_bcast_seg internally → danger.
+            danger = true;
+            break;
+          }
+          // Whole-group rotation: safe, stop scanning here.
+          break;
         }
         if (danger) {
           size_t tp = call.rfind(", true);");

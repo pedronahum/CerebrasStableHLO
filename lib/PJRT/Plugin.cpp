@@ -1351,11 +1351,11 @@ PJRT_Error *pjrt_buffer_destroy(PJRT_Buffer_Destroy_Args *args) {
   if (impl->external_refs.load() > 0) {
     TRACE("Buffer_Destroy with outstanding external references — parking data and impl");
     std::lock_guard<std::mutex> lk(g_orphaned_buffer_data_mu);
-    // Only move the data if it has not already been released by Delete /
-    // Decrease (data_released guards against a double release racing with
-    // this move).
-    if (!impl->data_released.load()) {
-      impl->data_released.store(true);
+    // Atomically claim the data release: exchange(true) returns the
+    // previous value, so only one of {Delete, Decrease, Destroy} wins the
+    // race to move/clear the data. A load()+store() pair would be a
+    // check-then-act race against releaseBufferDataIfOrphaned's exchange.
+    if (!impl->data_released.exchange(true)) {
       g_orphaned_buffer_data.push_back(std::move(impl->data));
     }
     g_orphaned_buffer_impls.push_back(impl);
