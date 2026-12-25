@@ -43,6 +43,7 @@ def initialize():
 
     # The CMake build emits the dylib in lib/PJRT/ relative to the build dir.
     # .dylib on macOS; .so on Linux (the Lima VM where the SDK runs).
+    # CMake install() places it at <prefix>/lib/PJRT/ (see lib/PJRT/CMakeLists.txt).
     candidates = []
     env_path = os.environ.get("CEREBRASSTABLEHLO_PLUGIN_PATH")
     if env_path:
@@ -51,6 +52,10 @@ def initialize():
         candidates.extend([
             # When the dylib is installed alongside the package itself.
             os.path.join(plugin_dir, f"libPJRTCerebrasStableHLO.{ext}"),
+            # CMake install() layout: <prefix>/lib/PJRT/ (repo_root_guess
+            # resolves to <prefix> when the package is installed).
+            os.path.join(repo_root_guess, "lib", "PJRT",
+                         f"libPJRTCerebrasStableHLO.{ext}"),
             # Standard out-of-source build output.
             os.path.join(repo_root_guess, "build", "lib", "PJRT",
                          f"libPJRTCerebrasStableHLO.{ext}"),
