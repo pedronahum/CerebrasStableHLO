@@ -30,7 +30,7 @@ jobs:
           # Pin to a known-compatible revision; update when CerebrasHLO
           # changes require a matching StableHLO update. Public repo: no
           # token needed.
-          ref: 90a24ebb35c120557eacaf92859d48038941738b
+          ref: feff0f08c89a31cbfbe704c73958afe66568147c
       - name: Preflight
         run: |
           set -e
@@ -70,7 +70,7 @@ jobs:
         with:
           repository: pedronahum/CerebrasHLO
           path: CerebrasHLO
-          ref: 90a24ebb35c120557eacaf92859d48038941738b
+          ref: feff0f08c89a31cbfbe704c73958afe66568147c
       - name: Preflight
         run: |
           set -e
