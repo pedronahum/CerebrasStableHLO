@@ -1451,37 +1451,56 @@ static int runOnServer(const std::string &where,
     if (n <= 0) { ::close(fd); return kServerUnavailable; }
     off += (size_t)n;
   }
-  // The request was fully sent: the server has accepted it. From here on,
-  // a missing/timed-out reply means the server-side child may still be
-  // running — report kServerTimeout so the caller does not fall back to a
-  // direct run with the same work directories.
+  // The request was fully sent. Read the server's response, which may
+  // start with an "ACK\n" line (Tier 1.4 handshake): the server sends ACK
+  // after receiving and validating the request, BEFORE running the
+  // simulator. This lets the client distinguish:
+  // - No ACK received (EOF/timeout before any bytes): the server never
+  //   got the request (e.g. Lima port forwarder with no backend) — safe
+  //   to fall back to a direct run.
+  // - ACK received but no result: the server accepted the request and may
+  //   still be running — do NOT fall back (double-execution race).
+  // - No ACK but a JSON result (old server without handshake): treat as
+  //   before — empty EOF means no server, timeout means ambiguous.
   std::string reply;
   char buf[4096];
   ssize_t n = 0;
   const size_t kMaxReplyBytes = 16 * 1024 * 1024;
+  bool gotAck = false;
   while ((n = ::recv(fd, buf, sizeof buf, 0)) > 0) {
     if (reply.size() + (size_t)n > kMaxReplyBytes) {
       ::close(fd);
       return kServerTimeout;
     }
     reply.append(buf, (size_t)n);
-    if (reply.find('\n') != std::string::npos) break;
+    // Check for ACK line at the start of the reply.
+    if (!gotAck && reply.find('\n') != std::string::npos) {
+      size_t nl = reply.find('\n');
+      if (reply.substr(0, nl) == "ACK") {
+        gotAck = true;
+        reply = reply.substr(nl + 1);  // strip ACK line
+        continue;  // keep reading for the actual result
+      }
+      // First line is not ACK — old server, treat the whole reply as result.
+      break;
+    }
+    if (gotAck && reply.find('\n') != std::string::npos) break;
   }
   ::close(fd);
-  // Distinguish "no server behind the port forwarder" from "server
-  // accepted but timed out":
-  // - recv returned 0 (EOF): the peer closed the connection without
-  //   sending anything. Lima's port forwarder does this when nothing is
-  //   listening — safe to fall back to a direct run.
-  // - recv returned -1 (timeout/error): the server may have accepted the
-  //   request and still be running — do NOT fall back (double-execution
-  //   race on the shared work directories).
-  // - reply has data but no "rc:": server sent a malformed reply — do NOT
-  //   fall back (the request was accepted).
-  if (reply.empty() && n == 0)
-    return kServerUnavailable;
+  // Determine the outcome based on whether we got an ACK and a valid result.
   size_t p = reply.find("\"rc\":");
-  if (p == std::string::npos) return kServerTimeout;
+  bool hasResult = (p != std::string::npos);
+  if (gotAck) {
+    // Server acknowledged the request. Without a valid result, the
+    // server-side child may still be running — do NOT fall back.
+    if (!hasResult) return kServerTimeout;
+  } else {
+    // No ACK: either an old server (JSON reply directly) or no server at
+    // all (EOF from Lima port forwarder with no backend).
+    if (reply.empty() && n == 0)
+      return kServerUnavailable;
+    if (!hasResult) return kServerTimeout;
+  }
   int rc = std::atoi(reply.c_str() + p + 5);
   if (rc != 0) {
     size_t l = reply.find("\"log\":");

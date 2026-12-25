@@ -164,6 +164,17 @@ class Handler(socketserver.StreamRequestHandler):
         if err:
             self._reply(2, err)
             return
+        # ACK handshake (Tier 1.4): tell the client the request was
+        # received and validated BEFORE running the simulator. The client
+        # uses this to distinguish "server never got the request" (safe
+        # to fall back to direct execution) from "server accepted but did
+        # not finish" (must NOT fall back — the child may still be writing
+        # to the shared work directories).
+        try:
+            self.wfile.write(b"ACK\n")
+            self.wfile.flush()
+        except OSError:
+            return  # client went away; nothing to run for
         work = _path_arg(argv, "--work-dir")
         if work:
             work = os.path.realpath(work)
