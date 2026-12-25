@@ -4819,6 +4819,12 @@ bool PeGen::snapResults(mlir::Operation *op, const std::string &ind) {
       vals[r] = splatOf(v.t, snapExpr(v.t.nk, v.s), ind);
       continue;
     }
+    // Tier 6: virtual values (iota, cheap elementwise maps) are evaluated
+    // lazily at each read site; evalVX applies snapExpr for narrow types
+    // there. Exempt them from the plain-buffer rounding pass — they have
+    // no buffer to round in place.
+    if (isVirtual(v))
+      continue;
     if (!isPlain(v))
       return fail("internal error: rounding a view result of '" + nm.str() +
                   "'");
@@ -6489,11 +6495,20 @@ std::string PeGen::evalVX(const VX &x, const TT &t,
   };
   if (x.kind == VX::Iota) {
     std::string i = g[x.dim];
+    std::string result;
     if (t.et == ET::F32)
-      return "@as(f32, " + i + ")";
-    if (i == "0")
-      return intLit(t.et, 0);
-    return "@as(" + std::string(cslTy(t.et)) + ", " + i + ")";
+      result = "@as(f32, " + i + ")";
+    else if (i == "0")
+      result = intLit(t.et, 0);
+    else
+      result = "@as(" + std::string(cslTy(t.et)) + ", " + i + ")";
+    // Tier 6: apply narrow-type rounding for iota results. Without this,
+    // a bf16/f16/i8 iota produces unrounded values in the storage word.
+    // (snapResults exempts virtual values since they are rounded here at
+    // evaluation time.)
+    if (t.nk != NK::None && snapExpr(t.nk, "x") != "x")
+      result = snapExpr(t.nk, result);
+    return result;
   }
   if (x.kind == VX::Map) {
     const PV &a = x.args[0];
