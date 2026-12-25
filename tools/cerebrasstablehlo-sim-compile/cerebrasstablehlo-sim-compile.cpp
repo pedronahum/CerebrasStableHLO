@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
     buildRoot = e;
   else {
     // Default: <repo>/build derived from the binary's own path (was a
-    // hardcoded /Users/pedro path).
+    // hardcoded absolute path).
     std::string root = cerebrasstablehlo::simulator::repoRootFromBinary();
     if (root.empty()) {
       std::fprintf(stderr,

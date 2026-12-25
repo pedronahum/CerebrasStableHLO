@@ -2,7 +2,7 @@
 
 **Status:** S0–S4 done; generic lowering and SPMD groups (§3.4, §3.5) since. README.md has the measured status.
 **Last updated:** 2026-12-25
-**Repository:** `/Users/pedro/programming/CerebrasStableHLO` (standalone, sibling to `CerebrasHLO/` and `MetalHLO/`)
+**Repository:** `~/programming/CerebrasStableHLO` (standalone, sibling to `CerebrasHLO/` and `MetalHLO/`)
 
 CerebrasStableHLO is the **StableHLO + PJRT front door** to the Cerebras Wafer-Scale Engine. It registers as a JAX plugin (`jax_plugins.cerebrasstablehlo`), receives StableHLO bytecode from `jax.jit`, lowers it to the existing CerebrasHLO Fabric dialect, and runs it on the WSE via CerebrasHLO's CSL emitter + cslc driver + SdkRuntime wrapper.
 

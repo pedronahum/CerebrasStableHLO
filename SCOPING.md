@@ -1,7 +1,7 @@
 # CerebrasStableHLO — Scoping & Investigation
 
 **Status:** Initial investigation, 2026-05-22
-**Sibling repos:** `/Users/pedro/programming/CerebrasHLO/` (Xern MLIR frontend, P0–P5 + composer landed) · `/Users/pedro/programming/MetalHLO/` (StableHLO → Apple Metal, the precedent we mirror)
+**Sibling repos:** `~/programming/CerebrasHLO/` (Xern MLIR frontend, P0–P5 + composer landed) · `~/programming/MetalHLO/` (StableHLO → Apple Metal, the precedent we mirror)
 
 ---
 
@@ -68,7 +68,7 @@ The CerebrasHLO Xern importer leans on semantics StableHLO does not carry. Each 
 
 ## 5. The MetalHLO precedent — what to mirror, what won't transfer
 
-MetalHLO at `/Users/pedro/programming/MetalHLO/` is ~85K LOC of Swift. The shape that maps to CerebrasStableHLO:
+MetalHLO at `~/programming/MetalHLO/` is ~85K LOC of Swift. The shape that maps to CerebrasStableHLO:
 
 **Mirror:**
 - **PJRT plugin layer.** `Sources/PJRTMetalHLO/` is ~4K LOC and exposes Client/Device/Buffer/Executable/compile/execute. Uses OpenXLA's `pjrt_c_api.h` as-is, defines opaque types for plugin-side handles. CerebrasStableHLO's PJRT layer is the same shape.

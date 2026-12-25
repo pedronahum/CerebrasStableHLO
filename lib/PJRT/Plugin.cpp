@@ -4642,7 +4642,7 @@ std::string bytecodeTextCachePath(const char *bytecode, size_t n) {
     buildRoot = br;
   } else {
     // Default: <repo>/build, derived from the plugin's own path (was a
-    // hardcoded /Users/pedro path). Unresolvable root → cache off.
+    // hardcoded absolute path). Unresolvable root → cache off.
     std::string repoRoot = pluginRepoRoot();
     if (repoRoot.empty()) return "";
     buildRoot = repoRoot + "/build";
@@ -4951,7 +4951,7 @@ PJRT_Error *pjrt_client_compile(PJRT_Client_Compile_Args *args) {
       buildRoot = e;
     } else {
       // Default: <repo>/build, derived from the plugin's own path (was a
-      // hardcoded /Users/pedro path).
+      // hardcoded absolute path).
       std::string repoRoot = pluginRepoRoot();
       if (repoRoot.empty())
         return makeError(
