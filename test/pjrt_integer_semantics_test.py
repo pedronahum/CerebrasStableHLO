@@ -198,6 +198,32 @@ def main() -> int:
     check_exact("wrap_u8_add", A(200, u8) + A(100, u8), np.array([44], np.uint8))
     check_exact("wrap_s16_mul", A(300, i16) * A(300, i16),
                 np.array([wrap(90000, 16, True)], np.int16))
+
+    # --- integer clamp: reversed bounds and >2^53 precision (Tier 1.2
+    # regression: sequential min(max(x,lo),hi) on native integer bits;
+    # computing both comparisons before updating v gave wrong results for
+    # reversed bounds, and the double round-trip lost precision above 2^53) ---
+    # Reversed bounds: clamp(min=10, x=-1, max=0) — sequential application
+    # gives max(-1,10)=10 then min(10,0)=0. The old parallel-comparison code
+    # gave 10 (wrong).
+    check_exact("clamp_reversed_s32",
+                jnp.clip(jnp.array([-1, 5, 15], i32), 10, 0),
+                np.array([0, 0, 0], np.int32))
+    # Normal bounds still work
+    check_exact("clamp_normal_s32",
+                jnp.clip(jnp.array([-5, 5, 15], i32), 0, 10),
+                np.array([0, 5, 10], np.int32))
+    # >2^53 precision: i64 values above 2^53 must not lose bits through a
+    # double round-trip. 2^53+1 is not representable as f64.
+    big = (1 << 53) + 1  # 9007199254740993
+    check_exact("clamp_big_s64",
+                jnp.clip(jnp.array([big, big + 100, 0], i64),
+                         big - 10, big + 10),
+                np.array([big, big + 10, big - 10], np.int64))
+    # Unsigned clamp with reversed bounds
+    check_exact("clamp_reversed_u32",
+                jnp.clip(jnp.array([5, 100, 200], u32), 150, 50),
+                np.array([50, 50, 50], np.uint32))
     check_exact("wrap_u64_add_big",
                 A(0xDEADBEEFCAFEF00D, u64) + A(0x1234567890ABCDEF, u64),
                 np.array([wrap(0xDEADBEEFCAFEF00D + 0x1234567890ABCDEF, 64, False)], np.uint64))
