@@ -18,7 +18,7 @@ See `SCOPING.md` for the initial investigation that informed these decisions.
 |---|----------|--------|--------|
 | C1 | Repo layout | **Sibling repo** consuming CerebrasHLO via `add_subdirectory(../CerebrasHLO EXCLUDE_FROM_ALL)`; not a second importer in-tree | Ratified 2026-05-22 |
 | C2 | v1 target workload | **Small transformer block on the WSE simulator**, end-to-end from `jax.jit` (forward only — autodiff is JAX's problem, matching MetalHLO) | Ratified 2026-05-22 |
-| C3 | Coverage philosophy | **Loud-fail** on unsupported StableHLO patterns at compile time, with source-mapped diagnostics. No silent fallthrough to a generic per-PE path beyond the explicit elementwise allow-list | Ratified 2026-05-22 |
+| C3 | Coverage philosophy | **Loud-fail** on unsupported StableHLO ops at compile time, with source-mapped diagnostics. The generic per-PE lowering (§3.4) is the supported fallback for ops it covers (elementwise, reduce, sort, convolution, gather/scatter, control flow, linalg — see COVERAGE.md); ops it does not cover are typed errors. The pattern lowering (§3.1–3.2) is an optimization over the generic path, not a gate: `auto` mode tries patterns first and falls back to generic without failing. | Ratified 2026-05-22; clarified 2026-12-25 |
 | C4 | Implementation language | **C++/MLIR** for the importer + PJRT plugin (matches CerebrasHLO); Python for the JAX entry point and the bytecode→text helper (matches MetalHLO) | Implied by C1 |
 | C5 | StableHLO ingestion | **VHLO portable artifact in → MLIR text** via a Python subprocess that calls JAX's own `_stablehlo.deserialize_portable_artifact()` (matches MetalHLO `bytecode_to_text.py`) | From MetalHLO precedent |
 | C6 | Sharding | **Single device for v1.** The wafer presents as one PJRT device; CerebrasHLO already handles within-wafer spatial distribution. Multi-device sharding semantics (`pjit`/`shard_map` with non-trivial mesh) are not supported in v1 — sharding annotations are stripped and programs lower as single-device (matches MetalHLO posture) | Matches MetalHLO |
@@ -61,7 +61,7 @@ See `SCOPING.md` for the initial investigation that informed these decisions.
 - The `--stablehlo-to-fabric` pass (`lib/Dialect/StablehloImport/Transforms/`). Walks the imported StableHLO module by op name and synthesizes Fabric IR. Pattern matchers for attention, norms, etc. (§3).
 - The `cerebrasstablehlo-opt` tool — registers Fabric + StablehloImport, calls into CerebrasHLO's Fabric passes (mirrors CerebrasHLO's `cerebras-hlo-opt`).
 - The JAX plugin entry (`python/jax_plugins/cerebrasstablehlo/`) and pyproject entry_point.
-- A loud-fail diagnostic surface: any unsupported StableHLO op or unrecognized pattern fails compilation with a source-mapped error (C3).
+- A loud-fail diagnostic surface: any StableHLO op the generic lowering does not cover fails compilation with a source-mapped error (C3).
 
 **What CerebrasStableHLO consumes from CerebrasHLO (verbatim):**
 
@@ -113,7 +113,7 @@ The Xern importer in CerebrasHLO works because Xern MLIR carries semantic struct
 | Exact GELU expansion (erf-based or tanh approximation) | `fabric.kernel @gelu` | Two variants — match both |
 | SwiGLU (`silu(x · W_gate) · (x · W_up)`) | `fabric.kernel @swiglu` | Pattern over two `dot_general`s + a `silu` |
 
-These patterns are brittle to JAX-side rewrites (e.g. fp16 promotions that change the cast placement). The matcher should be tolerant — e.g. ignore `stablehlo.convert` nodes when matching the structural shape — but always **loud-fail** (C3) when it sees a *close-but-not-matching* attention shape rather than silently dropping back to per-PE softmax (which would compile but run for hours).
+These patterns are brittle to JAX-side rewrites (e.g. fp16 promotions that change the cast placement). The matcher should be tolerant — e.g. ignore `stablehlo.convert` nodes when matching the structural shape. A close-but-not-matching attention shape falls back to the generic lowering (correct but slower than the hand-tuned kernel); ops the generic lowering does not cover are typed errors (C3).
 
 ### 3.4 The generic lowering (per-result CSL regions)
 
