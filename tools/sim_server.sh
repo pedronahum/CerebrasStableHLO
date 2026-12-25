@@ -20,6 +20,7 @@ port=${2:-${CEREBRASSTABLEHLO_SIM_SERVER:-47110}}
 vm=${CEREBRASSTABLEHLO_VM:-cs_sdk}
 parent=${CEREBRASSTABLEHLO_REPO_PARENT:-$(cd "$(dirname "$0")/../.." && pwd)}
 log=/tmp/cerebrasstablehlo-sim-server-$port.log
+pid_file=/tmp/cerebrasstablehlo-sim-server-$port.pid
 token_file="$parent/CerebrasStableHLO/build/sim_server_token_$port"
 pat="[s]imulator_server.py --port $port"  # [s]: pgrep must not match its own shell
 # Shell-escape the values interpolated into the bash -lc/-c strings below
@@ -27,7 +28,36 @@ pat="[s]imulator_server.py --port $port"  # [s]: pgrep must not match its own sh
 printf -v parent_q '%q' "$parent"
 printf -v port_q '%q' "$port"
 printf -v log_q '%q' "$log"
-running() { limactl shell "$vm" -- pgrep -f "$pat" >/dev/null 2>&1; }
+printf -v pid_file_q '%q' "$pid_file"
+
+# Read the PID from the PID file (inside the VM) and verify the process is
+# alive and matches our server pattern. Returns the PID on success, nothing
+# on failure. Falls back to pgrep if no PID file exists (backward compat
+# with servers started before the PID file was introduced).
+server_pid() {
+  local pid=""
+  # Try PID file first
+  pid=$(limactl shell "$vm" -- cat "$pid_file" 2>/dev/null | tr -d '[:space:]')
+  if [[ -n "$pid" ]] && limactl shell "$vm" -- kill -0 "$pid" 2>/dev/null; then
+    # Verify it's actually our server (not a recycled PID)
+    if limactl shell "$vm" -- ps -p "$pid" -o args= 2>/dev/null | grep -q "simulator_server.py --port $port"; then
+      echo "$pid"
+      return 0
+    fi
+    # PID file is stale (recycled PID) — remove it
+    limactl shell "$vm" -- rm -f "$pid_file" 2>/dev/null
+  fi
+  # Fallback: pgrep (for servers started before PID file existed)
+  pid=$(limactl shell "$vm" -- pgrep -f "$pat" 2>/dev/null | head -1)
+  if [[ -n "$pid" ]]; then
+    echo "$pid"
+    return 0
+  fi
+  return 1
+}
+
+running() { server_pid >/dev/null 2>&1; }
+
 case $cmd in
   start)
     if running; then
@@ -59,6 +89,11 @@ case $cmd in
     # listens: check inside the VM.
     for _ in $(seq 1 60); do
       if limactl shell "$vm" -- bash -c "(exec 3<>/dev/tcp/127.0.0.1/$port_q) 2>/dev/null"; then
+        # Capture the server's PID into the PID file for precise stop/status.
+        pid=$(limactl shell "$vm" -- pgrep -f "$pat" 2>/dev/null | head -1)
+        if [[ -n "$pid" ]]; then
+          limactl shell "$vm" -- bash -c "echo $pid > $pid_file_q"
+        fi
         echo "listening on 127.0.0.1:$port (log in the VM: $log)"
         if [[ -z "${CEREBRASSTABLEHLO_SIM_SERVER_TOKEN:-}" ]]; then
           echo "note: no CEREBRASSTABLEHLO_SIM_SERVER_TOKEN set — the server accepts any local request (paths confined to $parent and /tmp). Export it before start to require auth."
@@ -69,16 +104,29 @@ case $cmd in
     done
     echo "server did not come up; its log:"; limactl shell "$vm" -- cat "$log"; exit 1 ;;
   stop)
-    if limactl shell "$vm" -- pkill -f "$pat"; then
-      for _ in $(seq 1 20); do running || break; sleep 0.5; done
+    pid=$(server_pid)
+    if [[ -n "$pid" ]]; then
+      # Kill by exact PID, not pkill -f pattern (avoids killing unrelated
+      # processes that happen to match the pattern).
+      limactl shell "$vm" -- kill "$pid" 2>/dev/null
+      for _ in $(seq 1 20); do
+        limactl shell "$vm" -- kill -0 "$pid" 2>/dev/null || break
+        sleep 0.5
+      done
+      # Force-kill if still alive after graceful timeout
+      if limactl shell "$vm" -- kill -0 "$pid" 2>/dev/null; then
+        limactl shell "$vm" -- kill -9 "$pid" 2>/dev/null
+      fi
+      limactl shell "$vm" -- rm -f "$pid_file" 2>/dev/null
       rm -f "$token_file"
       echo stopped
     else
       echo "not running"
     fi ;;
   status)
-    if running; then
-      echo "running on port $port"
+    pid=$(server_pid)
+    if [[ -n "$pid" ]]; then
+      echo "running on port $port (pid $pid)"
     else
       echo "not running on port $port"; exit 1
     fi ;;

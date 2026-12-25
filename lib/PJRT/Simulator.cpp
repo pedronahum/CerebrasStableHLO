@@ -4,11 +4,13 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <mutex>
 #include <cmath>
@@ -1418,10 +1420,61 @@ static int runOnServer(const std::string &where,
   if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res)
     return kServerUnavailable;
   int fd = ::socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-  if (fd < 0 || ::connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
-    if (fd >= 0) ::close(fd);
+  if (fd < 0) {
     freeaddrinfo(res);
     return kServerUnavailable;
+  }
+  // Bound the connection establishment itself: a blocking connect to a
+  // host that drops SYN packets can hang for minutes (kernel TCP timeout).
+  // Use non-blocking connect + poll with a short timeout (default 5s;
+  // CEREBRASSTABLEHLO_CONNECT_TIMEOUT overrides, seconds; 0 = block).
+  // The read/write timeout below is set after connect and does not cover
+  // this phase.
+  {
+    double connectSecs = 5.0;
+    if (const char *e = std::getenv("CEREBRASSTABLEHLO_CONNECT_TIMEOUT"))
+      connectSecs = std::atof(e);
+    if (connectSecs > 0) {
+      int flags = ::fcntl(fd, F_GETFL, 0);
+      ::fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+      int rc = ::connect(fd, res->ai_addr, res->ai_addrlen);
+      if (rc != 0 && errno == EINPROGRESS) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int timeoutMs = (int)(connectSecs * 1000.0);
+        rc = ::poll(&pfd, 1, timeoutMs);
+        if (rc > 0) {
+          // poll returned — check if connect succeeded or failed
+          int err = 0;
+          socklen_t len = sizeof err;
+          if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 ||
+              err != 0) {
+            rc = -1;
+          } else {
+            rc = 0;
+          }
+        } else {
+          // timeout (rc==0) or poll error (rc<0)
+          rc = -1;
+        }
+      }
+      // Restore blocking mode for the subsequent send/recv.
+      ::fcntl(fd, F_SETFL, flags);
+      if (rc != 0) {
+        ::close(fd);
+        freeaddrinfo(res);
+        return kServerUnavailable;
+      }
+    } else {
+      // connectSecs <= 0: fall back to blocking connect
+      if (::connect(fd, res->ai_addr, res->ai_addrlen) != 0) {
+        ::close(fd);
+        freeaddrinfo(res);
+        return kServerUnavailable;
+      }
+    }
   }
   freeaddrinfo(res);
 #ifdef SO_NOSIGPIPE
